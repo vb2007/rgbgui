@@ -3009,13 +3009,54 @@ async fn popups_keep_the_page(ui: &AppWindow) {
     let low = e.absolute_position().y + e.size().height - 10.0;
     let slints = resize(1100.0, low);
     assert!(slints < 0.0, "Slint didn't scroll to the drop-down");
-    assert_eq!(page_y(), slints, "it went out of sight");
+    assert_eq!(page_y(), -10.0, "it isn't wholly in sight");
     resize(1100.0, 600.0);
     let at = away().await;
     for (width, height) in [(1100.0, 500.0), (960.0, 500.0), (1100.0, 600.0)] {
         assert_ne!(resize(width, height), at, "Slint left the page alone");
         assert_eq!(page_y(), at, "{width}x{height} scrolled the page");
     }
+    // a slider has its focus in a corner without a size: the whole of it stays in sight (#1052),
+    // also where the lines above it wrap anew, but not in a window lower than itself
+    ui.global::<Backend>().set_page_y(0.0);
+    resize(1100.0, 900.0);
+    let brightness = "mock:keyboard/brightness";
+    single_click(ui, brightness).await;
+    let end = || {
+        let e = element(ui, brightness);
+        e.absolute_position().y + e.size().height
+    };
+    let pane = 24.0 + 2.0; // under the page, and the ring around the slider
+    let from = end() + pane + 2.0;
+    resize(1100.0, from);
+    assert_eq!(page_y(), 0.0, "in sight, it scrolled the page");
+    // at once, and in small steps as an edge is dragged
+    for step in [40.0, 3.0] {
+        resize(1100.0, from);
+        ui.global::<Backend>().set_page_y(0.0);
+        for n in 1..=(40.0 / step) as i32 {
+            resize(1100.0, from - n as f32 * step);
+            let low = ui.window().size().height as f32;
+            assert!(end() <= low - pane + 1.0, "{} of {low}: cut off", end());
+        }
+        assert!(page_y() > -45.0, "{} is further than it needs", page_y());
+    }
+    // in a window without room for all of it, its top
+    resize(1100.0, from);
+    let e = element(ui, brightness);
+    let top = e.absolute_position().y;
+    ui.global::<Backend>().set_page_y(0.0);
+    let first = element(ui, MODE).absolute_position().y;
+    resize(1100.0, first + pane + e.size().height / 2.0);
+    let now = element(ui, brightness).absolute_position().y;
+    assert!(now < top && now >= first - pane, "its top is at {now}");
+    resize(1100.0, 600.0);
+    ui.global::<Backend>().set_page_y(0.0);
+    single_click(ui, MODE).await;
+    until("the list", || list().is_some()).await;
+    key(ui, "\u{1b}");
+    until("no list", || list().is_none()).await;
+    let at = away().await;
     // nor does showing the window, also when a second click comes before the first frame
     let shown = || {
         let (was, _) = crate::glue::PLACE.take().unwrap();
@@ -3049,6 +3090,28 @@ async fn popups_keep_the_page(ui: &AppWindow) {
     assert_eq!(page_y(), 0.0, "maximized again, the page moved");
     ui.window().set_maximized(false);
     crate::glue::SIZE.set(None);
+    ui.global::<Backend>().set_page_y(0.0);
+    // a text field clips its text: out of the page's sight, that isn't where the page ends
+    resize(1100.0, 6000.0);
+    sleep(PAUSE).await;
+    let field = || by_label(ui, "Search Layer 1 actions");
+    field().single_click(PointerEventButton::Left).await;
+    let low = field().absolute_position().y - 10.0;
+    resize(1100.0, low);
+    let (top, height) = (field().absolute_position().y, field().size().height);
+    assert!(page_y() < 0.0, "the field is out of sight");
+    assert!(
+        top > low - 100.0 && top + height <= low - 23.0,
+        "{top} of {low}"
+    );
+    // too low for any of the page: it waits in the page's pane, under the window's edge
+    resize(1100.0, 60.0);
+    let (top, height) = (field().absolute_position().y, field().size().height);
+    assert!(
+        top > 80.0 && top + height <= 136.0,
+        "{top} isn't in the pane"
+    );
+    resize(1100.0, 700.0);
     ui.global::<Backend>().set_page_y(0.0);
     ui.window().set_size(size);
 }
