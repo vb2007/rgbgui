@@ -2052,7 +2052,7 @@ impl Link {
         if !said.is_empty() {
             said.push_str(". "); // the batch before, still running
         }
-        *said += &format!("{}: applied to {n} {noun}{plural}", control.spoken);
+        *said += &text;
     }
 
     /// Writes every LED of a strip or of the keys, as one batch: one LED's error stays on the
@@ -2329,8 +2329,37 @@ fn publish_picture(ui: &AppWindow, state: &PictureState) {
     if both.is_some_and(|(a, b)| a.size() == b.size() && a.as_bytes() == b.as_bytes()) {
         view.preview = shown;
     }
+    let said = picture_news(&backend.get_picture(), &view, |slot| {
+        find(&backend.get_devices(), &view.device, &view.control)
+            .and_then(|c| c.options.row_data(slot))
+            .unwrap_or_default()
+    });
     backend.set_picture(view);
     backend.set_picture_generation(state.generation);
+    if !said.is_empty() {
+        backend.invoke_say(said.into());
+    }
+}
+
+/// What a screen reader hears as the picture picker goes from `old` to `new`: a line on the page
+/// would be silent out of sight, and speak each time it's scrolled to (#1106).
+fn picture_news(
+    old: &crate::PictureEdit,
+    new: &crate::PictureEdit,
+    slot: impl Fn(usize) -> SharedString,
+) -> String {
+    let loaded = old.loading && !new.loading;
+    if !new.error.is_empty() && (loaded || new.error != old.error) {
+        new.error.to_string()
+    } else if loaded {
+        "Picture loaded".into()
+    } else if new.uploading && !old.uploading {
+        format!("Uploading to {}…", slot(index(new.slot)))
+    } else if old.uploading && !new.uploading && new.done {
+        format!("Sent to {}.", slot(index(new.slot)))
+    } else {
+        String::new()
+    }
 }
 
 /// The picture picker's callbacks: loading scales to the control's size; an upload is one
@@ -2426,7 +2455,17 @@ fn animation_callbacks(
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 let mut s = s.lock().unwrap();
                 s.loaded(load, result, frame_time);
-                ui.global::<Backend>().set_animation(s.view());
+                let view = s.view();
+                let said = match view.error.as_str() {
+                    "" => format!("Animation loaded. {}", view.facts),
+                    error => error.into(),
+                };
+                let backend = ui.global::<Backend>();
+                let ended = backend.get_animation().loading && !view.loading;
+                backend.set_animation(view);
+                if ended {
+                    backend.invoke_say(said.into());
+                }
             });
         });
     });
@@ -5285,6 +5324,41 @@ mod tests {
         h.reply(); // #6
         h.link.tx = None;
         h.worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_picture_says_each_result_once() {
+        use crate::PictureEdit;
+        let idle = PictureEdit::default();
+        let loading = PictureEdit {
+            loading: true,
+            ..idle.clone()
+        };
+        let failed = PictureEdit {
+            error: "Couldn't open x".into(),
+            ..idle.clone()
+        };
+        let uploading = PictureEdit {
+            uploading: true,
+            slot: 1,
+            ..idle.clone()
+        };
+        let done = PictureEdit {
+            done: true,
+            slot: 1,
+            ..idle.clone()
+        };
+        let says = |old, new| picture_news(old, new, |i| format!("Picture {}", i + 1).into());
+        assert_eq!(says(&idle, &loading), "");
+        assert_eq!(says(&loading, &idle), "Picture loaded");
+        assert_eq!(says(&loading, &failed), "Couldn't open x");
+        assert_eq!(says(&uploading, &failed), "Couldn't open x", "broken off");
+        assert_eq!(says(&idle, &uploading), "Uploading to Picture 2…");
+        assert_eq!(says(&uploading, &done), "Sent to Picture 2.");
+        assert_eq!(says(&uploading, &idle), "", "refused: the banner says it");
+        for same in [&idle, &loading, &failed, &uploading, &done] {
+            assert_eq!(says(same, same), "", "at every reply");
+        }
     }
 
     #[test]

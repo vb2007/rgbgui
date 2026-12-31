@@ -1761,12 +1761,19 @@ async fn uploads_and_large_font_steps() {
     let slot = || element(&ui, "mock:keyboard/screen").absolute_position().y;
     let place = slot();
     let missing = format!("/no/such/folder{}.png", "/and/another".repeat(4));
-    backend.invoke_picture_load("mock:keyboard".into(), "screen".into(), missing.into());
+    backend.invoke_picture_load(
+        "mock:keyboard".into(),
+        "screen".into(),
+        missing.as_str().into(),
+    );
     until("picture error", || !backend.get_picture().error.is_empty()).await;
     assert_eq!(slot(), place, "the error moved the row above it");
+    let heard = || backend.get_applied();
+    until("the error said", || heard() == backend.get_picture().error).await;
     let png = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/screenshots/about.png");
     backend.invoke_picture_load("mock:keyboard".into(), "screen".into(), png.into());
     until("picture loaded", || backend.get_picture().loaded).await;
+    until("the load said", || heard() == "Picture loaded").await;
     // Another control's reply leaves the image alone: a new one lays the whole page out anew,
     // which took seconds at "Fill all" with a screen reader on (#1017).
     let loaded = backend.get_picture().preview;
@@ -1786,6 +1793,11 @@ async fn uploads_and_large_font_steps() {
     let file = by_label(&ui, "Screen picture file path");
     file.set_accessible_value("/another.png");
     assert_eq!(can_upload(), Some(false), "it would send {png}");
+    // Enter in an empty field loads nothing, as the greyed Load button (#1106)
+    file.set_accessible_value("");
+    file.single_click(PointerEventButton::Left).await;
+    key(&ui, "\n");
+    assert!(backend.get_picture().loaded, "it dropped the picture");
     file.set_accessible_value(png);
     assert_eq!(can_upload(), Some(true));
     // "Upload…" only asks; Return there presses Cancel, which has the focus, and Escape
@@ -1854,6 +1866,9 @@ async fn uploads_and_large_font_steps() {
     // Cooling down, the screen's control is disabled: neither a load nor an upload goes
     // through, from assistive tech either.
     assert!(control(&ui, "mock:keyboard", "screen").disabled);
+    // the button still has the focus, and Slint passes it the key all the same (#1106)
+    key(&ui, "\n");
+    assert!(!shown("Upload and replace Picture 3"), "it asked");
     backend.invoke_picture_upload("mock:keyboard".into(), "screen".into());
     backend.invoke_picture_load("mock:keyboard".into(), "screen".into(), png.into());
     let p = backend.get_picture();
@@ -1861,6 +1876,10 @@ async fn uploads_and_large_font_steps() {
         !p.uploading && !p.loading && p.done,
         "a disabled screen took a write"
     );
+    until("the picture upload said", || {
+        heard() == "Sent to Picture 3."
+    })
+    .await;
     // and it comes back on its own once the cooldown (1 s) is over: the refresh is stopped
     // here, so only the cooldown's own poll can bring it back
     until("screen usable again", || {
@@ -5925,6 +5944,10 @@ async fn animation(ui: &AppWindow) {
         (&*edit.facts, &*edit.time),
         ("All 3 frames are used.", "about 3 seconds")
     );
+    until("the load said", || {
+        backend.get_applied() == "Animation loaded. All 3 frames are used."
+    })
+    .await;
     // The preview plays (200 ms a frame): a new frame only repaints. If it touches the page's
     // layout, every frame costs a new one. A refresh does that rightly, hence three tries.
     let below = element(ui, &format!("{ID}/upload"));
@@ -5975,6 +5998,10 @@ async fn animation(ui: &AppWindow) {
     until("an upload", || now().on).await;
     until("the upload to finish", || !now().on).await;
     assert_eq!(now().text, "Sent 3 frames in the last upload.");
+    until("the animation upload said", || {
+        backend.get_applied() == now().text
+    })
+    .await;
 
     // the rest needs an upload that still runs on a slow machine (#770); which frame is shown
     // depends on how old the first progress is
