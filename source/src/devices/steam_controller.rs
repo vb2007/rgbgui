@@ -295,7 +295,8 @@ fn query(dev: &dyn SlotIo, setting: u8, retries: &mut u32) -> io::Result<(Option
         // The kind survives (EPIPE stays BrokenPipe), so callers can still tell a stall apart.
         move |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"))
     };
-    retry_epipe(retries, || dev.send_feature(&request)).map_err(stage("send"))?;
+    retry_epipe(retries, || dev.send_feature(&request))
+        .map_err(stage("couldn't ask the controller"))?;
     let mut last = Vec::new();
     for _ in 0..5 {
         let mut buf = [0u8; FEATURE_LEN];
@@ -303,7 +304,7 @@ fn query(dev: &dyn SlotIo, setting: u8, retries: &mut u32) -> io::Result<(Option
             buf[0] = FEATURE_REPORT_ID;
             dev.get_feature(&mut buf)
         })
-        .map_err(stage("reply"))?;
+        .map_err(stage("no answer from the controller"))?;
         last = buf[..n].to_vec();
         if let Some(v) = parse_setting_reply(&last, setting) {
             return Ok((Some(v), last));
@@ -1270,7 +1271,7 @@ impl SteamController {
             if settling {
                 refusal(
                     io::ErrorKind::Other,
-                    "the controller is re-registering after the last write; try again in a moment",
+                    "the controller is reconnecting after the last change; try again in a moment",
                 )
             } else {
                 refusal(
@@ -1315,7 +1316,7 @@ impl SteamController {
             self.status.steam = true;
             return Err(refusal(
                 io::ErrorKind::Other,
-                "Steam or another program took the controller: not writing",
+                "Steam or another program took the controller, so nothing was sent",
             ));
         }
         Ok(())
@@ -2946,7 +2947,7 @@ mod tests {
             "the grace keeps it connected"
         );
         let e = r.d.set("buzz", &Value::Trigger).unwrap_err();
-        assert!(e.to_string().contains("re-registering"), "{e}");
+        assert!(e.to_string().contains("reconnecting"), "{e}");
         assert_eq!(r.outputs().len(), 1);
     }
 

@@ -326,7 +326,7 @@ Valve's Steam Controller from 2026, through its wireless puck (USB `28de:1304`).
 
 ### Fans and temperatures
 
-- Temperatures of the CPU, motherboard, NVMe drives and network adapter, fan speeds, and PWM channels with their mode, wherever the kernel has a driver for them
+- Temperatures of the CPU, motherboard, NVMe drives and network adapter, fan speeds, and fan outputs with their mode, wherever the kernel has a driver for them
 - The temperature and fan speeds of an NVIDIA graphics card, through NVIDIA's driver
 - A curve for each NVIDIA GPU fan: Automatic, Quiet, Balanced, Performance, Full speed or Custom. Custom starts from the curve that was on before (from Automatic: Balanced), and has a slider for the speed at 40, 50, 60, 70 and 80 °C; from 85 °C on it's always full speed. Picking another curve replaces your own speeds. It needs the optional [fan helper](#fan-helper).
 

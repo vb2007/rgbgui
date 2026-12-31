@@ -140,7 +140,7 @@ fn find_adapter() -> io::Result<Option<Adapter>> {
     let mut found: Vec<_> = i2c::adapters().into_iter().filter(is_our_adapter).collect();
     if found.len() > 1 {
         return Err(io::Error::other(
-            "more than one matching adapter, refusing to guess",
+            "this PC has more than one of this graphics card, so RGB GUI controls none of them",
         ));
     }
     Ok(found.pop())
@@ -176,7 +176,7 @@ fn open_i2c(adapter: &Adapter) -> io::Result<Box<dyn Bus>> {
     match find_adapter()? {
         Some(now) if now.dev == adapter.dev => Ok(Box::new(I2c::open(&now, ADDRESS)?)),
         _ => Err(io::Error::other(
-            "the GPU's adapter changed since detection",
+            "the graphics card has moved since RGB GUI started; restart RGB GUI",
         )),
     }
 }
@@ -186,12 +186,17 @@ pub fn identify(bus: &dyn Bus) -> io::Result<Identity> {
     bus.write(&IDENTIFY)?;
     let mut reply = [0; 4];
     bus.read(&mut reply)?;
-    let id = parse_identify(reply).map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let id = parse_identify(reply).map_err(|_| {
+        io::Error::other(format!(
+            "the card's light controller gave an unexpected answer ({reply:02x?})"
+        ))
+    })?;
     if id != REFERENCE {
         // An exact match on purpose. This card gave this reply (2026-12-22, #7), and the commands
         // were only ever tried on it. GCC takes more: byte 3 in {03, 06, 0F}, firmware 1.0 only.
         return Err(io::Error::other(format!(
-            "unrecognised controller firmware {id:?}, not writing"
+            "RGB GUI doesn't know the firmware of this card's light controller ({:02x?}), so it changes nothing",
+            id.0
         )));
     }
     Ok(id)
