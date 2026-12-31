@@ -200,8 +200,16 @@ pub fn bring_forward(ui: &AppWindow) -> Result<(), slint::PlatformError> {
     // asked for while closing waits on device writes: stay (see `on_close`)
     ui.global::<Backend>().set_finishing(false);
     ui.global::<Backend>().set_unsaved("".into());
-    ui.window().set_minimized(false);
+    let window = ui.window();
+    window.set_minimized(false);
     ui.global::<Backend>().set_out_of_sight(false);
+    // on Wayland a hidden window is made anew, and Slint 1.19 then leaves out its limits, that
+    // it was maximized, and a size the app didn't set itself (#984)
+    let maximized = window.is_maximized();
+    let size = window.size().to_logical(window.scale_factor());
+    if window.with_winit_window(|_| ()).is_none() && !maximized && size.width > 0.0 {
+        window.set_size(size);
+    }
     ui.show()?;
     // showing a visible window again makes Slint 1.19 forget a pending redraw: it froze on X11 (#540)
     ui.window().request_redraw();
@@ -209,6 +217,18 @@ pub fn bring_forward(ui: &AppWindow) -> Result<(), slint::PlatformError> {
         let weak = ui.as_weak();
         Timer::single_shot(Duration::from_millis(50), move || {
             if let Some(ui) = weak.upgrade() {
+                ui.window().with_winit_window(|w| {
+                    let (width, height) = (ui.get_least_width(), ui.get_least_height());
+                    let least = slint::LogicalSize::new(width, height)
+                        .to_physical(ui.window().scale_factor());
+                    w.set_min_inner_size(Some(winit::dpi::PhysicalSize::new(
+                        least.width,
+                        least.height,
+                    )));
+                    if maximized {
+                        w.set_maximized(true);
+                    }
+                });
                 focus(&ui);
             }
         });

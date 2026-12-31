@@ -419,6 +419,10 @@ export component AppWindow inherits Window {
     // for the e2e test: a press it loses by accident would leave a check empty
     out property <int> ignored-presses;
 
+    // for `bring_forward`
+    out property <length> least-width: self.min-width;
+    out property <length> least-height: self.min-height;
+
     function moved() {
         pause.start();
         pause.restart(); // a second move while it runs
