@@ -353,7 +353,9 @@ if [ -n "$read_here" ]; then
     done
     next="Next: log out and back in, or reboot, so your user can open the devices. Access goes
 to the user logged in at the seat (logind's uaccess), and access set by other software,
-such as OpenRGB's rules, stays until the device node is recreated: a reboot is surest.
+such as OpenRGB's rules, stays until the device node is recreated: a reboot is surest."
+    if [ -n "$late" ]; then next="Next: do what the warning below says."; fi
+    next="$next
 Note: the I2C rule gives the logged-in user the whole chipset SMBus, including the
 RAM sticks' SPD EEPROMs, as the README explains."
     run="from your app menu, or run: rgbgui"
@@ -392,22 +394,31 @@ on Wayland it isn't needed. To install it:
   openSUSE:       ${sudo}zypper install libxkbcommon-x11-0
 MSG
 esac
+as="${sudo:-SUDO_USER=$user }"
+if [ "$user" = root ]; then as="SUDO_USER=<your user name> "; fi
 if [ -n "$late" ]; then
-    as="${sudo:-SUDO_USER=$user }"
-    if [ "$user" = root ]; then as="SUDO_USER=<your user name> "; fi
-    # uninstall.sh removes the login autostart
-    case $autostart in yes | keep) option=" --autostart" ;; *) option= ;; esac
-    way="Install RGB GUI in /usr instead:
-${as}./uninstall.sh
-${as}./install.sh --prefix /usr$option"
+    # In this order uninstall.sh sees the other copy, and keeps what restores the settings at login (#1046).
+    way="Install RGB GUI in /usr as well, then remove this copy:
+${as}./install.sh --prefix /usr
+${as}./uninstall.sh"
     # openSUSE MicroOS and Kalpa: root can't write there either
     if [ ! -w /usr ]; then
-        way="For the devices, copy the two rule files to /etc: see \"Device permissions\" in the README."
+        way="For the devices, copy the two rule files to /etc, then reboot: see \"Device permissions\" in the
+README."
     fi
     cat >&2 <<MSG
 
 warning: this system (openSUSE, for example) mounts /usr/local too late at boot. After a reboot,
 devices can be missing and the fan helper doesn't run.
 $way
+MSG
+fi
+if [ "$real" = /usr ] && [ -e /usr/local/bin/rgbgui ] &&
+    [ "$(realpath /usr/local/bin/rgbgui)" != "$(realpath /usr/bin/rgbgui)" ]; then
+    cat >&2 <<MSG
+
+warning: another copy of RGB GUI is in /usr/local, and it's the one that starts, with its own
+device rules and fan helper. To use the one in /usr, remove the other:
+${as}./uninstall.sh
 MSG
 fi
