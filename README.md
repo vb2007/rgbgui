@@ -43,7 +43,9 @@ Then reboot, or log out and back in, so your user can open the devices, and open
 
 The installer puts the app in `/usr/local/bin`, its menu entry and icon in `/usr/local/share`, and the [device rules](#device-permissions) in `/usr/local/lib/udev/rules.d` and `/usr/local/lib/modules-load.d`, leaving `/etc` to you. Then it loads `i2c-dev` and reloads the udev rules. `--prefix /usr` installs under `/usr` instead; any other prefix works for the app, but udev, modules-load.d and systemd read only `/usr` and `/usr/local`. Use a prefix that belongs to root or to you: in another account's folder, that account can redirect or replace what gets installed. To upgrade, quit the app and run the new release's installer, with the same `--prefix` if you gave one: it replaces the files in place, and restarts the [fan helper](#fan-helper) if it's running. After an NVIDIA driver update it leaves the old helper running instead, until you reboot.
 
-If devices are missing or show "No permission" after a reboot on a system where `/usr/local` is a link into `/var` (Fedora Silverblue, Kinoite) or a separate mount (openSUSE by default), or without systemd (Void), copy the two rule files to `/etc` as well ([Device permissions](#device-permissions)). Keep them there, and copy the new ones over them after each upgrade. The app and the fan helper weren't tried on those systems.
+If devices are missing or show "No permission" after a reboot on a system where `/usr/local` is a link into `/var` (Fedora Silverblue, Kinoite), on openSUSE MicroOS and Kalpa, or without systemd (Void), copy the two rule files to `/etc` as well ([Device permissions](#device-permissions)). Keep them there, and copy the new ones over them after each upgrade. The app and the fan helper weren't tried on those systems.
+
+On openSUSE Tumbleweed and Leap, install with `sudo ./install.sh --prefix /usr`: `/usr/local` is a separate mount there by default, and at boot it comes too late for the device rules and the fan helper in it. If you already installed it without that, run `sudo ./uninstall.sh` first, which keeps your settings.
 
 It also installs the [fan helper](#fan-helper), turned off.
 
