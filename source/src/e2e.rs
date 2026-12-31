@@ -1489,7 +1489,8 @@ async fn recording_and_refusals_steps() {
         kb.message
     );
     refusal_keeps_focus(&ui, fn_led).await;
-    assert_eq!(ui.get_ignored_presses(), 0, "presses lost in the pause");
+    // only the second click on a key's row, meant for it
+    assert_eq!(ui.get_ignored_presses(), 1, "presses lost in the pause");
 }
 
 async fn popups_mouse_and_closing_steps() {
@@ -5916,6 +5917,10 @@ async fn macro_keyboard(ui: &AppWindow) {
         if height == 720.0 {
             once(0.0);
             once(60.0);
+            // the second click of a double click on that row does nothing (#1118)
+            let ignored = ui.get_ignored_presses();
+            once(60.0);
+            assert_eq!(ui.get_ignored_presses(), ignored + 1);
             until("a row above the button", || used() != before && !open()).await;
         }
     }
