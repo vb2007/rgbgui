@@ -71,7 +71,7 @@ enum Nvidia {
 }
 
 const NO_NVML: &str =
-    "install the NVIDIA driver's NVML (nvidia-utils) for readings, then restart RGB GUI";
+    "install the rest of NVIDIA's driver (nvidia-utils) for readings, then restart RGB GUI";
 
 /// Also without NVIDIA's own driver, so it doesn't say that there's no NVIDIA card.
 const NVIDIA_ONLY: &str = "RGB GUI can only control the fans of NVIDIA graphics cards, with \
@@ -516,7 +516,7 @@ fn fan_control(socket: &Path) -> Vec<Control> {
             // (a GPU's own section above shows its fans' duty)
             let duty = (fan["duty"].as_u64()).map_or("—".into(), |duty| format!("{duty} %"));
             let id = format!("{FAN}{id}.duty");
-            out.push(Control::new(&id, "Duty", Kind::Readout(duty)).group(&group));
+            out.push(Control::new(&id, "Speed", Kind::Readout(duty)).group(&group));
         }
         let mut note = fan["note"].as_str().map(String::from);
         // two of the helper's notes say this without knowing it (`AGAIN` and `BAD_NOTE` there)
@@ -652,7 +652,7 @@ fn sensors(root: &Path, stuck: &mut Stuck) -> Vec<Control> {
             Control::new(
                 "no_fans",
                 "Fan headers",
-                Kind::Readout("no fan sensors in hwmon".into()),
+                Kind::Readout("no fan sensors found".into()),
             )
             .group("Motherboard fans"),
         );
@@ -676,7 +676,7 @@ fn from_load<A: nvml::Api + 'static>(r: io::Result<A>) -> Nvidia {
     match r {
         Ok(n) => Nvidia::Loaded(Box::new(n)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Nvidia::Failed(NO_NVML.into()),
-        Err(e) => Nvidia::Failed(format!("NVML failed: {e}")),
+        Err(e) => Nvidia::Failed(format!("couldn't read from NVIDIA's driver: {e}")),
     }
 }
 
@@ -735,7 +735,7 @@ fn nvidia(state: &Nvidia, gpus: &[String], asleep: &dyn Fn(&str) -> bool) -> Vec
             )];
             match api.num_fans(gpu) {
                 Ok(n) => v.extend((0..n).map(|fan| {
-                    let duty = api.fan_duty(gpu, fan).map(|d| format!("duty {d} %"));
+                    let duty = api.fan_duty(gpu, fan).map(|d| format!("{d} %"));
                     let value = match (api.fan_rpm(gpu, fan), duty) {
                         (Ok(rpm), Ok(d)) => format!("{rpm} RPM, {d}"),
                         (_, d) => shown(d),
@@ -823,13 +823,15 @@ pub(crate) fn read(dir: &Path, file: &str) -> Option<String> {
 /// `it87952`, `nct6798`), so they're matched by prefix.
 fn chip_label(name: &str) -> String {
     match name {
-        "coretemp" | "k10temp" => format!("CPU ({name})"),
+        "coretemp" | "k10temp" => "CPU".into(),
         "gigabyte_wmi" => "Motherboard (Gigabyte WMI)".into(),
         n if ["it8", "nct6", "nct5"].iter().any(|p| n.starts_with(p)) => {
-            format!("Motherboard Super I/O ({name})")
+            format!("Motherboard ({name})")
         }
         "nvme" => "NVMe SSD".into(),
-        "acpitz" => "ACPI thermal zone".into(),
+        "acpitz" => "System (from the BIOS)".into(),
+        "amdgpu" => "AMD graphics card".into(),
+        "jc42" | "spd5118" => "RAM".into(),
         n if n.starts_with("r8169") => "Network adapter".into(),
         n => n.into(),
     }
@@ -838,10 +840,10 @@ fn chip_label(name: &str) -> String {
 /// The meaning of a `pwmN_enable` value, by the kernel's hwmon ABI.
 fn pwm_mode(enable: Option<&str>) -> String {
     match enable {
-        Some("0") => "0, no control (full speed)".into(),
-        Some("1") => "1, manual".into(),
-        Some(v) => format!("{v}, automatic (chip or BIOS curve)"),
-        None => "unknown".into(),
+        Some("0") => "no control (full speed)".into(),
+        Some("1") => "manual".into(),
+        Some(_) => "automatic (chip or BIOS curve)".into(),
+        None => "mode unknown".into(),
     }
 }
 
@@ -880,10 +882,10 @@ fn read_chip(dir: &Path, name: &str, group: &str) -> Vec<Control> {
                         .map_or("unreadable".into(), |v| format!("{v} RPM")),
                 ),
                 _ => (
-                    format!("PWM {n}"),
+                    format!("Fan output {n}"),
                     match read(dir, &format!("pwm{n}")).and_then(|v| v.parse::<u32>().ok()) {
                         Some(d) => format!(
-                            "{d}/255 ({} %), mode {}",
+                            "{} %, {}",
                             u64::from(d) * 100 / 255,
                             pwm_mode(read(dir, &format!("pwm{n}_enable")).as_deref())
                         ),
@@ -1016,15 +1018,15 @@ mod tests {
                 ("hwmon7/fan1_input", "Fan 1", "1234 RPM"),
                 (
                     "hwmon7/pwm1",
-                    "PWM 1",
-                    "128/255 (50 %), mode 2, automatic (chip or BIOS curve)"
+                    "Fan output 1",
+                    "50 %, automatic (chip or BIOS curve)"
                 ),
-                ("hwmon7/pwm2", "PWM 2", "255/255 (100 %), mode 1, manual"),
+                ("hwmon7/pwm2", "Fan output 2", "100 %, manual"),
             ]
         );
         assert!(
             c.iter()
-                .all(|c| c.group.as_deref() == Some("Motherboard Super I/O (it8689)"))
+                .all(|c| c.group.as_deref() == Some("Motherboard (it8689)"))
         );
         fs::remove_dir_all(root).unwrap();
     }
@@ -1061,7 +1063,7 @@ mod tests {
         );
         let c = sensors(&root, &mut Stuck::new());
         let get = |id: &str| readout(c.iter().find(|c| c.id == id).unwrap()).to_string();
-        assert_eq!(get("no_fans"), "no fan sensors in hwmon");
+        assert_eq!(get("no_fans"), "no fan sensors found");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1120,7 +1122,7 @@ mod tests {
             [
                 "NVMe SSD (nvme0)",
                 "NVMe SSD (nvme1)",
-                "ACPI thermal zone",
+                "System (from the BIOS)",
                 "Motherboard fans"
             ]
         );
@@ -1178,16 +1180,16 @@ mod tests {
         );
         let c = read_chip(&root.join("hwmon9"), "x", "x");
         assert_eq!(readout(&c[0]), "0.0 °C");
-        assert!(readout(&c[1]).starts_with("4294967295/255"));
+        assert!(readout(&c[1]).starts_with("1684300900 %"));
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn super_io_chips_are_known_by_their_model_prefix() {
         for n in ["it8689", "it87952", "it87", "nct6798", "nct5585"] {
-            assert_eq!(chip_label(n), format!("Motherboard Super I/O ({n})"));
+            assert_eq!(chip_label(n), format!("Motherboard ({n})"));
         }
-        assert_eq!(chip_label("amdgpu"), "amdgpu");
+        assert_eq!(chip_label("nouveau"), "nouveau");
     }
 
     #[test]
@@ -1265,8 +1267,8 @@ mod tests {
             shown(&Nvidia::Loaded(Box::new(fake))),
             [
                 (g.into(), "GPU temperature".into(), "39 °C".into()),
-                (g.into(), "Fan 1".into(), "0 RPM, duty 0 %".into()),
-                (g.into(), "Fan 2".into(), "duty 30 %".into()),
+                (g.into(), "Fan 1".into(), "0 RPM, 0 %".into()),
+                (g.into(), "Fan 2".into(), "30 %".into()),
             ]
         );
     }
@@ -1314,7 +1316,7 @@ mod tests {
             [(
                 "GPU".into(),
                 "NVIDIA GPU".into(),
-                "NVML failed: NVML too old: nvmlDeviceGetName missing; update the NVIDIA driver"
+                "couldn't read from NVIDIA's driver: NVML too old: nvmlDeviceGetName missing; update the NVIDIA driver"
                     .into()
             )]
         );
@@ -1580,7 +1582,7 @@ mod tests {
                 row("GPU fan 2", "Curve", "Balanced"),
                 row("GPU fan 2", "State", "running"),
                 row("Fan header 2 (it8689)", "Curve", "Automatic"),
-                row("Fan header 2 (it8689)", "Duty", "—"),
+                row("Fan header 2 (it8689)", "Speed", "—"),
                 row("Fan header 2 (it8689)", "State", "automatic"),
             ]
         );
