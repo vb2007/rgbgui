@@ -1114,6 +1114,23 @@ async fn controls_and_macros_steps() {
         find(&ui, "mock:keyboard/macros/keep").is_none(),
         "Keep left it open"
     );
+    // it opens over Save, so the second click of a double click neither closes nor answers it
+    let save = middle(&element(&ui, "mock:keyboard/macros/save"));
+    for down in [true, false, true, false] {
+        mouse(&ui, save, down);
+    }
+    sleep(Duration::from_millis(50)).await;
+    assert!(
+        find(&ui, "mock:keyboard/macros/keep").is_some(),
+        "a double click on Save closed the question"
+    );
+    assert_eq!(ui.global::<Backend>().get_macro_edit().steps.row_count(), 0);
+    assert!(ui.global::<Backend>().get_macro_edit().dirty, "saved");
+    key(&ui, "\u{1b}");
+    assert!(
+        find(&ui, "mock:keyboard/macros/keep").is_none(),
+        "Escape left it open"
+    );
     by_label(&ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
     assert!(!ui.global::<Backend>().get_macro_edit().dirty);
 
