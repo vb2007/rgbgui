@@ -1095,7 +1095,7 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
                 r();
                 b.invoke_say(format!("{name}: saved").into());
             }
-            Err(e) => b.set_scene_save_error(e.into()),
+            Err(e) => scene_refused(&b, e.into()),
         }
     });
     let (weak, st, r) = (ui.as_weak(), state.clone(), refresh.clone());
@@ -1113,9 +1113,10 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
                 r();
                 b.invoke_say(format!("{name}: deleted").into());
             }
-            Err(e) => ui
-                .global::<Backend>()
-                .set_scene_save_error(format!("Couldn't delete {name:?}: {e}").into()),
+            Err(e) => scene_refused(
+                &ui.global::<Backend>(),
+                format!("Couldn't delete {name:?}: {e}").into(),
+            ),
         }
     });
     let st = state.clone();
@@ -1613,6 +1614,16 @@ fn back((id, unplugged): (SharedString, bool), now: &Device) -> Option<SharedStr
         && (unplugged || !has_status(now))
         && now.controls.iter().any(|c| own(&c) && !c.disabled))
     .then(|| format!("{}: ready again", now.name).into())
+}
+
+/// Shows why a scene wasn't saved or deleted. The text is spoken when it changes; the same one once
+/// more is said here.
+fn scene_refused(backend: &Backend, why: SharedString) {
+    if backend.get_scene_save_error() == why {
+        backend.invoke_say(why);
+    } else {
+        backend.set_scene_save_error(why);
+    }
 }
 
 /// The device whose action this reply answers, and what a screen reader hears if the reply shows

@@ -2371,6 +2371,11 @@ async fn scenes_and_scrolling_steps() {
     let refusal = || ui.global::<Backend>().get_scene_save_error();
     until("refused", || !refusal().is_empty()).await;
     until("no Saved", || !says_saved()).await;
+    // the same refusal once more is said again (#1210)
+    let said = || ui.global::<Backend>().get_applied();
+    assert_ne!(said(), refusal());
+    press(&ui, "scenes/save");
+    until("refused again, said", || said() == refusal()).await;
     std::fs::write(&conf, as_saved).unwrap();
     press(&ui, "scenes/save");
     until("saved after all", says_saved).await;
