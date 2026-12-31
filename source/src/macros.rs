@@ -812,6 +812,7 @@ mod tests {
             name: "D".into(),
             kind: model::DeviceKind::Keyboard,
             status,
+            unsent: false,
             unsaved: None,
             controls: vec![model::Control::new("macros", "Macros", kind)],
             seq,

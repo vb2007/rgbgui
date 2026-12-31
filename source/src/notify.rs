@@ -203,6 +203,7 @@ mod tests {
             name: format!("Device {id}"),
             kind: DeviceKind::Headset,
             status: Status::Ok,
+            unsent: false,
             unsaved: None,
             controls: readout
                 .map(|t| vec![Control::new("battery", "Battery", Kind::Readout(t.into()))])
@@ -415,6 +416,7 @@ mod tests {
         ] {
             let stale = DeviceState {
                 status,
+                unsent: false,
                 ..low.clone()
             };
             let n = w.check(&[stale], start + Duration::from_secs(s));

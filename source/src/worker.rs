@@ -63,6 +63,9 @@ pub struct DeviceState {
     pub name: String,
     pub kind: DeviceKind,
     pub status: Status,
+    /// The change was refused, so nothing was sent for it: also when `status` tells of the read
+    /// after it, which failed.
+    pub unsent: bool,
     /// The last list read from the device: kept when a read fails.
     pub controls: Vec<Control>,
     /// See `Device::unsaved`.
@@ -965,6 +968,7 @@ impl Slot {
             name: self.name.clone(),
             kind: self.kind,
             status: Status::Ok,
+            unsent: false,
             controls: Vec::new(),
             unsaved: None,
             seq: 0,
@@ -1032,9 +1036,10 @@ impl Slot {
         }
         let lost = |e: &io::Error| e.raw_os_error() == Some(libc::ENODEV);
         // a read that fails tells more about the device than a refused change
-        let refused = back && matches!(&written, Err(e) if model::is_refusal(e));
+        let unsent = matches!(&written, Err(e) if model::is_refusal(e));
+        let refused = back && unsent;
         let result = match &written {
-            Err(e) if model::is_refusal(e) => read.and(written),
+            _ if unsent => read.and(written),
             _ => written.and(read),
         };
         let status = match result {
@@ -1072,6 +1077,7 @@ impl Slot {
             name: self.name.clone(),
             kind: self.kind,
             status,
+            unsent,
             controls,
             unsaved: self.call(|d| Ok(d.unsaved())).ok().flatten(),
             seq: 0,
@@ -1996,6 +2002,7 @@ mod tests {
         }
         // two presses: the second gets a copy of the first one's answer (#379)
         let told = |write: io::Error, read: Option<io::Error>| {
+            let marked = model::is_refusal(&write);
             let (tx, rx) = mpsc::channel();
             for _ in 0..2 {
                 tx.send(Command::Set {
@@ -2012,7 +2019,10 @@ mod tests {
             run(vec![device], rx, |u| updates.lock().unwrap().push(u));
             let all = updates.into_inner().unwrap().into_iter();
             all.filter_map(|u| match u {
-                Update::Device(d) if d.seq > 0 => Some(d.status),
+                Update::Device(d) if d.seq > 0 => {
+                    assert_eq!(d.unsent, marked, "whatever the read says");
+                    Some(d.status)
+                }
                 _ => None,
             })
             .collect::<Vec<_>>()
