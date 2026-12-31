@@ -3212,9 +3212,34 @@ async fn popups_keep_the_page(ui: &AppWindow) {
         let low = control().absolute_position().y + control().size().height - 10.0;
         resize(646.0, low);
         let end = control().absolute_position().y + control().size().height;
-        assert!(end <= low - 23.0, "the {what} ends at {end} of {low}");
+        // above the bar, which is 14 px high (#1094)
+        assert!(end <= low - 37.0, "the {what} ends at {end} of {low}");
         assert_eq!(ui.global::<Backend>().get_page_x(), 0.0, "{what}: sideways");
     }
+    // the bar under the page still scrolls it
+    use slint::platform::WindowEvent::{PointerMoved, PointerPressed, PointerReleased};
+    resize(646.0, 500.0);
+    let [from, to] = [330.0, 400.0].map(|x| slint::LogicalPosition::new(x, 500.0 - 24.0 - 7.0));
+    let button = PointerEventButton::Left;
+    for event in [
+        PointerMoved { position: from },
+        PointerPressed {
+            position: from,
+            button,
+        },
+        PointerMoved { position: to },
+        PointerReleased {
+            position: to,
+            button,
+        },
+    ] {
+        ui.window().dispatch_event(event);
+    }
+    let x = ui.global::<Backend>().get_page_x();
+    assert!(x < -70.0, "the bar moved the page to {x}");
+    resize(646.0, 480.0);
+    assert_eq!(ui.global::<Backend>().get_page_x(), x, "it didn't stay");
+    ui.global::<Backend>().set_page_x(0.0);
     resize(1100.0, 700.0);
     ui.global::<Backend>().set_page_y(0.0);
     ui.window().set_size(size);
@@ -4367,6 +4392,11 @@ async fn sliders(ui: &AppWindow) {
         mouse(ui, slider()(v), true);
         mouse(ui, slider()(v), false);
     };
+    // set by another program, beyond what the page offers: shown as it is, and left alone (#1095)
+    for v in [0.0, 9.0] {
+        reply(v).await;
+        assert_eq!((sent().await, shown()), (vec![], v.to_string()));
+    }
     reply(3.0).await;
     sleep(PAUSE).await;
 

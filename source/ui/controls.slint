@@ -34,8 +34,9 @@ export component ControlRow inherits VerticalLayout {
     pure function snap(v: float) -> float {
         control.step > 0 ? min(control.max, control.min + round((v - control.min) / control.step) * control.step) : v
     }
+    // A device's value above max is shown as it is, not as max (#1095).
     pure function fixed(v: float) -> string {
-        snap(v).to-fixed(control.step >= 1 || control.step <= 0 ? 0 : control.step >= 0.1 ? 1 : 2)
+        (v > control.max ? v : snap(v)).to-fixed(control.step >= 1 || control.step <= 0 ? 0 : control.step >= 0.1 ? 1 : 2)
     }
 
     // A widget's accessible description: its value, where it has one to tell, and the help.
