@@ -322,12 +322,17 @@ pub fn insist(ui: &AppWindow, may_hide: impl Fn() -> bool + 'static) {
 
 /// Not `bring_forward`, which takes an open question back: this only moves the window.
 pub fn show_again(ui: &AppWindow) {
+    hide(ui);
+    let _ = present(ui);
+}
+
+/// Hides the window so that the next show brings it to the current workspace, as it was.
+fn hide(ui: &AppWindow) {
     note_maximized(ui);
     let _ = ui.hide();
     if let Err(e) = withdraw(ui) {
         eprintln!("rgbgui: the window may stay on its workspace: {e}");
     }
-    let _ = present(ui);
 }
 
 /// Before the window is hidden: marco and openbox then forget that it was maximized (#1037).
@@ -716,7 +721,7 @@ pub fn on_close(
                 ui.global::<Backend>().set_finishing(false);
                 ui.global::<Backend>().set_unsaved("".into());
                 ui.global::<Backend>().set_out_of_sight(true);
-                note_maximized(&ui);
+                hide(&ui); // the answer below would do only a part of it (#1103)
             }
             return slint::CloseRequestResponse::HideWindow;
         }
