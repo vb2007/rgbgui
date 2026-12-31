@@ -276,6 +276,44 @@ component StateBanner inherits Banner {
     }
 }
 
+// A row that gives the page its size as plain values, which count as changed only when they differ.
+// Otherwise any new value in one row lays out the whole page anew, and a screen reader is told of
+// every control on it (#1209).
+component PageRow inherits Rectangle {
+    property <length> tall: body.preferred-height;
+    property <length> least: body.min-width;
+    height: root.tall;
+    min-width: root.least;
+
+    // the first time by hand: until a property is set, it still follows the row
+    property <bool> made;
+    init => {
+        root.made = true;
+    }
+    changed made => {
+        root.tall = body.preferred-height;
+        root.least = body.min-width;
+    }
+    property <length> new-tall: body.preferred-height;
+    changed new-tall => {
+        root.tall = self.new-tall;
+    }
+    property <length> new-least: body.min-width;
+    changed new-least => {
+        root.least = self.new-least;
+    }
+
+    body := VerticalLayout {
+        // placed by hand: else its size goes to the page by itself, too
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: self.preferred-height;
+        spacing: 6px;
+        @children
+    }
+}
+
 component DevicePage inherits VerticalLayout {
     in property <Device> device;
     in property <int> turns; // see ScrollPane
@@ -354,8 +392,7 @@ component DevicePage inherits VerticalLayout {
             alignment: start;
             spacing: 6px;
             padding-right: Theme.pad;
-            for c[i] in device.controls: row := VerticalLayout {
-                spacing: 6px;
+            for c[i] in device.controls: row := PageRow {
                 // The action pressed last stays in its place when rows above it change height, as
                 // a macro does that is read again after a reset. Only while it has the focus; not
                 // when the user edits the macro, as those buttons would move away from the pointer.
