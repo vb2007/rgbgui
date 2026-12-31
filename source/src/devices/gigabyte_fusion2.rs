@@ -573,6 +573,10 @@ fn encode_calibration(c: &Calibration) -> Packet {
 pub fn encode_lengths(h: Header, class: LengthClass, current: &Info) -> Packet {
     let mut n = current.length_nibbles;
     n[h as usize] = class as u8;
+    lengths_packet(n)
+}
+
+fn lengths_packet(n: [u8; 6]) -> Packet {
     let mut p = packet(CMD_LENGTHS);
     for i in 0..3 {
         p[2 + i] = (n[2 * i + 1] & 0x0f) << 4 | (n[2 * i] & 0x0f);
@@ -982,7 +986,12 @@ impl Fusion2 {
         dev: Box<dyn FeatureIo>,
         saved: impl FnOnce() -> Settings,
     ) -> io::Result<()> {
-        let info = read_info(&*dev)?;
+        let info = read_info(&*dev).inspect_err(|e| {
+            // it dropped off just now: the accent's note must not outlive its power (#1109)
+            if e.raw_os_error() == Some(libc::ENODEV) {
+                self.lose();
+            }
+        })?;
         let first = !self.calibration_loaded;
         if first {
             self.load_calibration(saved());
@@ -1575,15 +1584,38 @@ impl Fusion2 {
     /// `cc 34` for a header that is shown (effect, frame, ruler or test) and calibrated, when
     /// the controller's class doesn't fit its LED count (e.g. after a power cycle).
     fn length_for(&mut self, h: Header) -> Option<Packet> {
-        let n = self.headers[h as usize].leds.len();
+        if !self.owns_length(h) {
+            return None;
+        }
+        self.length_packet(h, self.headers[h as usize].leds.len())
+    }
+
+    fn owns_length(&self, h: Header) -> bool {
         let hs = &self.headers[h as usize];
         let shown =
             hs.ruler || hs.order_test || self.zones[header_zone_index(h)].mode != Mode::Unchanged;
-        if shown && n > 0 {
-            self.length_packet(h, n)
-        } else {
-            None
+        shown && !hs.leds.is_empty()
+    }
+
+    /// `cc 34` as it has to go out right now: another program may have changed the length of a
+    /// header this app doesn't show since the last read (#1109).
+    fn live_lengths(&mut self) -> io::Result<Packet> {
+        let dev = self.dev.as_deref().unwrap();
+        let info = read_info(dev).or_else(|e| match e.kind() {
+            // that program may have done it between the two answers
+            io::ErrorKind::InvalidData => read_info(dev),
+            _ => Err(e),
+        })?;
+        let mut n = info.length_nibbles;
+        for h in [Header::DLed1, Header::DLed2] {
+            if self.owns_length(h) {
+                n[h as usize] = LengthClass::for_count(self.headers[h as usize].leds.len()) as u8;
+            }
         }
+        if let Some(info) = &mut self.info {
+            info.length_nibbles = n;
+        }
+        Ok(lengths_packet(n))
     }
 
     /// Whether editing header `h` needs a `0x32`, and which headers' bits it would change.
@@ -2041,7 +2073,11 @@ impl Fusion2 {
                 }
                 self.last_effect = Some(Instant::now());
             }
-            self.dev.as_deref().unwrap().send_feature(p)?;
+            let p = match p[1] {
+                CMD_LENGTHS => self.live_lengths()?,
+                _ => *p,
+            };
+            self.dev.as_deref().unwrap().send_feature(&p)?;
             if p[1] == CMD_DIRECT_MASK {
                 (self.sleep)(self.switch_wait);
             }
@@ -3387,6 +3423,30 @@ mod tests {
         fs::remove_file(&dir).unwrap();
     }
 
+    /// The controller may have lost its power then, and with it the accent's reset (#1109).
+    #[test]
+    fn a_controller_that_drops_off_while_it_opens_takes_the_accents_note_with_it() {
+        let dir = std::env::temp_dir().join(format!("rgbgui-test-note-{}", std::process::id()));
+        let file = dir.join("rgbgui/accent-freed");
+        for (error, kept) in [
+            (libc::ENODEV, false),
+            // it's still there: another reset would only make every light blink
+            (libc::EPIPE, true),
+        ] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, format!("{} 0", boot_id())).unwrap();
+            let mut d = driver();
+            d.freed_file = Some(file.clone());
+            d.asleep = || Duration::ZERO;
+            assert!(d.accent_freed());
+            let (io, _) = answers(vec![Err(io::Error::from_raw_os_error(error))]);
+            let e = d.attach(io, Settings::new).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(error));
+            assert_eq!((file.exists(), d.accent_freed()), (kept, kept), "{error}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Stands in for the hidraw node: replies with the live 0x60 block, optionally short,
     /// and can fail every send like an unplugged device.
     /// Always replies with the live `0x60` block, so a `0x33` never shows in the read-back.
@@ -3649,6 +3709,88 @@ mod tests {
         }
         sim.lock().unwrap().sent = 0;
         (d, sim)
+    }
+
+    /// `cc 34` carries every header's length: what another program set meanwhile stays, except on
+    /// the headers this app shows (#1109).
+    #[test]
+    fn a_length_packet_keeps_what_another_program_set() {
+        let stat = |z| mode_index(z, Mode::Effect(EffectKind::Static));
+        let lengths = |sent: &[Packet]| -> Vec<Vec<u8>> {
+            let p = sent.iter().filter(|p| p[1] == CMD_LENGTHS);
+            p.map(|p| p[2..5].to_vec()).collect()
+        };
+        for batch in [false, true] {
+            let mut board = sim_board(100, &[("d_led1.mode", stat(Zone::DLed1))]);
+            assert_eq!(board.1.lock().unwrap().lengths, [0x02, 0, 0]);
+            // D_LED2 to 512, and headers this board doesn't have
+            board.1.lock().unwrap().lengths = [0x32, 0x14, 0x0f];
+            let shorter = [("d_led1.leds", Value::LedCount(40))];
+            let sent = sent_for(&mut board, &shorter, batch);
+            assert_eq!(lengths(&sent), [[0x31, 0x14, 0x0f]], "batch: {batch}");
+            // now D_LED2 is shown too: its length is ours, the rest still isn't
+            let sent = sent_for(&mut board, &[("d_led2.mode", stat(Zone::DLed2))], batch);
+            assert_eq!(lengths(&sent), [[0x21, 0x14, 0x0f]], "batch: {batch}");
+            // a length of ours that another program changed goes back with the next packet
+            board.1.lock().unwrap().lengths = [0x44, 0, 0];
+            let longer = [("d_led1.leds", Value::LedCount(300))];
+            let sent = sent_for(&mut board, &longer, batch);
+            assert_eq!(lengths(&sent), [[0x23, 0, 0]], "batch: {batch}");
+        }
+        // both headers in one batch: no packet puts back what was read before, also if the batch
+        // stops halfway
+        let both = [Zone::DLed1, Zone::DLed2]
+            .map(|z| (format!("{}.mode", ZONE_KEYS[zone_index(z)]), stat(z)));
+        for fail_at in [None, Some(1), Some(2), Some(3), Some(4)] {
+            let (mut d, sim) = sim_board(100, &[]);
+            sim.lock().unwrap().lengths = [0x44, 0x01, 0];
+            sim.lock().unwrap().fail_at = fail_at;
+            assert_eq!(d.apply_scene(&both).is_ok(), fail_at.is_none());
+            for sent in lengths(&sim.lock().unwrap().log) {
+                assert_eq!(sent, [0x22, 0x01, 0], "{fail_at:?}");
+            }
+        }
+    }
+
+    /// Another program can send its lengths between the two answers: that's no reason to fail, but
+    /// a controller that goes on like this, or that is gone, gets no length.
+    #[test]
+    fn two_different_answers_before_a_length_are_asked_for_once_more() {
+        let other = |b| Ok(answer_with(8, &[b]));
+        let lost = || Err(io::Error::from_raw_os_error(libc::EPIPE));
+        for batch in [false, true] {
+            for (next, works) in [
+                (
+                    vec![other(0x20), other(0x40), other(0x40), other(0x40)],
+                    true,
+                ),
+                (
+                    vec![other(0x20), other(0x40), other(0x20), other(0x40)],
+                    false,
+                ),
+                (vec![lost()], false),
+            ] {
+                let mut d = driver();
+                d.calibration_loaded = true;
+                d.save_calibration = false;
+                d.sleep = |_| {};
+                d.zones[zone_index(Zone::DLed1)].mode = Mode::Effect(EffectKind::Static);
+                let (io, log) = answers(next);
+                d.dev = Some(io);
+                let (id, count) = ("d_led1.leds", Value::LedCount(100));
+                let done = match batch {
+                    true => d.apply_scene(&[(id.into(), count)]).is_ok(),
+                    false => d.set(id, &count).is_ok(),
+                };
+                assert_eq!((done, d.dev.is_some()), (works, works), "batch: {batch}");
+                let sent = log.0.lock().unwrap();
+                let lengths = sent
+                    .iter()
+                    .find(|p| p[1] != CMD_INFO)
+                    .map(|p| p[1..5].to_vec());
+                assert_eq!(lengths, works.then(|| vec![CMD_LENGTHS, 0x42, 0, 0]));
+            }
+        }
     }
 
     /// A part of a longer frame may be on the strip when its change fails: the old, shorter
