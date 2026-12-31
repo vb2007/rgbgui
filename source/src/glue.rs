@@ -223,6 +223,8 @@ fn present(ui: &AppWindow) -> Result<(), slint::PlatformError> {
         .get()
         .filter(|_| window.is_maximized() || window.is_fullscreen());
     let size = usual.unwrap_or_else(|| window.size().to_logical(window.scale_factor()));
+    // two redraws: on X11 the resize comes only inside the first
+    PLACE.set(place(ui).map(|p| (p, 2)));
     if window.with_winit_window(|_| ()).is_none() && size.width > 0.0 {
         window.set_size(size);
         MAXIMIZE.set(usual.is_some() && window.is_maximized());
@@ -258,6 +260,8 @@ thread_local! {
     /// The window made anew was maximized. It is again only once the desktop has placed it: GNOME
     /// would else go back to a place under its top bar.
     static MAXIMIZE: Cell<bool> = const { Cell::new(false) };
+    /// The page's place before a resize, and at how many redraws to go back to it.
+    static PLACE: Cell<Option<(Place, u8)>> = const { Cell::new(None) };
     /// Frames `insist` still waits for, and its timer: a second click starts both again.
     static FRAMES: Cell<u8> = const { Cell::new(0) };
     static INSIST: Timer = Timer::default();
@@ -296,6 +300,41 @@ pub fn insist(ui: &AppWindow, may_hide: impl Fn() -> bool + 'static) {
 pub fn show_again(ui: &AppWindow) {
     let _ = ui.hide();
     let _ = present(ui);
+}
+
+/// Where the page and its focused control stand.
+#[derive(Clone, Copy)]
+pub struct Place {
+    page: f32,
+    window: f32,
+    /// the control's top, in the window
+    control: f32,
+}
+
+/// `None` without a control that has the focus.
+pub fn place(ui: &AppWindow) -> Option<Place> {
+    let window = slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window());
+    let item = window.focus_item.borrow().upgrade()?;
+    let size = ui.window().size().to_logical(ui.window().scale_factor());
+    Some(Place {
+        page: ui.global::<Backend>().get_page_y(),
+        window: size.height,
+        control: item.map_to_window(item.geometry().origin).y,
+    })
+}
+
+/// Slint 1.19 scrolls to the focused control at every resize, also when a window is shown again
+/// (#1022). That's right for one that was wholly in sight: it stays so. That moves the page no
+/// further than the window became lower and the control moved within the page. Any other goes
+/// back out of sight, and the page to where it was.
+pub fn keep_place(ui: &AppWindow, was: Place) {
+    let Some(now) = place(ui) else { return };
+    let down = was.page - now.page;
+    let shifted = (now.control - now.page) - (was.control - was.page);
+    let most = (was.window - now.window).max(0.0) + shifted.max(0.0);
+    if down > most + 1.0 || down < shifted.min(0.0) - 1.0 {
+        ui.global::<Backend>().set_page_y(was.page);
+    }
 }
 
 fn focus(ui: &AppWindow) -> Option<()> {
@@ -1488,8 +1527,19 @@ fn record_callbacks(ui: &AppWindow, state: &Arc<Mutex<MacroState>>) {
                     ui.window().with_winit_window(|w| w.request_redraw());
                 }
             }
+            // this comes before Slint sees it; the first of several has the place
+            WindowEvent::Resized(_) if PLACE.get().is_none() => {
+                PLACE.set(weak.upgrade().and_then(|ui| place(&ui)).map(|p| (p, 1)));
+            }
             WindowEvent::RedrawRequested => {
                 if let Some(ui) = weak.upgrade() {
+                    if let Some((was, times)) = PLACE.take() {
+                        keep_place(&ui, was);
+                        if times > 1 {
+                            PLACE.set(Some((was, times - 1)));
+                            ui.window().with_winit_window(|w| w.request_redraw());
+                        }
+                    }
                     let known = ui.window().with_winit_window(|w| {
                         // Hyprland says that it's maximized only just after giving the focus:
                         // surely known once it has shown a frame drawn with the focus

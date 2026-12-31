@@ -2975,6 +2975,31 @@ async fn popups_keep_the_page(ui: &AppWindow) {
     key(ui, "\n");
     until("About from its button again", || about(ui).is_some()).await;
     key(ui, "\u{1b}");
+    until("no About", || about(ui).is_none()).await;
+
+    // a resize brings back only a control that was in sight (#1022)
+    ui.global::<Backend>().set_page_y(0.0);
+    single_click(ui, MODE).await;
+    until("the list", || list().is_some()).await;
+    key(ui, "\u{1b}");
+    until("no list", || list().is_none()).await;
+    let resize = |width: f32, height: f32| {
+        let was = crate::glue::place(ui).unwrap();
+        ui.window().set_size(slint::LogicalSize::new(width, height));
+        let slints = page_y();
+        crate::glue::keep_place(ui, was);
+        slints
+    };
+    let e = element(ui, MODE);
+    let slints = resize(1100.0, e.absolute_position().y + e.size().height - 10.0);
+    assert!(slints < 0.0, "Slint didn't scroll to the drop-down");
+    assert_eq!(page_y(), slints, "it went out of sight");
+    resize(1100.0, 600.0);
+    let at = away().await;
+    for (width, height) in [(1100.0, 500.0), (960.0, 500.0), (1100.0, 600.0)] {
+        assert_ne!(resize(width, height), at, "Slint left the page alone");
+        assert_eq!(page_y(), at, "{width}x{height} scrolled the page");
+    }
     ui.global::<Backend>().set_page_y(0.0);
     ui.window().set_size(size);
 }
