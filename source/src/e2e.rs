@@ -1516,6 +1516,7 @@ async fn popups_mouse_and_closing_steps() {
         count: 2,
         ..none.clone()
     });
+    a_resize_closes_popups(&ui).await;
     let send = connection.sender();
     for (opener, inside) in popups {
         if opener.ends_with("/save") {
@@ -3827,6 +3828,102 @@ async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
     key(ui, &slint::SharedString::from(Key::Backspace));
     set(ui, "mock:keyboard/mode", &mode);
     barrier(ui).await;
+}
+
+/// A resize closes whatever pop-up is open (#1039): Slint leaves most where they were, so below the
+/// window's new edge one would still have the keyboard. The focus goes back to what opened it, which
+/// stays in sight, and the page moves only for that. With the macro editor open and a GIF loaded.
+async fn a_resize_closes_popups(ui: &AppWindow) {
+    let backend = ui.global::<Backend>();
+    let tall = ui.window().size();
+    let window = i_slint_core::window::WindowInner::from_pub(ui.window());
+    let open = || !window.active_popups().is_empty();
+    // around Slint's part, as the glue does at a real one
+    let resize = |width: u32, height: u32| {
+        let was = crate::glue::before_resize(ui, width, height).unwrap();
+        (ui.window()).set_size(slint::PhysicalSize::new(width, height));
+        crate::glue::keep_place(ui, was);
+    };
+    let none = backend.get_picture();
+    backend.set_picture(crate::PictureEdit {
+        device: "mock:keyboard".into(),
+        control: "screen".into(),
+        path: "/a.png".into(),
+        loaded: true,
+        ..none.clone()
+    });
+    let saved = crate::SavedScene {
+        name: "a".into(),
+        ..Default::default()
+    };
+    let scenes = backend.get_saved_scenes();
+    backend.set_saved_scenes(ModelRc::new(VecModel::from(vec![saved])));
+    for opener in [
+        "mock:keyboard/color",
+        "mock:keyboard/mode",
+        "mock:keyboard/reset",
+        "mock:keyboard/macros/step/0/key",
+        "mock:keyboard/macros/save",
+        "mock:keyboard/animation/upload",
+        "Upload the picture to Picture 1",
+        "scenes/saved/0/delete",
+    ] {
+        if opener.ends_with("/save") {
+            // emptied, so saving it asks
+            while backend.get_macro_edit().steps.row_count() > 0 {
+                by_label(ui, "Delete Macro 1 step 1").invoke_accessible_default_action();
+            }
+        }
+        if opener.starts_with("scenes") {
+            press(ui, "scenes");
+        }
+        let button = || {
+            find(ui, opener).or_else(|| ElementHandle::find_by_accessible_label(ui, opener).next())
+        };
+        until(opener, || button().is_some()).await;
+        // the opener low in the window, unless it's near the page's top
+        resize(1100, 6000);
+        settled(ui).await;
+        let y = button().unwrap().absolute_position().y;
+        resize(1100, 700);
+        settled(ui).await;
+        backend.set_page_y((520.0 - y).min(0.0));
+        settled(ui).await;
+        let left = slint::platform::PointerEventButton::Left;
+        button().unwrap().single_click(left).await;
+        until(opener, open).await;
+        resize(1100, 700);
+        sleep(Duration::from_millis(100)).await;
+        assert!(open(), "{opener}: the same size closed it");
+        // lower with the opener still in sight, narrower, and so low that it wouldn't be
+        let end = || {
+            let button = button().expect("the opener is out of sight");
+            button.absolute_position().y + button.size().height
+        };
+        for (width, height) in [(1100, 640), (1000, 640), (1000, 440)] {
+            let (page, before, low) = (backend.get_page_y(), end(), height as f32);
+            resize(width, height);
+            assert!(!open(), "{opener}: open at {width}x{height}");
+            settled(ui).await;
+            assert!(end() <= low, "{opener} ends at {} of {low}", end());
+            if before <= low {
+                assert_eq!(backend.get_page_y(), page, "{opener}: the page moved");
+            }
+            key(ui, "\n");
+            assert!(
+                open(),
+                "{opener}: the focus isn't on it at {width}x{height}"
+            );
+        }
+        key(ui, "\u{1b}");
+        until("no pop-up", || !open()).await;
+        ui.window().set_size(tall);
+        sleep(PAUSE).await;
+    }
+    backend.set_picture(none);
+    backend.set_saved_scenes(scenes);
+    select(ui, "mock:keyboard").await;
+    by_label(ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
 }
 
 /// The arrow keys keep the selected device in sight in a list longer than the window (#632).
