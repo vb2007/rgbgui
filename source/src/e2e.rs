@@ -4543,7 +4543,7 @@ async fn show_under_a_name_error(ui: &AppWindow) {
 async fn scenes_page_stays(ui: &AppWindow) {
     let backend = ui.global::<Backend>();
     let size = ui.window().size();
-    (ui.window()).set_size(slint::LogicalSize::new(1100.0, 720.0));
+    (ui.window()).set_size(slint::LogicalSize::new(1100.0, 750.0));
     let row = |i: usize, button: &str| find(ui, &format!("scenes/saved/{i}/{button}"));
     let y = |i, button| row(i, button).map(|e| e.absolute_position().y);
     let settled = || settled(ui);
