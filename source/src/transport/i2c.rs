@@ -153,7 +153,7 @@ impl I2c {
         if n != buf.len() {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                format!("short i2c read: {n} of {}", buf.len()),
+                format!("the device sent only {n} of {} bytes", buf.len()),
             ));
         }
         Ok(())
@@ -173,7 +173,7 @@ impl I2c {
         if n != data.len() {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
-                format!("short i2c write: {n} of {}", data.len()),
+                format!("the device took only {n} of {} bytes", data.len()),
             ));
         }
         Ok(())
