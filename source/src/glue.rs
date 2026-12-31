@@ -219,11 +219,13 @@ fn present(ui: &AppWindow) -> Result<(), slint::PlatformError> {
     ui.global::<Backend>().set_out_of_sight(false);
     // on Wayland a hidden window is made anew, and Slint 1.19 then leaves out its limits, that
     // it was maximized, and a size the app didn't set itself (#984)
-    let usual = SIZE.get().filter(|_| window.is_maximized());
-    let maximized = usual.is_some();
+    let usual = SIZE
+        .get()
+        .filter(|_| window.is_maximized() || window.is_fullscreen());
     let size = usual.unwrap_or_else(|| window.size().to_logical(window.scale_factor()));
     if window.with_winit_window(|_| ()).is_none() && size.width > 0.0 {
         window.set_size(size);
+        MAXIMIZE.set(usual.is_some() && window.is_maximized());
     }
     ui.show()?;
     // showing a visible window again makes Slint 1.19 forget a pending redraw: it froze on X11 (#540)
@@ -240,9 +242,6 @@ fn present(ui: &AppWindow) -> Result<(), slint::PlatformError> {
                         least.width,
                         least.height,
                     )));
-                    if maximized {
-                        w.set_maximized(true);
-                    }
                 });
                 focus(&ui);
             }
@@ -252,11 +251,16 @@ fn present(ui: &AppWindow) -> Result<(), slint::PlatformError> {
 }
 
 thread_local! {
-    /// The window's last size while it wasn't maximized, to go back to (#1006). None on Hyprland,
-    /// which calls every window maximized: there it must not be asked for.
+    /// The window's last size while it was neither maximized nor full screen, to go back to
+    /// (#1006). None on Hyprland, which calls every window maximized: there it must not be asked
+    /// for.
     static SIZE: Cell<Option<slint::LogicalSize>> = const { Cell::new(None) };
-    /// Frames `insist` still waits for.
+    /// The window made anew was maximized. It is again only once the desktop has placed it: GNOME
+    /// would else go back to a place under its top bar.
+    static MAXIMIZE: Cell<bool> = const { Cell::new(false) };
+    /// Frames `insist` still waits for, and its timer: a second click starts both again.
     static FRAMES: Cell<u8> = const { Cell::new(0) };
+    static INSIST: Timer = Timer::default();
 }
 
 /// For the tray, whose click no toolkit hands on as the user's wish to the compositor: many then
@@ -266,11 +270,12 @@ thread_local! {
 /// there: without it, hiding the window ends the app. A second launch (#1016) asks `may_hide`.
 pub fn insist(ui: &AppWindow, may_hide: impl FnOnce() -> bool + 'static) {
     // Wayland tells only by asking for no frames that a window is out of sight. The first redraw
-    // comes in any case, the second once the compositor has shown the first.
-    FRAMES.set(2);
+    // comes in any case, each further one once the compositor has shown the one before. Some
+    // (niri) ask unseen windows for one a second, so one alone proves nothing.
+    FRAMES.set(3);
     ui.window().with_winit_window(|w| w.request_redraw());
     let weak = ui.as_weak();
-    Timer::single_shot(Duration::from_millis(300), move || {
+    let decide = move || {
         let unseen = FRAMES.take() > 0;
         if let Some(ui) = weak.upgrade()
             && ui.window().is_visible()
@@ -283,7 +288,8 @@ pub fn insist(ui: &AppWindow, may_hide: impl FnOnce() -> bool + 'static) {
         {
             show_again(&ui);
         }
-    });
+    };
+    INSIST.with(|t| t.start(TimerMode::SingleShot, Duration::from_millis(300), decide));
 }
 
 /// Not `bring_forward`, which takes an open question back: this only moves the window.
@@ -1490,8 +1496,11 @@ fn record_callbacks(ui: &AppWindow, state: &Arc<Mutex<MacroState>>) {
                         let known = focused && w.has_focus();
                         focused = w.has_focus();
                         if known && !w.is_maximized() && w.fullscreen().is_none() {
-                            let size = w.inner_size().to_logical(w.scale_factor());
+                            let size = w.inner_size().to_logical(ui.window().scale_factor().into());
                             SIZE.set(Some(slint::LogicalSize::new(size.width, size.height)));
+                        }
+                        if known && MAXIMIZE.take() {
+                            w.set_maximized(true);
                         }
                         if focused && !known || FRAMES.get() > 0 {
                             FRAMES.set(FRAMES.get().saturating_sub(1));
