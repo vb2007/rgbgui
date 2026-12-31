@@ -268,8 +268,10 @@ export component FitComboBox inherits Rectangle {
                     self.focus();
                 }
             }
-            changed has-focus => {
-                Backend.note-focus(root.aid, self.has-focus);
+            // also while the list has it: a new row gets it back all the same (#1176)
+            property <bool> here: self.has-focus || root.open;
+            changed here => {
+                Backend.note-focus(root.aid, self.here);
             }
             accessible-id: root.aid;
             accessible-expanded: root.open;
