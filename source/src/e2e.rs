@@ -2472,6 +2472,7 @@ async fn scenes_and_scrolling_steps() {
     scenes_page_clicks(&ui).await;
     results_keep_focus_in_sight(&ui).await;
     show_under_a_name_error(&ui).await;
+    scenes_page_tells(&ui).await;
     rgbgui::config::save_in(rgbgui::config::SCENES, "scenes", &Default::default()).unwrap();
     press(&ui, "device:mock:keyboard");
     until("device page", || find(&ui, "scenes/kind").is_none()).await;
@@ -5306,6 +5307,122 @@ async fn scenes_page_clicks(ui: &AppWindow) {
         assert!(find(ui, "scenes/confirm").is_none(), "{id}: Enter asks");
     }
     set(ui, "scenes/save-name", "");
+    ui.window().set_size(size);
+}
+
+/// #1204: why a scene couldn't be deleted or saved is in sight, and the results stay in sight for
+/// who scrolled up to read them.
+async fn scenes_page_tells(ui: &AppWindow) {
+    use rgbgui::config::{SCENES, save_in, try_load_in};
+    let backend = ui.global::<Backend>();
+    let size = ui.window().size();
+    let height = |h: f32| ui.window().set_size(slint::LogicalSize::new(1100.0, h));
+    let top = |e: ElementHandle| e.absolute_position().y;
+    let bottom = |e: ElementHandle| e.absolute_position().y + e.size().height;
+    let last = backend.get_saved_scenes().row_count() - 1;
+    let name = |i| backend.get_saved_scenes().row_data(i).unwrap().name;
+    let to_the_end = || {
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                position: slint::LogicalPosition::new(1000.0, 400.0),
+                delta_x: 0.0,
+                delta_y: -5000.0,
+            })
+    };
+    // edited by hand meanwhile: these are refused
+    let file = try_load_in(SCENES, "scenes").unwrap();
+    let mut edited = file.clone();
+    for name in [name(0).as_str(), name(last).as_str(), "fresh"] {
+        edited.insert(name.into(), "by hand".into());
+    }
+    save_in(SCENES, "scenes", &edited).unwrap();
+    let in_sight = |what: &str, low: f32| {
+        let error = backend.get_scene_save_error();
+        assert!(!error.is_empty(), "{what}: not refused");
+        let (field, why) = (
+            find(ui, "scenes/save-name"),
+            ElementHandle::find_by_accessible_label(ui, &error).next(),
+        );
+        let field = top(field.unwrap_or_else(|| panic!("{what}: no field in sight")));
+        let why = bottom(why.unwrap_or_else(|| panic!("{what}: no reason in sight")));
+        assert!(
+            field >= 0.0 && why <= low,
+            "{what}: {field} to {why} of {low}"
+        );
+    };
+    height(670.0);
+    settled(ui).await;
+    to_the_end();
+    let id = format!("scenes/saved/{last}/delete");
+    until("the end of the list", || find(ui, &id).is_some()).await;
+    sleep(PAUSE).await;
+    press(ui, &id);
+    press(ui, "scenes/confirm");
+    settled(ui).await;
+    sleep(Duration::from_millis(600)).await; // Slint scrolls smoothly
+    in_sight("Delete", 670.0);
+
+    backend.set_scene_kind(1);
+    backend.set_scene_a(slint::Color::from_rgb_u8(3, 2, 1)); // or there's nothing to replace
+    for new in [false, true] {
+        backend.set_scene_save_error("".into());
+        height(6000.0);
+        backend.set_page_y(0.0);
+        settled(ui).await;
+        let name = if new { "fresh".into() } else { name(0) };
+        set(ui, "scenes/save-name", &name);
+        settled(ui).await;
+        let low = bottom(element(ui, "scenes/save-name")) + 2.0;
+        height(low);
+        settled(ui).await;
+        sleep(PAUSE).await;
+        single_click(ui, "scenes/save-name").await;
+        if new {
+            key(ui, "\t");
+            key(ui, " ");
+        } else {
+            press(ui, "scenes/save");
+            press(ui, "scenes/confirm");
+        }
+        settled(ui).await;
+        in_sight(if new { "Save" } else { "Replace" }, low);
+    }
+    save_in(SCENES, "scenes", &file).unwrap();
+    backend.set_scene_save_error("".into());
+    set(ui, "scenes/save-name", "");
+
+    height(670.0);
+    let id = format!("scenes/saved/{last}/apply");
+    for read in [false, true] {
+        backend.set_scene_results(Default::default());
+        backend.set_scene_summary("".into());
+        settled(ui).await;
+        to_the_end();
+        settled(ui).await;
+        sleep(PAUSE).await;
+        press(ui, &id);
+        frame(ui); // "sent to the devices…"
+        let up = if read {
+            0.0
+        } else {
+            backend.get_page_y() + 20.0
+        };
+        backend.set_page_y(up);
+        let place = || find(ui, &id).map(top);
+        let before = place();
+        until("the results", || {
+            backend.get_scene_results().row_count() > 0
+        })
+        .await;
+        settled(ui).await;
+        if read {
+            assert_eq!(backend.get_page_y(), 0.0, "the page left the results");
+        } else {
+            assert!(before.is_some());
+            assert_eq!(place(), before, "a step up let go of the list");
+        }
+    }
+    backend.set_page_y(0.0);
     ui.window().set_size(size);
 }
 
