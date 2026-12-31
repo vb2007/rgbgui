@@ -898,9 +898,22 @@ async fn controls_and_macros_steps() {
             .is_none()
     })
     .await;
-    // in a low window the list comes into view with the keys that change it (#875)
     let search = by_label(&ui, "Search Layer 1 actions");
     search.single_click(PointerEventButton::Left).await;
+    // Enter takes the first match of a search, and nothing before one: an action without a name,
+    // which isn't listed, or a space is none (#1081)
+    let nameless = control(&ui, "mock:keyboard", "layer1").options;
+    assert!(nameless.iter().any(|o| o.is_empty()));
+    for (typed, picks) in [("", false), (" ", false), ("v", true)] {
+        set_by_label(&ui, "Search Layer 1 actions", "");
+        for text in [typed, "\n"].into_iter().filter(|t| !t.is_empty()) {
+            key(&ui, text);
+        }
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(apply().accessible_enabled(), Some(picks), "{typed:?}");
+    }
+    set_by_label(&ui, "Search Layer 1 actions", "");
+    // in a low window the list comes into view with the keys that change it (#875)
     let tall = ui.window().size();
     for typed in ["v", "\u{f701}"] {
         ui.window().set_size(slint::LogicalSize::new(1400.0, 440.0));

@@ -620,8 +620,9 @@ fn keymap() -> Kind {
     let mut actions = vec![Some(Action::Named(0)); keys.len()];
     actions[0] = Some(Action::Named(2));
     *actions.last_mut().unwrap() = None;
+    // the last one isn't listed, as what the AK820 always refuses on a layer (#1059)
     let options = [
-        "Default", "Disabled", "Macro 1", "Macro 2", "Vol +", "Vol -",
+        "Default", "Disabled", "Macro 1", "Macro 2", "Vol +", "Vol -", "",
     ];
     Kind::KeyMap {
         keys,
