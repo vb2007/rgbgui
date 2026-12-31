@@ -33,7 +33,12 @@ impl HidrawNode {
 
 /// All hidraw nodes of VID:PID.
 pub fn find(vid: u16, pid: u16) -> Vec<HidrawNode> {
-    enumerate(Path::new("/sys"))
+    find_in(Path::new("/sys"), vid, pid)
+}
+
+/// All hidraw nodes of VID:PID under `sys` (`/sys`, or a fake tree in tests).
+pub fn find_in(sys: &Path, vid: u16, pid: u16) -> Vec<HidrawNode> {
+    enumerate(sys)
         .into_iter()
         .filter(|n| n.vid == vid && n.pid == pid)
         .collect()

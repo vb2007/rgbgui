@@ -1652,6 +1652,8 @@ fn publish_macro(ui: &AppWindow, mut view: crate::MacroEdit) {
         }
         view.steps = old.clone();
     }
+    let on = backend.get_devices().iter().find(|d| d.id == view.device);
+    view.device_name = on.map_or_else(|| view.device.clone(), |d| d.name);
     backend.set_macro_edit(view);
 }
 

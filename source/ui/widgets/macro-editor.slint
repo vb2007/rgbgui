@@ -442,10 +442,25 @@ export component MacroEditor inherits VerticalLayout {
     // Under the slot, not beside it: beside it, it ran past the page's edge at 960 px. Its place
     // is kept while it says nothing, so the first edit doesn't move the page.
     Text {
-        text: !root.editing && !Backend.macro-edit.dirty ? "Pick a slot to see or edit its steps." : root.editing ? "Save or discard the changes to pick another slot." : "Save or discard the changes to " + Backend.macro-edit.name + " first.";
+        text: !root.editing && !Backend.macro-edit.dirty ? "Pick a slot to see or edit its steps." : root.editing ? "Save or discard the changes to pick another slot." : "Save or discard the changes to " + Backend.macro-edit.name + " on " + Backend.macro-edit.device-name + " first.";
         visible: !root.editing || Backend.macro-edit.dirty;
         wrap: word-wrap;
         color: Theme.muted;
+    }
+    // here too: the other device's page has no macros while it can't be changed (a G502 without
+    // its cable), and the unsaved macro would block every slot list
+    if Backend.macro-edit.dirty && !root.dirty: HorizontalLayout {
+        alignment: start;
+
+        Button {
+            text: "Discard changes";
+            accessible-label: "Discard the changes to " + Backend.macro-edit.name + " on " + Backend.macro-edit.device-name;
+            accessible-id: root.aid + "/discard-other";
+            enabled: !Backend.macro-edit.saving;
+            clicked => {
+                Backend.macro-discard();
+            }
+        }
     }
 
     if editing && !root.enabled: Text {
