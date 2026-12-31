@@ -5347,6 +5347,11 @@ async fn scenes_page_stays(ui: &AppWindow) {
     backend.set_scene_results(Default::default());
     backend.set_scene_summary("".into());
     settled().await;
+    // wholly in sight with any font, or the click would bring it there
+    let shown = row(8, "apply").expect("row 8");
+    let end = shown.absolute_position().y + shown.size().height;
+    (ui.window()).set_size(slint::LogicalSize::new(1100.0, end + 10.0));
+    settled().await;
     let before = y(8, "apply");
     assert!(before.is_some());
     press(ui, "scenes/saved/8/apply");
