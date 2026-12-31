@@ -229,7 +229,7 @@ On its cable (USB `046d:c08d`).
 
 - The active onboard profile: 5 DPI levels, the default and sniper level, report rate, the lighting of the DPI lights and the logo (effect, colour, period, brightness) and the 11 buttons (left click stays left click; only its G-Shift action can change)
 - "G-Shift buttons": what each button does while a button set to G-Shift is held, where the mouse reports them
-- Button actions: mouse buttons, DPI and profile functions, G-Shift, media, browser and system keys (such as browser back, calculator and lock screen), shortcuts (such as copy, Alt+Tab and new tab), a key with modifiers, or one of the macros 1–10
+- Button actions: mouse buttons, DPI and profile functions, G-Shift, media, browser and system keys (such as browser back, calculator and lock screen), shortcuts (such as copy, Alt+Tab and new tab), a key with modifiers, or one of the macros 1–10. "The button's own function" puts a button back to what the mouse's factory settings have for it.
 - Macros of keys, media keys, mouse buttons, delays, scrolling (also sideways) and pointer moves. Keys can be recorded, as in the keyboard's macros; media keys aren't recorded, so add them by hand. All were tried on the mouse; of the mouse buttons, only the left one.
 - The current DPI level, switching profiles and loading the factory settings
 - Read-only: battery and firmware

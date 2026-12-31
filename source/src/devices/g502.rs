@@ -1106,8 +1106,13 @@ const MACRO_STEPS: [StepKind; 6] = [
     StepKind::Scroll,
 ];
 
-fn actions_names() -> Vec<String> {
-    actions().into_iter().map(|(n, _)| n).collect()
+/// The last named option: what the button does in the factory profile (#1071).
+const OWN_FUNCTION: &str = "The button's own function";
+
+/// The options before the macros: `actions`, then `OWN_FUNCTION`.
+pub fn actions_names() -> Vec<String> {
+    let names = actions().into_iter().map(|(n, _)| n);
+    names.chain([OWN_FUNCTION.to_string()]).collect()
 }
 
 pub const EFFECTS: [&str; 4] = ["Off", "Fixed colour", "Colour cycle", "Breathing"];
@@ -2208,18 +2213,22 @@ impl<T: Read + Write> Session<T> {
         switched.and(shown)
     }
 
+    /// The factory profile in the mouse's ROM.
+    fn factory_profile(&mut self) -> io::Result<Profile> {
+        let rom = parse_directory(&self.cached_sector(ROM_BASE)?);
+        match rom.first() {
+            Some(&(sector, _)) if (ROM_BASE..=ROM_BASE + self.roms).contains(&sector) => {
+                Ok(Profile(self.cached_sector(sector)?))
+            }
+            _ => Err(refuse(
+                "the mouse shows no factory settings the app can read",
+            )),
+        }
+    }
+
     /// Stages the ROM factory profile into the active profile; Save writes it.
     pub fn stage_factory(&mut self) -> io::Result<()> {
-        let rom = parse_directory(&self.read_sector(ROM_BASE)?);
-        let &(sector, _) = rom
-            .first()
-            .ok_or_else(|| io::Error::other("no ROM profile"))?;
-        if !(ROM_BASE..=ROM_BASE + self.roms).contains(&sector) {
-            return Err(io::Error::other(format!(
-                "odd ROM directory entry {sector:#06X}"
-            )));
-        }
-        self.staged = Profile(self.read_sector(sector)?);
+        self.staged = self.factory_profile()?;
         self.last_led = [FIRST_LED; ZONES];
         Ok(())
     }
@@ -2275,14 +2284,14 @@ impl<T: Read + Write> Session<T> {
     }
 
     /// What KeyMap option `n` stands for: a binding to write, or a custom word read from the
-    /// mouse (which can only stay where it is).
+    /// mouse (which can only stay where it is). Not `OWN_FUNCTION`, which each button has its own.
     fn option_target(&self, n: usize) -> Option<Result<Binding, [u8; 4]>> {
         let named = actions();
         let slots = self.macro_slot_sectors();
         if let Some((_, b)) = named.get(n) {
             return Some(Ok(*b));
         }
-        let n = n - named.len();
+        let n = n.checked_sub(actions_names().len())?;
         if n < slots.len() {
             let sector = (slots.start as usize + n) as u8;
             return Some(Ok(Binding::Macro { sector, address: 0 }));
@@ -2293,15 +2302,15 @@ impl<T: Read + Write> Session<T> {
     /// The KeyMap action of a binding word, appending it to the customs if it has no name.
     fn binding_action(&mut self, word: [u8; 4]) -> Action {
         let b = Binding::decode(&word);
-        let named = actions();
         let slots = self.macro_slot_sectors();
-        if let Some(i) = named.iter().position(|(_, x)| *x == b) {
+        if let Some(i) = actions().iter().position(|(_, x)| *x == b) {
             return Action::Named(i);
         }
+        let named = actions_names().len();
         if let Binding::Macro { sector, address: 0 } = b
             && slots.contains(&(sector as u16))
         {
-            return Action::Named(named.len() + (sector as u16 - slots.start) as usize);
+            return Action::Named(named + (sector as u16 - slots.start) as usize);
         }
         if let Some(u) = binding_usages(b) {
             return Action::Keys(u);
@@ -2313,7 +2322,7 @@ impl<T: Read + Write> Session<T> {
                 self.customs.len() - 1
             }
         };
-        Action::Named(named.len() + slots.len() + i)
+        Action::Named(named + slots.len() + i)
     }
 
     /// The KeyMap of one bank (`gshift`: the G-Shift bank) from the staged profile.
@@ -2384,6 +2393,9 @@ impl<T: Read + Write> Session<T> {
                 refuse("this mouse binds one key with modifiers, or one media key")
             })?,
             Action::Named(n) => match self.option_target(*n) {
+                None if *n == actions().len() => {
+                    Binding::decode(&self.factory_profile()?.binding_word(i, gshift))
+                }
                 Some(Ok(b @ Binding::Macro { sector, .. })) => {
                     // Re-applying the binding a button has is a no-op (#24 caution 2).
                     if b == current {
@@ -3048,8 +3060,9 @@ impl<T: Read + Write> Session<T> {
         let buttons = Control::new("buttons", "Buttons", self.key_map(false)).group("Buttons");
         // the Status that says so is at the top, out of view here
         v.push(buttons.help(
-            "Changes wait until you press Save to mouse at the top of the page. A key combination \
-             is one key with any of Ctrl, Shift, Alt and Win, or a single media key.",
+            "Changes wait until you press Save to mouse at the top of the page. \"The button's own \
+             function\" puts a button back. A key combination is one key with any of Ctrl, Shift, \
+             Alt and Win, or a single media key.",
         ));
         if self.gshift {
             let bank = self.key_map(true);
@@ -4892,6 +4905,65 @@ mod tests {
         s.save().unwrap();
         assert!(crc_ok(&st.borrow_mut().sectors[&1]));
         assert_eq!(st.borrow_mut().sectors[&1][..], P2[..]);
+    }
+
+    /// #1071: each button gets what the ROM's profile has for it, in its own bank, and Save alone
+    /// writes it.
+    #[test]
+    fn a_buttons_own_function_is_the_factory_profiles() {
+        let own = Action::Named(actions().len());
+        // the factory's G-Shift bank has nothing on G7; here it has, to tell the banks apart
+        let (mut s, st, _tmp) = session_with("own", |f| {
+            let rom = f.sectors.get_mut(&0x0101).unwrap();
+            rom[P_GSHIFT + 6 * 4..][..4].copy_from_slice(&Binding::Mouse(0x04).encode());
+        });
+        let Kind::KeyMap { options, .. } = s.key_map(false) else {
+            panic!()
+        };
+        assert_eq!(options[actions().len()], OWN_FUNCTION);
+        let rom = Profile(st.borrow().sectors[&0x0101]);
+        for (map, gshift) in [("buttons", false), ("gshift_buttons", true)] {
+            for i in 0..BUTTONS {
+                if gshift || i > 0 {
+                    let other = Action::Keys(vec![0x0007_0004]);
+                    s.set(map, &Value::Action(i, other)).unwrap();
+                    assert_ne!(
+                        s.staged.binding_word(i, gshift),
+                        rom.binding_word(i, gshift)
+                    );
+                }
+                s.set(map, &Value::Action(i, own.clone())).unwrap();
+                let (now, want) = (
+                    s.staged.binding_word(i, gshift),
+                    rom.binding_word(i, gshift),
+                );
+                assert_eq!(Binding::decode(&now), Binding::decode(&want), "{map} {i}");
+            }
+        }
+        let Kind::KeyMap { actions: shown, .. } = s.key_map(false) else {
+            panic!()
+        };
+        assert!(!shown.contains(&Some(own)), "each shows what it does");
+        assert!(no_writes(&st));
+        s.save().unwrap();
+        assert!(crc_ok(&st.borrow().sectors[&1]));
+        assert_eq!(st.borrow().sectors[&0x0101], rom.0, "only read");
+    }
+
+    #[test]
+    fn without_a_factory_profile_a_button_stays_as_it_is() {
+        for dir in [[0xFF; 4], [0x00, 0x02, 0x01, 0xFF]] {
+            let (mut s, st, _tmp) = session_with("no-own", |f| {
+                f.sectors.get_mut(&ROM_BASE).unwrap()[..4].copy_from_slice(&dir);
+            });
+            let before = s.staged.clone();
+            let own = Value::Action(6, Action::Named(actions().len()));
+            let e = s.set("buttons", &own).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+            assert!(e.to_string().contains("no factory settings"), "{e}");
+            assert!(s.set("factory", &Value::Trigger).is_err());
+            assert!(s.staged == before && no_writes(&st));
+        }
     }
 
     fn no_writes(st: &Rc<RefCell<State>>) -> bool {

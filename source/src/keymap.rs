@@ -163,6 +163,7 @@ const WORDS: &[(&str, &[&str])] = &[
     ("Disabled", &["nothing", "no action"]),
     ("Base layer", &["default"]),
     ("The key's own function", &["default", "normal"]),
+    ("The button's own function", &["default", "normal", "factory"]),
     ("Mouse left", &["left click", "left button"]),
     ("Mouse right", &["right click", "right button"]),
     ("Mouse middle", &["middle click", "middle button", "wheel click"]),
@@ -381,7 +382,7 @@ mod tests {
                 .flat_map(|l| actions.options(*l))
                 .map(Into::into)
                 .collect(),
-            (g502::actions().into_iter().map(|(name, _)| name.into())).collect(),
+            g502::actions_names().into_iter().map(Into::into).collect(),
         ]
     }
 

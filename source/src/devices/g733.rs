@@ -565,7 +565,8 @@ impl<T: Read + Write> G733<T> {
                 1.0,
                 "%",
             )
-            .group("Audio"),
+            .group("Audio")
+            .help("How loud you hear your own voice in the headset while you talk."),
         );
         // shortcut: read-only; fw U2 00.06 rejects every known setEQ layout (dossier §9),
         // enable writes once a G HUB capture shows the v1 format.
