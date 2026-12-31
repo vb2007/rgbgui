@@ -247,6 +247,7 @@ async fn controls_and_macros_steps() {
     // Fluent's own list showed. (Its Effect also shows or hides Colour and Speed: Static hides
     // Speed, Wave hides Colour, Off hides both, the rest show both.)
     select(&ui, "mock:keyboard").await;
+    a_value_moves_no_other_row(&ui);
     let effects = [
         "Static",
         "Breathing",
@@ -5228,6 +5229,34 @@ async fn settled(ui: &AppWindow) {
     ui.window()
         .dispatch_event(slint::platform::WindowEvent::PointerMoved { position });
     sleep(Duration::from_millis(100)).await;
+}
+
+/// #1209: a row's new value doesn't lay out the page again, which would tell a screen reader of
+/// every control on it. A row that grows still moves the ones below it.
+fn a_value_moves_no_other_row(ui: &AppWindow) {
+    let list = ui.global::<Backend>().get_devices();
+    let device = list.iter().find(|d| d.id == "mock:keyboard").unwrap();
+    let rows = device.controls;
+    let at = rows.iter().position(|c| c.id == "mode").unwrap();
+    let before = rows.row_data(at).unwrap();
+    let below = element(ui, "mock:keyboard/brightness");
+    let place = Box::pin(i_slint_core::properties::PropertyTracker::<false, ()>::default());
+    let look = || place.as_ref().evaluate(|| below.absolute_position().y);
+    frame(ui);
+    let y = look();
+    let mut row = before.clone();
+    row.spoken = "Another name".into();
+    rows.set_row_data(at, row.clone());
+    frame(ui);
+    assert!(!place.is_dirty(), "one value laid out the whole page");
+    assert_eq!(look(), y);
+    row.help = "One line more.".into();
+    rows.set_row_data(at, row);
+    frame(ui);
+    assert!(place.is_dirty() && look() > y + 10.0, "{y} to {}", look());
+    rows.set_row_data(at, before);
+    frame(ui);
+    assert_eq!(look(), y);
 }
 
 /// With an error under the name and the focus in its field, the results that Show brings in above
