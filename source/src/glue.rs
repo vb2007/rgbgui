@@ -2016,7 +2016,15 @@ fn reported<T>(path: &str, load: impl FnOnce() -> Result<T, String>) -> Result<T
 /// Shows the staged picture and asks the UI to fetch sent previews again.
 fn publish_picture(ui: &AppWindow, state: &PictureState) {
     let backend = ui.global::<Backend>();
-    backend.set_picture(state.view());
+    let mut view = state.view();
+    // The same pixels keep their image: a new one at each reply would lay the page out anew, and
+    // rebuild a screen reader's tree of it (#1017).
+    let shown = backend.get_picture().preview;
+    let both = shown.to_rgb8().zip(view.preview.to_rgb8());
+    if both.is_some_and(|(a, b)| a.size() == b.size() && a.as_bytes() == b.as_bytes()) {
+        view.preview = shown;
+    }
+    backend.set_picture(view);
     backend.set_picture_generation(state.generation);
 }
 

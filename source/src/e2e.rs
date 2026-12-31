@@ -1723,6 +1723,14 @@ async fn uploads_and_large_font_steps() {
     let png = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/screenshots/about.png");
     backend.invoke_picture_load("mock:keyboard".into(), "screen".into(), png.into());
     until("picture loaded", || backend.get_picture().loaded).await;
+    // Another control's reply leaves the image alone: a new one lays the whole page out anew,
+    // which took seconds at "Fill all" with a screen reader on (#1017).
+    let loaded = backend.get_picture().preview;
+    roundtrip(&ui, "mock:keyboard", "brightness", "35").await;
+    assert!(
+        backend.get_picture().preview == loaded,
+        "a reply gave the page a new image"
+    );
     let shown = |label: &str| {
         ElementHandle::find_by_accessible_label(&ui, label)
             .next()
