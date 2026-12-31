@@ -223,6 +223,12 @@ component StateBanner inherits Banner {
         property <bool> scrolls: message.preferred-height > pane.height;
 
         pane := ScrollPane {
+            // one banner serves every device: each message starts at its first line (#1128)
+            property <string> shown: device.id + device.message;
+            changed shown => {
+                self.back-to(0px);
+            }
+
             message := VerticalLayout {
                 // see the device page: the preferred height keeps every line
                 min-height: self.preferred-height;
