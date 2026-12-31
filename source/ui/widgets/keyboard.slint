@@ -191,7 +191,7 @@ export component KeyboardEditor inherits VerticalLayout {
 
         // why Apply is off; a line of its own, so the keys below stay put as it changes
         Text {
-            text: root.selected-text + (picker.ready ? "" : picker.chord-mode ? ", no keys added" : ", no action picked");
+            text: root.selected-text + (picker.ready ? "" : picker.chord-mode ? ", the combination is empty" : ", no action picked");
             color: Theme.muted;
             wrap: word-wrap;
         }
