@@ -8,6 +8,7 @@ import { Edge, FocusOnPress } from "../edge.slint";
 // The LED count: a field and step buttons.
 component CountRow inherits FlexboxLayout {
     in property <int> count;
+    in property <bool> waiting; // for the device's answer to `count`
     in property <int> max-count;
     in property <bool> enabled;
     in property <string> aid;
@@ -27,8 +28,22 @@ component CountRow inherits FlexboxLayout {
     function commit(n: float) {
         if root.enabled {
             root.edited(clamp(round(n), 0, root.max-count));
+            said.start();
+            said.restart(); // a second press while it runs
         }
         count-edit.text = root.count;
+    }
+
+    // once for several quick presses, and not before the device has the count
+    said := Timer {
+        interval: 400ms;
+        running: false;
+        triggered => {
+            if !root.waiting {
+                self.running = false;
+                Backend.say("LED count: " + root.count);
+            }
+        }
     }
 
     spacing-horizontal: Theme.gap;
@@ -180,6 +195,7 @@ export component StripEditor inherits VerticalLayout {
         spacing-vertical: root.spacing;
         // so that a second press counts from the first, also before the reply (#508)
         count: root.sent-count;
+        waiting: root.sent-count != root.count;
         max-count: root.max-count;
         enabled: root.enabled;
         aid: root.aid;
