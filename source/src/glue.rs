@@ -1521,17 +1521,20 @@ fn restore_ended(
 }
 
 /// The device on the page and its lines that a screen reader hears when they change (see
-/// `announced`). `None` before the device's first values, and while it's gone: the lines that
-/// come with a page or a reconnect are no news.
+/// `announced`).
 fn outcomes(ui: &AppWindow) -> Option<(SharedString, Vec<String>)> {
     let backend = ui.global::<Backend>();
     if backend.get_scenes_page() {
         return None;
     }
-    let d = backend
-        .get_devices()
-        .row_data(index(backend.get_selected()))?;
-    if d.reading || d.state == DeviceState::Disconnected || d.controls.row_count() == 0 {
+    let devices = backend.get_devices();
+    outcome_lines(devices.row_data(index(backend.get_selected()))?)
+}
+
+/// `None` before the device's first values, which are no news. While it's gone it keeps its last
+/// lines, so one that comes back changed is (#1099).
+fn outcome_lines(d: Device) -> Option<(SharedString, Vec<String>)> {
+    if d.reading || d.controls.row_count() == 0 {
         return None;
     }
     let lines = d.controls.iter().filter(|c| announced(&c.id));
@@ -3281,6 +3284,33 @@ mod tests {
         // the mouse's Status line says "Unsaved changes"
         assert_eq!(said(&sent, &done, reply("d", Mouse)), None);
         assert_eq!(said(&sent, &done, reply("other", Keyboard)), None);
+    }
+
+    #[test]
+    fn a_status_that_changed_while_the_device_was_gone_is_said() {
+        let state = |state, reading, text: &str| Device {
+            id: "d".into(),
+            state,
+            reading,
+            controls: super::model([control(model::Control::new(
+                "status",
+                "Status",
+                Kind::Readout(text.into()),
+            ))]),
+            ..Default::default()
+        };
+        let said = |before, after| {
+            new_outcomes(outcome_lines(before)?, outcome_lines(after)?).map(String::from)
+        };
+        use DeviceState::{Disconnected, Ok};
+        let gone = |reading| state(Disconnected, reading, "Unsaved changes");
+        let lights = "Unsaved changes; the lights may not show them until you save";
+        assert_eq!(
+            said(gone(false), state(Ok, false, lights)),
+            Some(format!("Status: {lights}"))
+        );
+        assert_eq!(said(gone(false), state(Ok, false, "Unsaved changes")), None);
+        assert_eq!(said(gone(true), state(Ok, false, lights)), None, "first");
     }
 
     #[test]
