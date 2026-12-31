@@ -45,7 +45,7 @@ The installer puts the app in `/usr/local/bin`, its menu entry and icon in `/usr
 
 If devices are missing or show "No permission" after a reboot on a system where `/usr/local` is a link into `/var` (Fedora Silverblue, Kinoite), on openSUSE MicroOS and Kalpa, or without systemd (Void), copy the two rule files to `/etc` as well ([Device permissions](#device-permissions)). Keep them there, and copy the new ones over them after each upgrade. The app and the fan helper weren't tried on those systems.
 
-On openSUSE Tumbleweed and Leap, install with `sudo ./install.sh --prefix /usr`: `/usr/local` is a separate mount there by default, and at boot it comes too late for the device rules and the fan helper in it. If you already installed it without that, run `sudo ./uninstall.sh` first, which keeps your settings.
+On openSUSE Tumbleweed and Leap, install with `sudo ./install.sh --prefix /usr`: `/usr/local` is a separate mount there by default, and at boot it comes too late for the device rules and the fan helper in it. If you already installed it without that, do the same, then run `sudo ./uninstall.sh`, which removes the copy in `/usr/local`. In that order your settings stay, and restoring them at login stays on. If you use the [fan helper](#fan-helper), turn it on again afterwards.
 
 It also installs the [fan helper](#fan-helper), turned off.
 
@@ -136,7 +136,7 @@ hl.bind("SUPER + F11", hl.dsp.exec_cmd("rgbgui --scene rainbow"))
 
 There are two ways to set it up, and you need only one:
 
-- **An autostart entry**, for desktops that run XDG autostart (GNOME, KDE, Xfce, Cinnamon, MATE, LXQt, COSMIC, and Hyprland when started with uwsm): `sudo ./install.sh --autostart` ([Install from a release](#install-from-a-release)).
+- **An autostart entry**, for desktops that run XDG autostart (GNOME, KDE, Xfce, Cinnamon, MATE, LXQt, COSMIC, and Hyprland when started with uwsm): `sudo ./install.sh --autostart`, with the same `--prefix` if you gave one ([Install from a release](#install-from-a-release)).
 - **A systemd user unit**, from v1.4.0 on, for other desktops, such as Hyprland 0.57 and later without uwsm, and for the Arch package on any desktop but Xfce, MATE and LXQt. Run `systemctl --user enable rgbgui-apply.service` as yourself, without `sudo`; nothing else is needed, unless you set `XDG_CONFIG_HOME` in your shell's profile or your desktop's config: systemd doesn't read those, so set it in `~/.config/environment.d/rgbgui.conf` as well (`XDG_CONFIG_HOME=/path/to/folder`), then log in again. It works if your session starts `graphical-session.target`: `systemctl --user is-active graphical-session.target` says "active" while you're logged in. `systemctl --user disable rgbgui-apply.service` turns it off.
 
 If both are on, nothing breaks: the later one leaves the work to the first, or writes the same settings once more.
