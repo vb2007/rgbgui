@@ -257,4 +257,13 @@ export component ScrollPane inherits Rectangle {
         // Fluent's own test for its horizontal bar
         h-bar: view.content-width > view.visible-width;
     }
+
+    SideThumb {
+        x: 0;
+        y: parent.height - self.height;
+        width: parent.width - (view.content-height > view.visible-height ? 14px : 0px);
+        visible-width: view.visible-width;
+        content-width: view.content-width;
+        content-x: view.content-x;
+    }
 }
