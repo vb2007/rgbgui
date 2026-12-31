@@ -1472,8 +1472,8 @@ async fn popups_mouse_and_closing_steps() {
     let (ui, connection) = open_changed().await;
     let fn_led = fn_key(&ui);
     let says = |line: &str| ElementHandle::find_by_accessible_label(&ui, line).count();
-    // A refused write rebuilds the control's row. Its popup, open meanwhile, closes with it, and
-    // the focus it gives back must not be in another row: Slint would read the list of rows
+    // A scene that fails rebuilds all rows of the page. A popup open meanwhile closes with its row,
+    // and the focus it gives back must not be in another row: Slint would read the list of rows
     // while changing it, and panic (#435). So each takes the focus before it opens.
     ui.global::<Backend>()
         .invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
@@ -1516,6 +1516,7 @@ async fn popups_mouse_and_closing_steps() {
         count: 2,
         ..none.clone()
     });
+    let send = connection.sender();
     for (opener, inside) in popups {
         if opener.ends_with("/save") {
             // emptied, so saving it asks
@@ -1534,10 +1535,15 @@ async fn popups_mouse_and_closing_steps() {
         // the banner that went moves the page at the next frame; the pause after it: see below
         frame();
         sleep(PAUSE).await;
-        // a row further down the page
-        by_label(&ui, "Screen picture file path")
-            .single_click(PointerEventButton::Left)
-            .await;
+        // the focus is in the first row: the rows go from the last on, so it's still there then
+        ui.global::<Backend>().set_page_y(0.0);
+        frame();
+        let mode = "mock:keyboard/mode";
+        let box_ = find(&ui, mode).unwrap();
+        box_.single_click(PointerEventButton::Left).await;
+        key(&ui, "\u{1b}"); // its list goes, the focus stays
+        sleep(Duration::from_millis(50)).await; // `changed has-focus` runs on the next turn
+        assert_eq!(ui.global::<Backend>().get_focused(), mode);
         if opener == FIELD {
             by_label(&ui, opener)
                 .single_click(PointerEventButton::Right)
@@ -1546,7 +1552,14 @@ async fn popups_mouse_and_closing_steps() {
             press(&ui, opener);
         }
         assert!(open(), "{opener} opened nothing");
-        send_wrong(&ui, opener.split('/').nth(1).unwrap_or("animation"));
+        // not through the page, so the reply names no control and all rows go, as after a scene that
+        // failed. Rows below the popup's go first: only a page to be laid out again reads the list.
+        send(rgbgui::worker::Command::Set {
+            device: "mock:keyboard".into(),
+            control: "nkro".into(),
+            value: rgbgui::model::Value::Trigger,
+            seen: 0,
+        });
         until("closed with its row", || {
             frame();
             !open()
