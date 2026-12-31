@@ -6233,6 +6233,13 @@ async fn lines_go_silently(ui: &AppWindow) {
     assert_eq!(live(&error), Some(Polite));
     backend.set_scene_save_error("".into());
     assert_eq!(live(&error), Some(Off));
+    let summary = element(ui, "scenes/summary");
+    let before = backend.get_scene_summary();
+    backend.set_scene_summary("".into());
+    assert_eq!(live(&summary), Some(Off));
+    backend.set_scene_summary("shown".into());
+    assert_eq!(live(&summary), Some(Polite));
+    backend.set_scene_summary(before);
     select(ui, "mock:keyboard").await;
 }
 
