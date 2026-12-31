@@ -200,16 +200,18 @@ fi
 if [ -n "$unit_on" ]; then
     others="rgbgui-apply.service restores your saved device settings at login. To turn it off, run this as
 yourself: systemctl --user disable rgbgui-apply.service
-Xfce doesn't start that unit: there, only the autostart entry restores them."
+Xfce, MATE and LXQt don't start that unit: there, only the autostart entry restores them."
 elif [ -n "$read_here" ]; then
     others="On desktops that don't run XDG autostart, such as Hyprland without uwsm, run this as yourself:
-systemctl --user enable rgbgui-apply.service"
+systemctl --user enable rgbgui-apply.service
+Hyprland before 0.57 doesn't start that unit: there, use its own config (the README has the lines)."
 else
     others="On desktops that don't run XDG autostart, such as Hyprland without uwsm, let your desktop's
 config run this (the README has the lines for Hyprland): $prefix/bin/rgbgui --apply"
 fi
 at_login="$at_login Desktops that
-follow XDG autostart (GNOME, KDE, Xfce, Cinnamon, and Hyprland when started with uwsm) run it.
+follow XDG autostart (GNOME, KDE, Xfce, Cinnamon, MATE, LXQt, COSMIC, and Hyprland when started
+with uwsm) run it.
 $others"
 off="No login autostart: run $again to restore saved settings at login."
 if [ "$user" = root ]; then
