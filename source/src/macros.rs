@@ -493,6 +493,22 @@ impl MacroState {
         self.editor.as_mut().filter(|e| free && e.saving.is_none())
     }
 
+    /// Runs an edit. Steps changed back to what the device holds are no edit any more (#1119);
+    /// a slot that isn't read has none to compare with, so its edits stay.
+    pub fn edit(&mut self, f: impl FnOnce(&mut Editor)) {
+        let Some(e) = self.editable() else { return };
+        f(e);
+        let as_held = match (&self.editor, self.kind()) {
+            (Some(e), Some(Kind::Macros { macros, .. })) => macros
+                .get(e.slot)
+                .is_some_and(|m| (m.steps.as_ref(), m.repeat) == (Some(&e.steps), e.repeat)),
+            _ => false,
+        };
+        if as_held && let Some(e) = &mut self.editor {
+            e.dirty = false;
+        }
+    }
+
     /// Starts recording keys at the end of the steps (#550).
     pub fn record(&mut self, pauses: bool) {
         let Some(e) = self.editable() else { return };
@@ -825,6 +841,37 @@ mod tests {
         s.observe(&reply(8, Status::Ok, after));
         let e = s.editor.as_ref().unwrap();
         assert!(!e.dirty && e.saving.is_none() && e.steps.len() == 3);
+    }
+
+    #[test]
+    fn a_macro_changed_back_by_hand_is_no_edit() {
+        let mut s = state_with(kind());
+        let dirty = |s: &MacroState| s.view().dirty;
+        s.open("d", "macros", 0);
+        s.edit(|e| e.insert(2, Step::Delay(5)));
+        assert!(dirty(&s));
+        s.edit(|e| e.remove(2));
+        assert!(!dirty(&s));
+        s.edit(|e| e.set_repeat(2));
+        assert!(dirty(&s));
+        s.edit(|e| e.set_repeat(1));
+        assert!(!dirty(&s));
+        // a refused save that left other steps on the device: the old ones are an edit now
+        s.edit(|e| e.insert(2, Step::Delay(5)));
+        s.editor.as_mut().unwrap().saving = Some(7);
+        let mut other = kind();
+        if let Kind::Macros { macros, .. } = &mut other {
+            macros[0].steps = Some(vec![Step::Delay(1)]);
+        }
+        s.observe(&reply(7, Status::Error("cut off".into()), other));
+        s.edit(|e| e.remove(2));
+        assert!(dirty(&s));
+        // nor is an empty macro what a slot that isn't read holds
+        s.discard();
+        s.open("d", "macros", 1);
+        s.edit(|e| e.insert(0, Step::Delay(5)));
+        s.edit(|e| e.remove(0));
+        assert!(s.view().unread && dirty(&s));
     }
 
     #[test]
