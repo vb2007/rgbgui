@@ -1069,6 +1069,18 @@ pub fn connect(ui: &AppWindow) -> Connection {
         let selected = |i: &usize| keys.row_data_tracked(*i).is_some_and(|k| k.selected);
         (0..keys.row_count()).filter(selected).count() as i32
     });
+    let weak = ui.as_weak();
+    backend.on_say(move |text| {
+        let Some(ui) = weak.upgrade() else { return };
+        // empty for a moment, or the same words again would stay silent
+        ui.global::<Backend>().set_applied("".into());
+        let weak = weak.clone();
+        Timer::single_shot(Duration::from_millis(50), move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<Backend>().set_applied(text);
+            }
+        });
+    });
     backend.on_neighbour(|keys, i, dx, dy| neighbour(&keys.iter().collect::<Vec<_>>(), i, dx, dy));
 
     // The callbacks below act on what the UI currently shows, so they look the control up.
