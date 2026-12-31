@@ -200,6 +200,10 @@ pub fn bring_forward(ui: &AppWindow) -> Result<(), slint::PlatformError> {
     // asked for while closing waits on device writes: stay (see `on_close`)
     ui.global::<Backend>().set_finishing(false);
     ui.global::<Backend>().set_unsaved("".into());
+    present(ui)
+}
+
+fn present(ui: &AppWindow) -> Result<(), slint::PlatformError> {
     let window = ui.window();
     window.set_minimized(false);
     ui.global::<Backend>().set_out_of_sight(false);
@@ -234,6 +238,27 @@ pub fn bring_forward(ui: &AppWindow) -> Result<(), slint::PlatformError> {
         });
     }
     Ok(())
+}
+
+/// For the tray, whose click no toolkit hands on as the user's wish to the compositor: many then
+/// only mark a window that asks for the focus. They do show one that was hidden, so a window
+/// still without the focus after a moment is hidden and shown (#986). Only with the tray's icon
+/// there: without it, hiding the window ends the app.
+fn insist(ui: &AppWindow) {
+    let weak = ui.as_weak();
+    Timer::single_shot(Duration::from_millis(300), move || {
+        if let Some(ui) = weak.upgrade()
+            && ui.window().with_winit_window(|w| w.has_focus()) == Some(false)
+        {
+            show_again(&ui);
+        }
+    });
+}
+
+/// Not `bring_forward`, which takes an open question back: this only moves the window.
+pub fn show_again(ui: &AppWindow) {
+    let _ = ui.hide();
+    let _ = present(ui);
 }
 
 fn focus(ui: &AppWindow) -> Option<()> {
@@ -304,10 +329,26 @@ pub fn tray(ui: &AppWindow, connection: &Connection) -> Option<Tray> {
     let window = ui.as_weak();
     tray.on_show_window(move || {
         if let Some(ui) = window.upgrade() {
+            let shown = ui.window().is_visible();
             let _ = bring_forward(&ui);
+            if shown {
+                insist(&ui);
+            }
         }
     });
-    tray.on_quit(ask_to_quit(ui, connection, false));
+    let window = ui.as_weak();
+    let ask = ask_to_quit(ui, connection, false);
+    tray.on_quit(move || {
+        let shown = window.upgrade().is_some_and(|ui| ui.window().is_visible());
+        ask();
+        if shown
+            && let Some(ui) = window.upgrade()
+            && (ui.global::<Backend>().get_finishing()
+                || !ui.global::<Backend>().get_unsaved().is_empty())
+        {
+            insist(&ui);
+        }
+    });
     let mut state = connection.tray.lock().unwrap();
     state.tray = Some(tray.as_weak());
     tray.set_saved(ModelRc::new(VecModel::from(tray_names(&state.saved))));
