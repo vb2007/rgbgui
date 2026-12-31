@@ -2430,8 +2430,9 @@ fn picture_news(
     slot: impl Fn(usize) -> SharedString,
 ) -> String {
     let loaded = old.loading && !new.loading;
+    let starts = new.loading && !old.loading; // its own error gives way to the slot's warning
     // the same one is the warning about a slot's broken picture: a load starts without its own error
-    if !new.error.is_empty() && new.error != old.error {
+    if !new.error.is_empty() && new.error != old.error && !starts {
         new.error.to_string()
     } else if loaded {
         "Picture loaded".into()
@@ -5505,6 +5506,7 @@ mod tests {
             ..p.clone()
         };
         let (loading, loaded) = (warned(&loading), warned(&idle));
+        assert_eq!(says(&failed, &loading), "", "it isn't the answer to Load");
         assert_eq!(says(&loading, &loaded), "Picture loaded");
         assert_eq!(says(&loading, &failed), "Couldn't open x");
     }
