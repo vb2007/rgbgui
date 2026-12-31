@@ -1604,6 +1604,17 @@ async fn popups_mouse_and_closing_steps() {
             value: rgbgui::model::Value::Trigger,
             seen: 0,
         });
+        if opener.contains("/macros/") {
+            // its row stays, and the pop-up with it (#1131)
+            until("refused", || {
+                keyboard_state() == crate::DeviceState::Refused
+            })
+            .await;
+            frame();
+            sleep(PAUSE).await;
+            assert!(open(), "{opener} closed with a refusal");
+            key(&ui, "\u{1b}");
+        }
         until("closed with its row", || {
             frame();
             !open()
@@ -5705,7 +5716,7 @@ async fn recording(ui: &AppWindow, connection: &crate::glue::Connection) {
     press(ui, &id("record"));
     sleep(Duration::from_millis(100)).await; // the button's focus is noticed in the next turn
     assert!(edit().recording);
-    // and also after a refused change, which builds the button anew (#829); the page stays (#872)
+    // and also after a refused change (#829); the page stays (#872)
     let backend = ui.global::<Backend>();
     let size = ui.window().size();
     (ui.window()).set_size(slint::LogicalSize::new(1100.0, 720.0));
@@ -5998,11 +6009,26 @@ async fn macro_keyboard(ui: &AppWindow) {
     sleep(PAUSE).await;
     discard();
 
-    // a refused change builds the editor anew, and Save keeps the focus; the page stays (#872)
-    backend.invoke_macro_insert(0, 3);
+    // after a refused change the editor stays as it is, and Save keeps the focus (#872), also with
+    // so many steps that the page can't stand there without them (#1131)
+    for _ in 0..10 {
+        backend.invoke_macro_insert(0, 3);
+    }
+    let kind = || element(ui, &id("add-kind")).accessible_value();
+    let usual = kind();
     click("add-kind").await;
-    key(ui, "\u{1b}");
+    key(ui, &down);
+    key(ui, "\n");
+    let picked = kind();
+    assert_ne!(picked, usual);
     tabs(3); // Add step, Repeat, Save
+    for saving in [true, false] {
+        // it's off meanwhile
+        let edit = backend.get_macro_edit();
+        backend.set_macro_edit(crate::MacroEdit { saving, ..edit });
+        sleep(PAUSE).await;
+        assert_eq!(element(ui, &id("save")).accessible_enabled(), Some(!saving));
+    }
     (ui.window()).set_size(slint::LogicalSize::new(1400.0, 720.0));
     backend.set_page_y(200.0 - element(ui, &id("save")).absolute_position().y);
     sleep(Duration::from_millis(100)).await;
@@ -6012,6 +6038,12 @@ async fn macro_keyboard(ui: &AppWindow) {
     assert_eq!(backend.get_page_y(), at);
     backend.set_page_y(0.0);
     ui.window().set_size(tall);
+    sleep(PAUSE).await;
+    assert_eq!(kind(), picked);
+    assert_eq!(backend.get_focused(), id("save"));
+    for _ in 1..10 {
+        backend.invoke_macro_remove(0);
+    }
     key(ui, "\n");
     until("saved", || {
         !backend.get_macro_edit().dirty && !backend.get_macro_edit().saving
