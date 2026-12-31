@@ -422,6 +422,7 @@ export component AppWindow inherits Window {
         running: false;
         triggered => {
             self.running = false;
+            DropDowns.paused = false;
         }
     }
 
@@ -438,6 +439,7 @@ export component AppWindow inherits Window {
     function moved() {
         pause.start();
         pause.restart(); // a second move while it runs
+        DropDowns.paused = true;
     }
 
     // a macro is recorded only while its page shows (#550)

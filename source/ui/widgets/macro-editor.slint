@@ -192,6 +192,8 @@ component StepRow inherits Rectangle {
 
                     // over the button, where neither side has room
                     if !below && !above: PressGuard { }
+                    // the page has just moved, and the list with it
+                    if DropDowns.paused: TouchArea { }
                 }
             }
 
