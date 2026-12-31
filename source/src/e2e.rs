@@ -996,7 +996,7 @@ async fn controls_and_macros_steps() {
     .await;
     apply().invoke_accessible_default_action();
     until("the refusal again, said", || {
-        ui.global::<Backend>().get_applied() == message()
+        ui.global::<Backend>().get_applied() == format!("Not changed: {}", message())
     })
     .await;
 
@@ -1754,6 +1754,7 @@ async fn popups_mouse_and_closing_steps() {
     // the key also changes locally at once; check it survives the device's next reply
     roundtrip(&ui, "mock:mouse", "dpi", "800").await;
     assert_eq!(left(), "Right click");
+    gone(&ui, &connection).await;
     // last: the picker popup stays open after a pick
     // set-color: open the swatch's picker and press a preset
     press(&ui, "mock:mouse/color");
@@ -6300,7 +6301,8 @@ async fn recording(ui: &AppWindow, connection: &crate::glue::Connection) {
     for _ in 0..2 {
         backend.set_applied("".into());
         send_wrong(ui, "macros");
-        until("the refusal again, said", || heard() == message()).await;
+        let whole = || heard() == format!("Not changed: {}", message());
+        until("the refusal again, said", whole).await;
     }
     by_label(ui, "About RGB GUI").invoke_accessible_default_action();
     until("About to stop it", || !edit().recording).await;
@@ -6331,6 +6333,32 @@ fn keyboard_refused(ui: &AppWindow) -> bool {
     let all = devices(ui);
     let keyboard = all.iter().find(|d| d.id == "mock:keyboard").unwrap();
     keyboard.state == crate::DeviceState::Refused
+}
+
+/// What a screen reader hears of a mouse that is unplugged, besides its banner (#1183).
+async fn gone(ui: &AppWindow, connection: &crate::glue::Connection) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let unplugged = &rgbgui::devices::mock::MOUSE_GONE;
+    let refresh = || connection.sender()(rgbgui::worker::Command::Refresh);
+    let mouse = || devices(ui).into_iter().find(|d| d.id == "mock:mouse");
+    let backend = ui.global::<Backend>();
+    unplugged.store(true, Relaxed);
+    refresh();
+    until("unplugged", || {
+        mouse().unwrap().state == crate::DeviceState::Disconnected
+    })
+    .await;
+    // the banner stays the same, so it's said from here: all of it, also at the first change
+    for _ in 0..2 {
+        backend.set_applied("".into());
+        backend.invoke_set_value("mock:mouse".into(), "dpi".into(), 900.0);
+        let whole = format!("Disconnected: {}", mouse().unwrap().message);
+        until("still unplugged, said", || {
+            backend.get_applied() == whole.as_str()
+        })
+        .await;
+    }
+    unplugged.store(false, Relaxed);
 }
 
 /// A value of another kind for this control of the mock keyboard, which refuses it.

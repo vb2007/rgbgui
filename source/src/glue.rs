@@ -8,7 +8,8 @@ use crate::macros::{self, MacroState};
 use crate::picture::{self, PictureState};
 use crate::record;
 use crate::{
-    AppWindow, Backend, Control, ControlKind, Device, DeviceState, Key, SavedScene, SceneRow, Tray,
+    AppWindow, Backend, Control, ControlKind, Device, DeviceState, Key, SavedScene, SceneRow,
+    Theme, Tray,
 };
 use i_slint_core::item_tree::{ItemRc, ItemTreeRc, ParentItemTraversalMode};
 use i_slint_core::items::TextInput;
@@ -1269,8 +1270,11 @@ pub fn connect(ui: &AppWindow) -> Connection {
         let said = said.or_else(|| {
             let id =
                 refused_by.filter(|id| link.batches.get(id).is_none_or(|b| b.writes.len() < 2))?;
-            let (device, message) = message_shown(&ui).filter(|b| Some(b) == banner.as_ref())?;
-            (device == id.as_str() && !message.is_empty()).then_some(message)
+            let shown = message_shown(&ui).filter(|b| Some(b) == banner.as_ref())?;
+            let (device, state, message) = shown;
+            let title = ui.global::<Theme>().invoke_state_text(state);
+            (device == id.as_str() && !message.is_empty())
+                .then(|| format!("{title}: {message}").into())
         });
         if let Some(said) = said {
             let backend = ui.global::<Backend>();
@@ -1568,12 +1572,12 @@ fn close_when_drained(ui: &AppWindow, link: &Arc<Mutex<Link>>) {
     }
 }
 
-/// The device on the page and its banner's message.
-fn message_shown(ui: &AppWindow) -> Option<(SharedString, SharedString)> {
+/// The device on the page and its banner's state and message.
+fn message_shown(ui: &AppWindow) -> Option<(SharedString, DeviceState, SharedString)> {
     let backend = ui.global::<Backend>();
     let selected = index(backend.get_selected());
     let d = backend.get_devices().row_data(selected)?;
-    (!backend.get_scenes_page()).then_some((d.id, d.message))
+    (!backend.get_scenes_page()).then_some((d.id, d.state, d.message))
 }
 
 /// The device whose action this reply answers, and what a screen reader hears if the reply shows
