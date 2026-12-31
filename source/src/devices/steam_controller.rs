@@ -1099,7 +1099,7 @@ impl SteamController {
         } else if let Some(why) = self.blocked() {
             Some(why)
         } else if self.status.lizard == Some(false) {
-            Some("not needed: hid_steam lizard_mode is off, so the LED and settings stick")
+            Some("not needed: mouse mode is off, so the LED and settings stay")
         } else {
             None
         }
@@ -1208,7 +1208,7 @@ impl SteamController {
             out.push(Control::new(
                 "led_note",
                 "Mouse mode",
-                Kind::Readout("Off (hid_steam lizard_mode=N)".into()),
+                Kind::Readout("Off".into()),
             )
             .group(ADVANCED)
             .help(
