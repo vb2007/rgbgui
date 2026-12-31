@@ -288,7 +288,7 @@ Its temperature and fans are under [Fans and temperatures](#fans-and-temperature
 
 ### Steam Controller
 
-Valve's Steam Controller, through its wireless puck (USB `28de:1304`).
+Valve's Steam Controller from 2026, through its wireless puck (USB `28de:1304`). The first one, from 2015, isn't supported.
 
 - Brightness of the light in the Steam button
 - Auto power-off after a time without use, in seconds
