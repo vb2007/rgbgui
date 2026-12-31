@@ -219,10 +219,10 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         };
         // also after one that sent nothing: an earlier one may have left it so (#1130)
         self.animation_cut |= up.announced;
-        let left = if self.animation_cut {
-            format!(" {INCOMPLETE}")
-        } else {
-            String::new()
+        let left = match (self.animation_cut, up.announced) {
+            (false, _) => String::new(),
+            (true, true) => format!(" {INCOMPLETE}"),
+            (true, false) => format!(" {STILL_INCOMPLETE}"),
         };
         self.animation_note = format!("Upload stopped{why}.{sent}{left}");
         // the outcome shows at once; the refresh after it reads the board
@@ -274,3 +274,6 @@ const REPLACES: &str = "It replaces the animation on the keyboard, which can't b
 pub(super) const BUSY: &str = "an animation is uploading; wait for it or cancel it";
 pub(super) const INCOMPLETE: &str =
     "The animation on the keyboard is incomplete. Upload again to replace it.";
+/// After an upload that sent nothing: an earlier one left it so.
+pub(super) const STILL_INCOMPLETE: &str =
+    "The animation on the keyboard is still incomplete. Upload again to replace it.";

@@ -55,7 +55,7 @@ export component ScenesPage inherits Rectangle {
     }
 
     function save() {
-        if Backend.scene-saved-index(name.text) >= 0 {
+        if Backend.scene-replaces(name.text) {
             root.confirm-delete = false;
             root.confirm-name = name.text;
             // Enter may come while the field is scrolled away; Save fills the row's height
@@ -280,7 +280,9 @@ export component ScenesPage inherits Rectangle {
                     // the field, such as 24 w's, scrolls inside it; the saved list shows it whole.
                     Edged {
                         // 17rem, rounded to whole pixels so the ring's right side stays sharp
-                        width: ceil(17rem / 1px) * 1px + 2px;
+                        preferred-width: ceil(17rem / 1px) * 1px + 2px;
+                        max-width: self.preferred-width;
+                        min-width: 13rem; // in a narrow window, for the word behind the button
                         takes-press: !name.has-focus;
                         focus-field => {
                             name.focus();
@@ -312,12 +314,21 @@ export component ScenesPage inherits Rectangle {
                         accessible-description: name.text == "" ? "Type a name first" : root.name-error;
                         enabled: name.text != "" && root.name-error == "";
                         clicked => {
-                            if Backend.scene-saved-index(name.text) >= 0 {
+                            if Backend.scene-replaces(name.text) {
                                 save.ensure-visible(ScrollBehavior.instant);
                                 save.focus(); // see fit-combobox.slint, show-list
                             }
                             root.save();
                         }
+                    }
+
+                    // The list below may be out of sight (#1164). It keeps its room while it's
+                    // hidden, so nothing moves; the save itself is announced.
+                    Text {
+                        visible: Backend.scene-is-saved(name.text, Backend.saved-scenes.length);
+                        text: "Saved";
+                        color: Theme.text;
+                        vertical-alignment: center;
                     }
                 }
 
@@ -511,7 +522,7 @@ export component ScenesPage inherits Rectangle {
                                 root.refocus-new = -1;
                                 name.focus(); // why it's still there stands below the name
                             } else if Backend.saved-scenes.length == 0 {
-                                apply.focus();
+                                name.focus(); // right above the list
                             }
                         } else {
                             Backend.save-scene(root.confirm-name);

@@ -2306,6 +2306,29 @@ async fn scenes_and_scrolling_steps() {
             rgbgui::model::Scene::Static([10, 11, 12])
         )]
     );
+    // saved again as it is, as by a double click, it doesn't ask; with another colour it does (#1128)
+    let asks = || find(&ui, "scenes/confirm").is_some();
+    // beside the button it says that it's saved, while that's true of what is picked (#1164)
+    let says_saved = || (ElementHandle::find_by_accessible_label(&ui, "Saved").next()).is_some();
+    until("Saved", says_saved).await;
+    press(&ui, "scenes/save");
+    assert!(!asks(), "asks to replace a scene by itself");
+    let picked = ui.global::<Backend>().get_scene_a();
+    let other = slint::Color::from_rgb_u8(12, 11, 10);
+    ui.global::<Backend>().set_scene_a(other);
+    until("another colour", || !says_saved()).await;
+    press(&ui, "scenes/save");
+    until("asked", asks).await;
+    press(&ui, "scenes/confirm");
+    until("replaced", says_saved).await;
+    ui.global::<Backend>().set_scene_a(picked);
+    until("the first colour", || !says_saved()).await;
+    press(&ui, "scenes/save");
+    until("asked", asks).await;
+    press(&ui, "scenes/confirm");
+    until("replaced again", says_saved).await;
+    set(&ui, "scenes/save-name", "e2e-dar");
+    until("another name", || !says_saved()).await;
     // a save under the name of a scene the app can't read is refused, and changes nothing (#405)
     let conf = rgbgui::config::file_path(rgbgui::config::SCENES).unwrap();
     let by_hand = std::fs::read_to_string(&conf).unwrap() + "later=pulse:ff0000\n";
@@ -2370,6 +2393,10 @@ async fn scenes_and_scrolling_steps() {
     press(&ui, "scenes/confirm");
     until("deleted", || find(&ui, "scenes/saved/0/apply").is_none()).await;
     assert!(rgbgui::scene::load_saved().is_empty());
+    // the name field above the list has the focus (#1128)
+    key(&ui, "x");
+    let typed = value(&ui, "scenes/save-name");
+    assert!(typed.contains('x') && typed != "x", "typed {typed:?}");
     let heard = || ui.global::<Backend>().get_applied();
     until("deleted, said", || heard() == "e2e-dark: deleted").await;
     // at the cap a new name is refused; a delete frees a place, and the message goes away
@@ -5232,6 +5259,7 @@ async fn scenes_page_stays(ui: &AppWindow) {
     assert_eq!(backend.get_scene_name(), "q", "typed after the menu");
     // Enter there, scrolled out of sight, brings the field back before it asks
     let saved = backend.get_saved_scenes().row_data(0).unwrap().name;
+    backend.set_scene_a(slint::Color::from_rgb_u8(12, 11, 10)); // or there's nothing to replace
     for button in ["", "scenes/cancel", "scenes/confirm"] {
         set(ui, "scenes/save-name", &saved);
         sleep(PAUSE).await;
@@ -5514,6 +5542,43 @@ async fn large_font(ui: &AppWindow) {
     let (_, whole) = banner();
     assert!(whole > small, "all of it shows in {small} px already");
     assert!(whole < 500.0, "the banner fills the page: {whole} px");
+    // scrolled, it leaves the next device's message at its first line (#1128)
+    let by_id = |id: &str| ElementHandle::find_by_element_id(ui, id).next().unwrap();
+    let model = ui.global::<Backend>().get_devices();
+    let list = model.as_any().downcast_ref::<VecModel<Device>>().unwrap();
+    let row = list.iter().position(|d| d.id == "mock:mouse").unwrap();
+    let was = list.row_data(row).unwrap();
+    let mut failed = was.clone();
+    failed.state = crate::DeviceState::Error;
+    failed.message = list.iter().find(|d| d.id == "mock:ram").unwrap().message;
+    list.set_row_data(row, failed);
+    resize(960.0, 440.0);
+    sleep(PAUSE).await;
+    let line = || {
+        by_id("StateBanner::message").absolute_position().y
+            - by_id("StateBanner::pane").absolute_position().y
+    };
+    by_id("StateBanner::pane").scroll(0.0, -30.0);
+    until("the message scrolled", || line() < -20.0).await;
+    ui.global::<Backend>().set_selected(row as i32);
+    until("the first line", || line() == 0.0).await;
+    list.set_row_data(row, was);
+    // the question before quitting: its text scrolls, title and buttons stay in sight (#1128)
+    let lost = "• A device with a long name: its key colours not applied\n".repeat(5);
+    backend.set_unsaved(lost.trim_end().into());
+    until("the question", || {
+        ElementHandle::find_by_accessible_label(ui, "Quit anyway").count() > 0
+    })
+    .await;
+    sleep(Duration::from_millis(50)).await;
+    let title = by_id("QuitQuestion::title").absolute_position().y;
+    let low = end("Quit anyway");
+    assert!(title >= 10.0 && low <= 430.0, "from {title} to {low}");
+    let text = || by_id("QuitQuestion::consequence").absolute_position().y;
+    let top = text();
+    key(ui, &page_down);
+    assert!(text() < top, "Page Down doesn't scroll what would be lost");
+    backend.set_unsaved("".into());
     desktop_font(None);
     resize(1400.0, 6000.0);
 }
