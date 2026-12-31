@@ -222,15 +222,23 @@ fn words(item: &str) -> impl Iterator<Item = String> {
 
 /// The indices of `items` that contain `query` in their name, or in `words` from the start of a
 /// word ("end" isn't "suspend", #976), ignoring case; all of them for an empty query. An exact
-/// match comes first, then those that start with the query: Enter takes the first one, and "up"
-/// is also in "PgUp" (#888). Of two equal ones the name goes before the word: the mouse has
-/// "Browser back" and "Back". An item without a name can't be picked here, and is left out.
+/// match comes first, then those that start with the query, then those where a word does: Enter
+/// takes the first one, and "up" is also in "PgUp" (#888), "own" in "DPI down" (#1205). Of two
+/// equal ones the name goes before the word: the mouse has "Browser back" and "Back". An item
+/// without a name can't be picked here, and is left out.
 pub fn filter(items: &[SharedString], query: &str) -> Vec<i32> {
     let query = query.trim().to_lowercase();
     let rank = |name: String| match name.find(&query)? {
         0 if name == query => Some(0),
         0 => Some(1),
-        _ => Some(2),
+        // not only after a space: "Alt+Tab"
+        _ if name
+            .match_indices(&query)
+            .any(|(i, _)| !name[..i].ends_with(char::is_alphanumeric)) =>
+        {
+            Some(2)
+        }
+        _ => Some(3),
     };
     let best = |item: &SharedString| {
         let name = rank(item.to_lowercase()).map(|r| (r, false));
@@ -449,6 +457,9 @@ mod tests {
             ("louder", "Volume up"),
             ("screenshot", "Print Screen"),
             ("mouse left", "Left click"),
+            // the start of a word goes before the middle of one ("DPI down", "New tab")
+            ("own", "The button's own function"),
+            ("tab", "Alt+Tab"),
         ] {
             assert_eq!(found(&buttons, query)[0], first, "{query}");
         }
