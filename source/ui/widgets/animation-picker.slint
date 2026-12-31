@@ -1,6 +1,7 @@
 import { Button, LineEdit, ProgressIndicator } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { ConfirmBody } from "../confirm-popup.slint";
+import { DropDowns } from "fit-combobox.slint";
 import { Edged } from "../edge.slint";
 import { Backend } from "../model.slint";
 
@@ -189,7 +190,7 @@ export component AnimationPicker inherits VerticalLayout {
     }
 
     confirm := PopupWindow {
-        width: max(26rem, confirm-body.min-width);
+        width: min(DropDowns.room-x, max(26rem, confirm-body.min-width));
         height: confirm-body.preferred-height;
         close-policy: close-on-click-outside;
         forward-focus: cancel;
