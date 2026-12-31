@@ -38,12 +38,6 @@ export component AnimationPicker inherits VerticalLayout {
             Backend.say("Starting…");
         }
     }
-    // the result, not every frame
-    changed running => {
-        if !root.running && root.status != "" {
-            Backend.say(root.status);
-        }
-    }
 
     Text {
         text: root.pic-width + " × " + root.pic-height + " pixels, up to " + root.max-frames + " frames";

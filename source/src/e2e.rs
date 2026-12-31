@@ -6180,12 +6180,15 @@ async fn animation(ui: &AppWindow) {
     ask();
     send();
     until("an upload", || now().on).await;
+    // its end is said on every page (#1147)
+    select(ui, "mock:mouse").await;
     until("the upload to finish", || !now().on).await;
     assert_eq!(now().text, "Sent 3 frames in the last upload.");
     until("the animation upload said", || {
         backend.get_applied() == now().text
     })
     .await;
+    select(ui, "mock:keyboard").await;
 
     // the rest needs an upload that still runs on a slow machine (#770); which frame is shown
     // depends on how old the first progress is
@@ -6213,6 +6216,13 @@ async fn animation(ui: &AppWindow) {
         now().text,
         "Upload stopped. The animation on the keyboard is incomplete. Upload again to replace it."
     );
+    // on its own page too, and only once (#1147)
+    let said = || backend.get_applied() == now().text;
+    until("the end said", said).await;
+    backend.set_applied("".into());
+    barrier(ui).await;
+    sleep(Duration::from_millis(200)).await;
+    assert!(!said(), "said twice");
 }
 
 /// The macro editor's number boxes (#300), with Macro 1 open and unedited: the mouse wheel

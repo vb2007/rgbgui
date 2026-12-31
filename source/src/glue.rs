@@ -1219,6 +1219,15 @@ pub fn connect(ui: &AppWindow) -> Connection {
         let batch = Some(std::mem::take(&mut link.applied)).filter(|s| !s.is_empty());
         // one sentence for each reply: what the user did last says more than the lines it changed
         let said = batch.map(SharedString::from).or(ended).or(saved);
+        // an animation's upload can end while another page is open (#1147)
+        let said = said.or_else(|| {
+            let mut ended = devices
+                .iter()
+                .filter(|d| running.contains(&d.id) && !uploading(d));
+            let kind = |c: &Control| c.kind == ControlKind::Animation;
+            let text = ended.next()?.controls.iter().find(kind)?.text;
+            (!text.is_empty()).then_some(text)
+        });
         let said = said.or_else(|| {
             let after = outcomes(&ui)?;
             let done = done.filter(|(device, _)| *device == after.0.as_str());
