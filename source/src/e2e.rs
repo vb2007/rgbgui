@@ -1855,7 +1855,15 @@ async fn uploads_and_large_font_steps() {
     })
     .await;
     assert_eq!(q().text, "set");
-    assert!(!backend.get_grid_edit().dirty);
+    let shown = backend.get_grid_edit();
+    assert!(!shown.dirty);
+    // Another control's reply leaves the cells' model alone: a new one lays the whole page out
+    // anew, which took seconds at "Fill all" with a screen reader on (#928).
+    roundtrip(&ui, "mock:keyboard", "brightness", "45").await;
+    assert!(
+        backend.get_grid_edit().cells == shown.cells,
+        "a reply gave the DKS cells a new model"
+    );
     // Discard drops staged cells
     backend.invoke_grid_set(0, 2);
     by_label(&ui, "Discard the DKS actions changes to key Q").invoke_accessible_default_action();

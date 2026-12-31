@@ -1824,7 +1824,19 @@ fn follow_grid(ui: &AppWindow, state: &mut GridState) {
     if let Some(control) = find(&backend.get_devices(), &view.device, &view.control) {
         state.follow(&control);
     }
-    backend.set_grid_edit(state.view());
+    publish_grid(ui, state);
+}
+
+/// Shows the key-grid editor's state. Cells that stay as they are keep their model: a new one
+/// at each reply would lay the page out anew, and rebuild a screen reader's tree of it (#928).
+fn publish_grid(ui: &AppWindow, state: &GridState) {
+    let backend = ui.global::<Backend>();
+    let mut view = state.view();
+    let shown = backend.get_grid_edit().cells;
+    if shown.iter().eq(view.cells.iter()) {
+        view.cells = shown;
+    }
+    backend.set_grid_edit(view);
 }
 
 /// The key-grid editor's callbacks. A disabled control (outside the AK820's Custom preset)
@@ -1840,7 +1852,7 @@ fn grid_callbacks(
         let weak = ui.as_weak();
         move |s: &GridState| {
             if let Some(ui) = weak.upgrade() {
-                ui.global::<Backend>().set_grid_edit(s.view());
+                publish_grid(&ui, s);
             }
         }
     };
