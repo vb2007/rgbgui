@@ -356,7 +356,7 @@ export component ScenesPage inherits Rectangle {
                     color: Theme.danger;
                     accessible-role: text;
                     accessible-label: self.text;
-                    accessible-live-region: polite;
+                    accessible-live-region: self.text == "" ? off : polite; // as it goes (#1203)
                 }
             }
 
