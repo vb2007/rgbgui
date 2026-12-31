@@ -407,7 +407,13 @@ fn send_curve(socket: &Path, fan: &str, change: Change) -> io::Result<()> {
             r => r.map(drop),
         };
     }
-    let status = fand(socket, &json!({"cmd": "status"}))?;
+    let status = fand(socket, &json!({"cmd": "status"})).map_err(|e| match e.kind() {
+        // the change itself wasn't sent yet; the same kind, as `set_curve` looks at it
+        io::ErrorKind::TimedOut => {
+            io::Error::new(e.kind(), format!("{SILENT}. Nothing was changed"))
+        }
+        _ => e,
+    })?;
     let mut fans = status["fans"].as_array().into_iter().flatten();
     let now = fans.find(|f| f["id"] == fan).unwrap_or(&Json::Null);
     let floor = own_floor(now);
@@ -484,8 +490,8 @@ fn fan_control(socket: &Path, heard: &mut Heard) -> Vec<Control> {
     let status = match answer {
         Ok(s) => heard.status.insert(s),
         Err(e) if silent => match &heard.status {
-            Some(s) => s,
-            None => return vec![line(why(&io::Error::new(e.kind(), SILENT)))],
+            Some(s) if s["fans"].as_array().is_some_and(|f| !f.is_empty()) => s,
+            _ => return vec![line(why(&io::Error::new(e.kind(), SILENT)))],
         },
         Err(e) => {
             heard.status = None;
@@ -502,7 +508,7 @@ fn fan_control(socket: &Path, heard: &mut Heard) -> Vec<Control> {
         .collect();
     cards.sort();
     cards.dedup();
-    if fans.is_empty() && !silent {
+    if fans.is_empty() {
         out.push(line(NO_FANS.into()));
     }
     fans.sort_by_key(|f| f["kind"] != "gpu"); // stable: the helper's order within each kind
@@ -617,7 +623,7 @@ fn fan_control(socket: &Path, heard: &mut Heard) -> Vec<Control> {
     if silent {
         let e = io::Error::new(
             io::ErrorKind::TimedOut,
-            format!("{SILENT}. The curves are from its last answer (a change may still apply)"),
+            format!("{SILENT}. The curves are from its last answer"),
         );
         out.push(line(why(&e)));
     } else if failsafe {
@@ -1991,14 +1997,23 @@ mod tests {
 
         // silent again: a change isn't reported as done, and gets the whole time every time
         still.store(true, SeqCst);
-        for (i, cmd) in [(3, "status"), (0, "release")] {
+        for (i, cmd, says) in [
+            (
+                3,
+                "status",
+                "the fan helper isn't answering. Nothing was changed",
+            ),
+            (
+                0,
+                "release",
+                "the fan helper didn't answer within 3 s (a change may still apply)",
+            ),
+        ] {
             let start = Instant::now();
             let e = f.set(PICK, &Value::Index(i)).unwrap_err();
             assert!(start.elapsed() >= whole, "{:?}", start.elapsed());
-            assert!(
-                !is_refusal(&e) && e.to_string().contains("may still apply"),
-                "{e}"
-            );
+            assert!(!is_refusal(&e)); // or the page wouldn't be read again soon
+            assert_eq!(e.to_string(), says);
             assert_eq!(asked.lock().unwrap().last().unwrap(), cmd);
         }
         // the page after it waits only briefly, and keeps its rows without the old values
@@ -2017,14 +2032,20 @@ mod tests {
                 row(
                     "Fan control",
                     "Fan control",
-                    "the fan helper isn't answering. The curves are from its last answer (a \
-                     change may still apply)"
+                    "the fan helper isn't answering. The curves are from its last answer"
                 ),
             ]
         );
 
         still.store(false, SeqCst);
         assert_eq!(shown_fans(&back(&mut f)), shown_fans(&good));
+        // its last answer had no fan: then there's no curve to speak of
+        f.heard.status = Some(json!({"fans": []}));
+        still.store(true, SeqCst);
+        assert_eq!(
+            shown_fans(&page(&mut f).0),
+            [row("Fan control", "Fan control", SILENT)]
+        );
         // one that isn't there any more is no silent one: its old page goes
         drop(sock);
         let gone = page(&mut f).0;
