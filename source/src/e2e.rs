@@ -3000,6 +3000,17 @@ async fn popups_keep_the_page(ui: &AppWindow) {
         assert_ne!(resize(width, height), at, "Slint left the page alone");
         assert_eq!(page_y(), at, "{width}x{height} scrolled the page");
     }
+    // nor sideways, in a tile that is narrower than the page
+    let page_x = || ui.global::<Backend>().get_page_x();
+    resize(646.0, 600.0);
+    assert_eq!((page_x(), page_y()), (0.0, at), "out of sight, it moved");
+    resize(1100.0, 600.0);
+    ui.global::<Backend>().set_page_y(0.0);
+    resize(646.0, 600.0);
+    assert!(page_x() < 0.0, "in sight, the drop-down was cut off");
+    sleep(PAUSE).await; // the pane sees its new width
+    resize(1100.0, 600.0);
+    until("the page back at the left", || page_x() == 0.0).await;
     ui.global::<Backend>().set_page_y(0.0);
     ui.window().set_size(size);
 }

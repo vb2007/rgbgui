@@ -225,6 +225,7 @@ export global Backend {
         // takes it over with the focus, as Enter there would paint another one.
         in-out property <int> cursor;
         in-out property <length> page-y; // the open page's content-y
+        in-out property <length> page-x; // and its content-x, in a window under the least width
         // The accessible id of the action pressed last, or "" once something else was changed or it
         // was refused: it stays in its place while the rows above it change height (app-window.slint).
         in-out property <string> pressed;

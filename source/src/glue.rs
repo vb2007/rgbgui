@@ -305,10 +305,10 @@ pub fn show_again(ui: &AppWindow) {
 /// Where the page and its focused control stand.
 #[derive(Clone, Copy)]
 pub struct Place {
-    page: f32,
-    window: f32,
-    /// the control's top, in the window
-    control: f32,
+    page: [f32; 2],
+    window: [f32; 2],
+    /// the control's top left corner, in the window
+    control: [f32; 2],
 }
 
 /// `None` without a control that has the focus.
@@ -316,24 +316,31 @@ pub fn place(ui: &AppWindow) -> Option<Place> {
     let window = slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window());
     let item = window.focus_item.borrow().upgrade()?;
     let size = ui.window().size().to_logical(ui.window().scale_factor());
+    let control = item.map_to_window(item.geometry().origin);
+    let backend = ui.global::<Backend>();
     Some(Place {
-        page: ui.global::<Backend>().get_page_y(),
-        window: size.height,
-        control: item.map_to_window(item.geometry().origin).y,
+        page: [backend.get_page_x(), backend.get_page_y()],
+        window: [size.width, size.height],
+        control: [control.x, control.y],
     })
 }
 
 /// Slint 1.19 scrolls to the focused control at every resize, also when a window is shown again
 /// (#1022). That's right for one that was wholly in sight: it stays so. That moves the page no
-/// further than the window became lower and the control moved within the page. Any other goes
-/// back out of sight, and the page to where it was.
+/// further than the window became smaller and the control moved within the page. Any other goes
+/// back out of sight, and the page to where it was, also sideways (a tile can be narrower than the
+/// page).
 pub fn keep_place(ui: &AppWindow, was: Place) {
     let Some(now) = place(ui) else { return };
-    let down = was.page - now.page;
-    let shifted = (now.control - now.page) - (was.control - was.page);
-    let most = (was.window - now.window).max(0.0) + shifted.max(0.0);
-    if down > most + 1.0 || down < shifted.min(0.0) - 1.0 {
-        ui.global::<Backend>().set_page_y(was.page);
+    let too_far = |i: usize| {
+        let on = was.page[i] - now.page[i];
+        let shifted = (now.control[i] - now.page[i]) - (was.control[i] - was.page[i]);
+        let most = (was.window[i] - now.window[i]).max(0.0) + shifted.max(0.0);
+        on > most + 1.0 || on < shifted.min(0.0) - 1.0
+    };
+    if too_far(0) || too_far(1) {
+        ui.global::<Backend>().set_page_x(was.page[0]);
+        ui.global::<Backend>().set_page_y(was.page[1]);
     }
 }
 
