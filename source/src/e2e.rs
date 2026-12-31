@@ -3297,6 +3297,26 @@ async fn popups_keep_the_page(ui: &AppWindow) {
         }
         assert!(page_y() > -45.0, "{} is further than it needs", page_y());
     }
+    // narrower, the lines above it take more room (#1209)
+    let shown = ui.global::<Backend>().get_devices();
+    let rows = (shown.iter().find(|d| d.id == "mock:keyboard").unwrap()).controls;
+    let mode = rows.iter().position(|c| c.id == "mode").unwrap();
+    let usual = rows.row_data(mode).unwrap();
+    let help = "Many words that wrap in a narrow window. ".repeat(6).into();
+    let long = Control {
+        help,
+        ..usual.clone()
+    };
+    rows.set_row_data(mode, long);
+    resize(1600.0, 900.0);
+    ui.global::<Backend>().set_page_y(0.0);
+    let low = end() + pane + 2.0;
+    resize(1600.0, low);
+    assert_eq!(page_y(), 0.0, "in sight, it scrolled the page");
+    resize(960.0, low);
+    assert!(page_y() < -10.0, "the lines above it didn't wrap");
+    assert!(end() <= low - pane + 1.0, "{} of {low}: cut off", end());
+    rows.set_row_data(mode, usual);
     // in a window without room for all of it, its top
     resize(1100.0, from);
     let e = element(ui, brightness);

@@ -504,6 +504,10 @@ pub fn keep_place(ui: &AppWindow, was: Place) {
         ui.global::<Backend>().set_page_x(page[0]);
         ui.global::<Backend>().set_page_y(page[1]);
     };
+    // the rows' heights follow the new width only in Slint's next round (PageRow in
+    // app-window.slint, #1209), and this comes before the frame that brings it
+    slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window())
+        .ensure_tree_instantiated();
     let page = was.page.unwrap_or_else(|| page(ui));
     to(page);
     let Some((way, at, _)) = out_of_sight(ui) else {
