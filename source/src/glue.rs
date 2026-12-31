@@ -223,10 +223,14 @@ fn present(ui: &AppWindow) -> Result<(), slint::PlatformError> {
     // it was maximized, and a size the app didn't set itself (#984)
     let usual = SIZE
         .get()
-        .filter(|_| window.is_maximized() || window.is_fullscreen());
+        .filter(|_| window.is_maximized() || window.is_fullscreen() || MAXIMIZE.get());
     let size = usual.unwrap_or_else(|| window.size().to_logical(window.scale_factor()));
-    let maximize = usual.is_some() && window.is_maximized();
-    let hidden = window.with_winit_window(|_| ()).is_none() && size.width > 0.0;
+    let maximize = usual.is_some() && (window.is_maximized() || MAXIMIZE.get());
+    // X11 keeps the window, but it's the same if the window manager forgot this (#1037)
+    let hidden = window.with_winit_window(|_| ()).is_none() && size.width > 0.0
+        || usual.is_some()
+            && !window.is_visible()
+            && window.with_winit_window(|w| w.is_maximized()) == Some(false);
     if hidden && usual.is_some() {
         close_popups(ui); // before the size changes, see `before_resize`
     }
@@ -318,8 +322,51 @@ pub fn insist(ui: &AppWindow, may_hide: impl Fn() -> bool + 'static) {
 
 /// Not `bring_forward`, which takes an open question back: this only moves the window.
 pub fn show_again(ui: &AppWindow) {
+    note_maximized(ui);
     let _ = ui.hide();
+    if let Err(e) = withdraw(ui) {
+        eprintln!("rgbgui: the window may stay on its workspace: {e}");
+    }
     let _ = present(ui);
+}
+
+/// Before the window is hidden: marco and openbox then forget that it was maximized (#1037).
+/// Slint only looks when the size changes, which it doesn't always on Xfce.
+fn note_maximized(ui: &AppWindow) {
+    let maximized = ui.window().with_winit_window(|w| w.is_maximized());
+    // (one that is still to be maximized stays so)
+    MAXIMIZE.set(SIZE.get().is_some() && (MAXIMIZE.get() || maximized == Some(true)));
+}
+
+/// On X11, tells the window manager that the window was hidden. Some (marco, openbox) unmap the
+/// windows of other workspaces themselves, so hiding one there causes no event, and they take the
+/// next show as a request for attention only. ICCCM 4.1.4 asks for this message; winit 0.30 sends
+/// none (#1037).
+fn withdraw(ui: &AppWindow) -> Result<(), Box<dyn std::error::Error>> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{ConnectionExt, EventMask, UNMAP_NOTIFY_EVENT, UnmapNotifyEvent};
+    let id = |w: &winit::window::Window| match w.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(h) => u32::try_from(h.window).ok(),
+        RawWindowHandle::Xcb(h) => Some(h.window.get()),
+        _ => None,
+    };
+    let Some(window) = ui.window().with_winit_window(id).flatten() else {
+        return Ok(()); // Wayland
+    };
+    let (x11, screen) = x11rb::connect(None)?;
+    let root = x11.setup().roots[screen].root;
+    let event = UnmapNotifyEvent {
+        response_type: UNMAP_NOTIFY_EVENT,
+        sequence: 0,
+        event: root,
+        window,
+        from_configure: false,
+    };
+    let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+    // waits for the answer: the show that follows goes over winit's own connection
+    x11.send_event(false, root, mask, event)?.check()?;
+    Ok(())
 }
 
 /// Where the page stands.
@@ -669,6 +716,7 @@ pub fn on_close(
                 ui.global::<Backend>().set_finishing(false);
                 ui.global::<Backend>().set_unsaved("".into());
                 ui.global::<Backend>().set_out_of_sight(true);
+                note_maximized(&ui);
             }
             return slint::CloseRequestResponse::HideWindow;
         }
@@ -1697,14 +1745,30 @@ fn record_callbacks(ui: &AppWindow, state: &Arc<Mutex<MacroState>>) {
                     let known = ui.window().with_winit_window(|w| {
                         // Hyprland says that it's maximized only just after giving the focus:
                         // surely known once it has shown a frame drawn with the focus
-                        let known = focused && w.has_focus();
+                        // (and on X11 a hidden window may still get frames)
+                        let known = focused && w.has_focus() && ui.window().is_visible();
                         focused = w.has_focus();
-                        if known && !w.is_maximized() && w.fullscreen().is_none() {
+                        if known && MAXIMIZE.take() {
+                            // on X11 it may have been forgotten only after `present` (#1037)
+                            if w.is_visible().is_some()
+                                && !w.is_maximized()
+                                && let Some(size) = SIZE.get()
+                            {
+                                // the page keeps its place over both steps, as in `present`
+                                let place = place(&ui).map(|p| Place {
+                                    whole: [false; 2],
+                                    ..p
+                                });
+                                PLACE.set(place.map(|p| (p, 3)));
+                                let size = size.to_physical(ui.window().scale_factor());
+                                let size = winit::dpi::PhysicalSize::new(size.width, size.height);
+                                let _ = w.request_inner_size(size);
+                                focused = false; // no size counts before that is done
+                            }
+                            w.set_maximized(true);
+                        } else if known && !w.is_maximized() && w.fullscreen().is_none() {
                             let size = w.inner_size().to_logical(ui.window().scale_factor().into());
                             SIZE.set(Some(slint::LogicalSize::new(size.width, size.height)));
-                        }
-                        if known && MAXIMIZE.take() {
-                            w.set_maximized(true);
                         }
                         if focused && !known || FRAMES.get() > 0 {
                             FRAMES.set(FRAMES.get().saturating_sub(1));
