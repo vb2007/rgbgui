@@ -1332,6 +1332,8 @@ async fn recording_and_refusals_steps() {
         colors.row_count() == 40 && colors.iter().all(|c| c == rgb(255, 0, 0))
     })
     .await;
+    let heard = || ui.global::<Backend>().get_applied();
+    assert_eq!(heard(), "D_LED1: filled 40 LEDs");
     // each strip keeps its own brush, also over a page change (#740); this page has only one
     // strip, so a second one is shown until the device's next update
     let all = devices(&ui);
@@ -2657,7 +2659,7 @@ async fn closing(ui: AppWindow, connection: crate::glue::Connection) {
     })
     .await;
     assert!(!asked(), "asked about saved changes");
-    // the same with a refused write in between, which rebuilds the colours' row
+    // the same with a refused write in between
     crate::glue::bring_forward(&ui).unwrap();
     select(&ui, "mock:keyboard").await;
     let red = slint::Color::from_rgb_u8(255, 0, 0);
@@ -3291,7 +3293,8 @@ async fn refusal_keeps_cursor(ui: &AppWindow) {
     };
     for fill in [false, true] {
         select(ui, "mock:motherboard").await;
-        let brush = backend.invoke_strip_brush("mock:motherboard/dled1".into());
+        let swatch = || by_label(ui, "D_LED1 brush colour");
+        let brush = swatch().accessible_value().unwrap();
         set(ui, "mock:motherboard/dled1/count", &count.to_string());
         until("no refusal", || !board()).await;
         frame(ui);
@@ -3301,7 +3304,7 @@ async fn refusal_keeps_cursor(ui: &AppWindow) {
             press_key(Key::Backtab);
         }
         turn().await;
-        backend.invoke_keep_strip_brush("mock:motherboard/dled1".into(), red);
+        swatch().set_accessible_value("#c90203");
         replace(ui, "mock:motherboard", far.clone());
         set(ui, "mock:motherboard/dled1/count", "300");
         until("refused", board).await;
@@ -3318,7 +3321,7 @@ async fn refusal_keeps_cursor(ui: &AppWindow) {
             false => assert_eq!(painted(), [3], "the strip lost its cursor"),
             true => until("Fill all", || painted().len() == count as usize).await,
         }
-        backend.invoke_keep_strip_brush("mock:motherboard/dled1".into(), brush);
+        swatch().set_accessible_value(brush);
     }
     // the count itself, typed (#964)
     set(ui, "mock:motherboard/dled1/count", &count.to_string());

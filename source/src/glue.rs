@@ -1390,9 +1390,10 @@ pub fn connect(ui: &AppWindow) -> Connection {
                 .led(&d, &c, index(i), rgb(v), shown_leds(&control));
         }
     });
-    let (f, l) = (found.clone(), link.clone());
+    let (f, l, weak) = (found.clone(), link.clone(), ui.as_weak());
     backend.on_fill_leds(move |d, c, v| {
-        if let Some(control) = f(&d, &c) {
+        if let (Some(control), Some(ui)) = (f(&d, &c), weak.upgrade()) {
+            ui.global::<Backend>().set_applied("".into()); // see on_set_selected_keys
             l.lock().unwrap().fill(&d, &control, rgb(v));
         }
     });
@@ -2041,6 +2042,12 @@ impl Link {
         let n = self.sent + 1 - first;
         let noun = if control.of_buttons { "button" } else { "key" };
         let plural = if n == 1 { "" } else { "s" };
+        let text = format!("{}: applied to {n} {noun}{plural}", control.spoken);
+        self.batch_says(device, text);
+    }
+
+    /// What is said once the batch just started on `device` has run (see `Batch::applied`).
+    fn batch_says(&mut self, device: &str, text: String) {
         let said = &mut self.batches.get_mut(device).unwrap().applied;
         if !said.is_empty() {
             said.push_str(". "); // the batch before, still running
@@ -2056,6 +2063,20 @@ impl Link {
             self.led(device, &control.id, led, rgb, shown_leds(control));
         }
         self.batch(device, first);
+        let n = self.sent + 1 - first;
+        if n == 0 {
+            return; // no LED left once the count on its way has run
+        }
+        let noun = if shown_leds(control).is_some() {
+            "LED"
+        } else {
+            "key"
+        };
+        let plural = if n == 1 { "" } else { "s" };
+        self.batch_says(
+            device,
+            format!("{}: filled {n} {noun}{plural}", control.spoken),
+        );
     }
 
     fn action_pending(&self, device: &str, control: &str, key: usize) -> bool {
@@ -2697,11 +2718,13 @@ fn merged(old: Control, mut c: Control) -> Control {
 /// see `Link::refused`; any control for "") gets a new one, as its widget shows the refused value,
 /// and the others keep what the user is doing in them (#964). Not one that stages what it writes,
 /// for the keys selected in it: it shows no refused value, and the selection and what was picked
-/// serve the next try (#941).
+/// serve the next try (#941). Nor a strip or a key picture: they paint into the model, which gets
+/// the device's colours back, and a refused "Fill all" is one refusal for each LED (#1106).
 fn stays(a: &Control, b: &Control, refused: Option<&str>) -> bool {
-    let stages = matches!(a.kind, ControlKind::KeyMap | ControlKind::PerKeyValue);
+    use ControlKind::{KeyMap, PerKey, PerKeyValue, Strip};
+    let keeps = matches!(a.kind, KeyMap | PerKeyValue | Strip | PerKey);
     let stale = refused.is_some_and(|c| c.is_empty() || a.id == c);
-    compatible(a, b) && (!stale || stages)
+    compatible(a, b) && (!stale || keeps)
 }
 
 /// Turns `controls` into `fresh` in place (#272): a control that stays keeps its row, updated
@@ -5268,6 +5291,7 @@ mod tests {
     fn a_fill_is_one_batch() {
         let strip = Control {
             id: "dled1".into(),
+            spoken: "D_LED1".into(),
             kind: ControlKind::Strip,
             value: 3.0,
             ..Default::default()
@@ -5280,6 +5304,7 @@ mod tests {
         link.fill("board", &strip, rgb(Color::from_rgb_u8(0, 0, 255)));
         let batch = &link.batches["board"];
         assert_eq!((batch.first, batch.last, batch.writes.len()), (1, 3, 3));
+        assert_eq!(batch.applied, "D_LED1: filled 3 LEDs");
     }
 
     /// From rgbgui-92: a refusal in the middle of an "Apply to selected keys" stays on the
@@ -5729,18 +5754,18 @@ mod tests {
 
     /// The rest get new rows, and `hand_over_focus` asks for the focus only for those (#954).
     #[test]
-    fn after_a_refusal_only_unchanged_key_maps_and_values_stay() {
+    fn after_a_refusal_only_controls_without_a_value_of_their_own_stay() {
         let c = |kind, option: &str| Control {
             id: "c".into(),
             kind,
             options: model([option.into()]),
             ..Default::default()
         };
-        use ControlKind::{Choice, KeyMap, PerKey, PerKeyValue};
-        for kind in [KeyMap, PerKeyValue, Choice, PerKey] {
-            let stages = matches!(kind, KeyMap | PerKeyValue);
+        use ControlKind::{Choice, KeyMap, PerKey, PerKeyValue, Slider, Strip};
+        for kind in [KeyMap, PerKeyValue, Strip, PerKey, Choice, Slider] {
+            let keeps = !matches!(kind, Choice | Slider);
             for refused in ["c", ""] {
-                assert_eq!(stays(&c(kind, "a"), &c(kind, "a"), Some(refused)), stages);
+                assert_eq!(stays(&c(kind, "a"), &c(kind, "a"), Some(refused)), keeps);
             }
             // a key map's actions may get other names (#1059), but not another number
             let renamed = stays(&c(kind, "a"), &c(kind, "b"), Some("other"));
