@@ -398,8 +398,9 @@ as="${sudo:-SUDO_USER=$user }"
 if [ "$user" = root ]; then as="SUDO_USER=<your user name> "; fi
 if [ -n "$late" ]; then
     # In this order uninstall.sh sees the other copy, and keeps what restores the settings at login (#1046).
+    # `&&`: pasted together, the first one's question would take the second line as its answer (#1079).
     way="Install RGB GUI in /usr as well, then remove this copy:
-${as}./install.sh --prefix /usr
+${as}./install.sh --prefix /usr &&
 ${as}./uninstall.sh"
     # openSUSE MicroOS and Kalpa: root can't write there either
     if [ ! -w /usr ]; then
