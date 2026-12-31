@@ -1037,16 +1037,17 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
     });
     let st = state.clone();
     let weak = ui.as_weak();
-    backend.on_scene_replaces(move |name| {
-        let Some(ui) = weak.upgrade() else {
-            return false;
-        };
-        let picked = picked_scene(&ui);
-        let saved = &st.lock().unwrap().saved;
-        saved
-            .iter()
-            .any(|(n, scene)| *n == name.as_str() && Some(*scene) != picked)
-    });
+    // whether the scene saved under a name, if there is one, is the picked one
+    let saved_as_picked = move |name: &str| {
+        let picked = picked_scene(&weak.upgrade()?);
+        let state = st.lock().unwrap();
+        let (_, scene) = state.saved.iter().find(|(n, _)| n == name)?;
+        Some(Some(*scene) == picked)
+    };
+    let as_picked = saved_as_picked.clone();
+    backend.on_scene_replaces(move |name| as_picked(&name) == Some(false));
+    // (in a binding, reading the picked scene makes it follow the kind and the colours)
+    backend.on_scene_is_saved(move |name, _count| saved_as_picked(&name) == Some(true));
     // Saving writes scenes.conf (and fsyncs): only on a click, never per keystroke.
     // shortcut: the write runs on the UI thread and can wait on config's SAVING lock while
     // the worker saves settings.conf; move it off the UI thread if that ever shows as a stall.

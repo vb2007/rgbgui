@@ -2308,15 +2308,27 @@ async fn scenes_and_scrolling_steps() {
     );
     // saved again as it is, as by a double click, it doesn't ask; with another colour it does (#1128)
     let asks = || find(&ui, "scenes/confirm").is_some();
+    // beside the button it says that it's saved, while that's true of what is picked (#1164)
+    let says_saved = || (ElementHandle::find_by_accessible_label(&ui, "Saved").next()).is_some();
+    until("Saved", says_saved).await;
     press(&ui, "scenes/save");
     assert!(!asks(), "asks to replace a scene by itself");
     let picked = ui.global::<Backend>().get_scene_a();
     let other = slint::Color::from_rgb_u8(12, 11, 10);
     ui.global::<Backend>().set_scene_a(other);
+    until("another colour", || !says_saved()).await;
     press(&ui, "scenes/save");
     until("asked", asks).await;
-    key(&ui, "\u{1b}");
+    press(&ui, "scenes/confirm");
+    until("replaced", says_saved).await;
     ui.global::<Backend>().set_scene_a(picked);
+    until("the first colour", || !says_saved()).await;
+    press(&ui, "scenes/save");
+    until("asked", asks).await;
+    press(&ui, "scenes/confirm");
+    until("replaced again", says_saved).await;
+    set(&ui, "scenes/save-name", "e2e-dar");
+    until("another name", || !says_saved()).await;
     // a save under the name of a scene the app can't read is refused, and changes nothing (#405)
     let conf = rgbgui::config::file_path(rgbgui::config::SCENES).unwrap();
     let by_hand = std::fs::read_to_string(&conf).unwrap() + "later=pulse:ff0000\n";

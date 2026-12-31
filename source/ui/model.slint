@@ -399,6 +399,9 @@ export global Backend {
         // Whether saving under this name would change a saved scene; the same one again, as by a
         // double click, doesn't ask (#1128).
         pure callback scene-replaces(string) -> bool;
+        // Whether the scene saved under this name is the one picked above (#1164). Pass the saved
+        // count, as for scene-name-check.
+        pure callback scene-is-saved(string, int) -> bool;
         callback save-scene(string); // saves the scene above under a name (replacing one)
         // Why the last save or delete failed (too many scenes, the file), or "". The page clears it.
         in-out property <string> scene-save-error;
