@@ -4700,6 +4700,17 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         {
             note.kind = Kind::Readout(format!("Unknown: fix {KEY_MODES} or restore its .bak"));
         }
+        // a mode known only by its mark, as 1.1.0 and 1.2.0 left it: the key's other values stay
+        // unknown (#1122)
+        let modes = controls.iter_mut().find(|c| c.id == "hall_mode");
+        if let Some(Kind::PerKeyValue { values, .. }) = modes.map(|c| &mut c.kind) {
+            for (slot, shown) in (0..).zip(values).filter(|(_, v)| v.is_nan()) {
+                let mode = self.known_mode(slot).filter(|m| *m != 0);
+                if let Some(i) = MODE_BYTES.iter().position(|m| Some(*m) == mode) {
+                    *shown = i as f32;
+                }
+            }
+        }
         controls.extend(keymap_controls(&self.stored, &mut self.actions));
         self.shown_macros.clone_from(&self.stored.macros);
         if let Some(why) = self.load_error.as_ref().filter(|_| !self.all_loaded()) {
@@ -8537,6 +8548,35 @@ mod tests {
             shown,
             want.map(|(id, v)| (id.to_string(), v.map(String::from)))
         );
+    }
+
+    /// The marks that 1.1.0 and 1.2.0 left name a key's mode, without its other values: Key mode
+    /// shows it, those stay unknown, and changing one is still refused (#1122).
+    #[test]
+    fn a_mode_known_only_by_its_mark_is_shown() {
+        let key = format!("marks-{}", std::process::id());
+        let mut old = restarted(&key, &[]);
+        for (slot, mode, landed) in [(8, MOD_TAP, true), (9, DKS, true), (10, DKS, false)] {
+            old.mark(slot, Mark { mode, landed }).unwrap();
+        }
+        let mut dev = restarted(&key, &[]);
+        let state = dev.state.clone().unwrap();
+        let shown = |dev: &mut Ak820Max<Fake, FakeClock>, state: &State, id: &str| {
+            let controls = dev.assemble("", state);
+            let kind = &controls.iter().find(|c| c.id == id).unwrap().kind;
+            let Kind::PerKeyValue { values, .. } = kind else {
+                unreachable!()
+            };
+            [8, 9, 10, 11].map(|slot| Some(values[slot]).filter(|v| !v.is_nan()))
+        };
+        let modes = [Some(4.0), Some(5.0), None, None];
+        assert_eq!(shown(&mut dev, &state, "hall_mode"), modes);
+        assert_eq!(shown(&mut dev, &state, "hall_actuation"), [None; 4]);
+        let e = dev.set("hall_actuation", &Value::KeyValue(8, 1.5));
+        assert!(e.unwrap_err().to_string().contains("was set to Mod-tap"));
+        let mut two = state.clone();
+        two.profile = 4;
+        assert_eq!(shown(&mut dev, &two, "hall2_mode"), [None; 4], "layer 2");
     }
 
     /// #429: the DKS grid can be changed after a restart, from the one set before.
