@@ -145,7 +145,7 @@ impl Device for Mock {
         let mut controls: Vec<Control> = self.state.iter().filter(shown).cloned().collect();
         for c in controls
             .iter_mut()
-            .filter(|c| matches!(c.kind, Kind::Picture { .. }))
+            .filter(|c| matches!(c.kind, Kind::Picture { .. } | Kind::Animation { .. }))
         {
             c.enabled = !cooling;
         }

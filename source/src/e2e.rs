@@ -1604,6 +1604,17 @@ async fn popups_mouse_and_closing_steps() {
             value: rgbgui::model::Value::Trigger,
             seen: 0,
         });
+        if opener.contains("/macros/") {
+            // its row stays, and the pop-up with it (#1131)
+            until("refused", || {
+                keyboard_state() == crate::DeviceState::Refused
+            })
+            .await;
+            frame();
+            sleep(PAUSE).await;
+            assert!(open(), "{opener} closed with a refusal");
+            key(&ui, "\u{1b}");
+        }
         until("closed with its row", || {
             frame();
             !open()
@@ -1786,6 +1797,25 @@ async fn uploads_and_large_font_steps() {
     assert_eq!(slot(), place, "the error moved the row above it");
     let heard = || backend.get_applied();
     until("the error said", || heard() == backend.get_picture().error).await;
+    // a name without a place to break doesn't widen the page (#1120)
+    let long = format!("/no/{}.gif", "holiday_photo".repeat(15));
+    let end = |label: &str| {
+        let e = by_label(&ui, label);
+        e.absolute_position().x + e.size().width
+    };
+    let loads = [
+        "Load the file for Screen picture",
+        "Load the file for Animation",
+    ];
+    let ends = loads.map(end);
+    backend.invoke_picture_load("mock:keyboard".into(), "screen".into(), (&*long).into());
+    backend.invoke_animation_load("mock:keyboard".into(), "animation".into(), (&*long).into());
+    until("both errors", || {
+        let (picture, animation) = (backend.get_picture().error, backend.get_animation().error);
+        picture.contains(&long) && animation.contains(&long)
+    })
+    .await;
+    assert_eq!(loads.map(end), ends, "the error moved the buttons");
     let png = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/screenshots/about.png");
     backend.invoke_picture_load("mock:keyboard".into(), "screen".into(), png.into());
     until("picture loaded", || backend.get_picture().loaded).await;
@@ -1871,7 +1901,21 @@ async fn uploads_and_large_font_steps() {
         "the slot choice was lost"
     );
     by_label(&ui, "Upload the picture to Picture 3").invoke_accessible_default_action();
-    by_label(&ui, "Upload and replace Picture 3").invoke_accessible_default_action();
+    // The wait after an earlier upload begins while the question is open: its button is off
+    // until the wait is over, and the question stays (#1120).
+    let confirm = || by_label(&ui, "Upload and replace Picture 3");
+    backend.invoke_picture_upload("mock:keyboard".into(), "screen".into());
+    until("the question's button off", || {
+        confirm().accessible_enabled() == Some(false)
+    })
+    .await;
+    confirm().invoke_accessible_default_action();
+    assert!(!backend.get_picture().uploading, "sent in the wait");
+    until("the question's button on", || {
+        confirm().accessible_enabled() == Some(true)
+    })
+    .await;
+    confirm().invoke_accessible_default_action();
     until("picture sent", || {
         let p = backend.get_picture();
         p.done && !p.uploading
@@ -1879,23 +1923,39 @@ async fn uploads_and_large_font_steps() {
     .await;
     let sent = |slot| backend.invoke_picture_sent("mock:keyboard".into(), "screen".into(), slot, 0);
     assert_eq!((sent(2).size().width, sent(0).size().width), (128, 0));
-    // Cooling down, the screen's control is disabled: neither a load nor an upload goes
-    // through, from assistive tech either.
+    // Cooling down, the screen's control is disabled: no upload goes through, from assistive
+    // tech either.
     assert!(control(&ui, "mock:keyboard", "screen").disabled);
     // the button still has the focus, and Slint passes it the key all the same (#1106)
     key(&ui, "\n");
     assert!(!shown("Upload and replace Picture 3"), "it asked");
     backend.invoke_picture_upload("mock:keyboard".into(), "screen".into());
-    backend.invoke_picture_load("mock:keyboard".into(), "screen".into(), png.into());
     let p = backend.get_picture();
-    assert!(
-        !p.uploading && !p.loading && p.done,
-        "a disabled screen took a write"
-    );
+    assert!(!p.uploading && p.done, "a disabled screen took a write");
+    let upload = by_label(&ui, "Upload the picture to Picture 3");
+    assert_eq!(upload.accessible_enabled(), Some(false));
+    // what stays on this PC works meanwhile: a path being typed kept only its end (#1120)
+    assert!(control(&ui, "mock:keyboard", "animation").disabled);
+    for e in [
+        by_label(&ui, "Screen picture file path"),
+        by_label(&ui, "Load the file for Screen picture"),
+        by_label(&ui, "Screen picture slot"),
+        element(&ui, "mock:keyboard/animation/path"),
+    ] {
+        assert_eq!(
+            e.accessible_enabled(),
+            Some(true),
+            "{:?}",
+            e.accessible_label()
+        );
+    }
     until("the picture upload said", || {
         heard() == "Sent to Picture 3."
     })
     .await;
+    backend.invoke_picture_load("mock:keyboard".into(), "screen".into(), png.into());
+    assert!(backend.get_picture().loading, "a load has to wait");
+    until("loaded in the wait", || backend.get_picture().loaded).await;
     // and it comes back on its own once the cooldown (1 s) is over: the refresh is stopped
     // here, so only the cooldown's own poll can bring it back
     until("screen usable again", || {
@@ -3838,6 +3898,32 @@ async fn pressed_button_stays(ui: &AppWindow) {
     assert_eq!(y(), Some(at), "rows that went moved the pressed button");
     assert_eq!(backend.get_page_y(), page);
 
+    // the same with a device's replies (#1107)
+    let model = backend.get_devices();
+    let list = model.as_any().downcast_ref::<VecModel<Device>>().unwrap();
+    let reply = |change: &dyn Fn(&mut Vec<Control>)| {
+        let mut new = list.iter().find(|d| d.id == "mock:keyboard").unwrap();
+        let mut controls = new.controls.iter().collect();
+        change(&mut controls);
+        new.controls = ModelRc::new(VecModel::from(controls));
+        crate::glue::sync_one(ui, list, new, None);
+        frame(ui);
+    };
+    let nkro = rows().iter().position(|c| c.id == "nkro").unwrap();
+    reply(&|c| {
+        let id = "nkro@2".into();
+        c.insert(
+            nkro,
+            Control {
+                id,
+                ..c[nkro].clone()
+            },
+        );
+    });
+    assert_eq!(y(), Some(at), "a reply's new row moved the pressed button");
+    reply(&|c| drop(c.remove(nkro)));
+    assert_eq!((y(), backend.get_page_y()), (Some(at), page));
+
     // out of sight
     backend.set_page_y(page - 1500.0);
     frame(ui);
@@ -4052,6 +4138,75 @@ async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
     press_key(Key::DownArrow);
     assert_eq!(selected(), keyboard + 1);
     press_key(Key::UpArrow);
+    // nor does a control whose row went without a refusal, when it's refused later (#1107)
+    let mode = value(ui, "mock:keyboard/mode");
+    set(ui, "mock:keyboard/mode", "Wave");
+    until("the speed", || find(ui, "mock:keyboard/speed").is_some()).await;
+    accepted(ui).await;
+    element(ui, "mock:keyboard/speed")
+        .single_click(PointerEventButton::Left)
+        .await;
+    sleep(Duration::from_millis(50)).await;
+    let focused = || ui.global::<Backend>().get_focused();
+    assert_eq!(focused(), "mock:keyboard/speed");
+    set(ui, "mock:keyboard/mode", "Static");
+    until("no speed", || find(ui, "mock:keyboard/speed").is_none()).await;
+    press(ui, "device:mock:keyboard");
+    set(ui, "mock:keyboard/mode", "Wave");
+    until("the speed again", || {
+        find(ui, "mock:keyboard/speed").is_some()
+    })
+    .await;
+    accepted(ui).await;
+    refuse_own(ui, "speed").await;
+    press_key(Key::DownArrow);
+    assert_eq!(selected(), keyboard + 1, "the speed took the focus");
+    press_key(Key::UpArrow);
+    set(ui, "mock:keyboard/mode", &mode);
+    // a row built anew without a refusal, as its options changed, keeps the focus
+    accepted(ui).await;
+    element(ui, "mock:keyboard/mode")
+        .single_click(PointerEventButton::Left)
+        .await;
+    press_key(Key::Escape);
+    sleep(Duration::from_millis(50)).await;
+    let model = ui.global::<Backend>().get_devices();
+    let devices = model.as_any().downcast_ref::<VecModel<Device>>().unwrap();
+    let mut new = devices.iter().find(|d| d.id == "mock:keyboard").unwrap();
+    let mut controls: Vec<_> = new.controls.iter().collect();
+    let c = controls.iter_mut().find(|c| c.id == "mode").unwrap();
+    let options: Vec<_> = c.options.iter().chain(["Another".into()]).collect();
+    c.options = ModelRc::new(VecModel::from(options));
+    new.controls = ModelRc::new(VecModel::from(controls));
+    crate::glue::sync_one(ui, devices, new, None);
+    frame(ui);
+    sleep(Duration::from_millis(50)).await;
+    press_key(Key::Return);
+    assert!(listed(), "the box lost the focus with its old options");
+    press_key(Key::Escape);
+    // also when all rows are new, as the controls' order changed
+    let mut new = devices.iter().find(|d| d.id == "mock:keyboard").unwrap();
+    let mut controls: Vec<_> = new.controls.iter().collect();
+    let at = controls.iter().position(|c| c.id == "brightness").unwrap();
+    let moved = controls.remove(at);
+    controls.insert(0, moved);
+    new.controls = ModelRc::new(VecModel::from(controls));
+    crate::glue::sync_one(ui, devices, new, None);
+    frame(ui);
+    sleep(Duration::from_millis(50)).await;
+    press_key(Key::Return);
+    assert!(listed(), "the box lost the focus with the old order");
+    press_key(Key::Escape);
+    // another device in the list: every page is new, and no old name waits
+    let list: Vec<Device> = devices.iter().collect();
+    let more = Device {
+        id: "mock:more".into(),
+        ..list[0].clone()
+    };
+    let longer = list.iter().cloned().chain([more]).collect();
+    crate::glue::sync_all(ui, devices, longer);
+    assert_eq!(focused(), "");
+    crate::glue::sync_all(ui, devices, list);
     // "Apply" keeps the focus, and the keys stay selected for the next try
     accepted(ui).await;
     let marked = || {
@@ -5713,7 +5868,7 @@ async fn recording(ui: &AppWindow, connection: &crate::glue::Connection) {
     press(ui, &id("record"));
     sleep(Duration::from_millis(100)).await; // the button's focus is noticed in the next turn
     assert!(edit().recording);
-    // and also after a refused change, which builds the button anew (#829); the page stays (#872)
+    // and also after a refused change (#829); the page stays (#872)
     let backend = ui.global::<Backend>();
     let size = ui.window().size();
     (ui.window()).set_size(slint::LogicalSize::new(1100.0, 720.0));
@@ -6006,11 +6161,26 @@ async fn macro_keyboard(ui: &AppWindow) {
     sleep(PAUSE).await;
     discard();
 
-    // a refused change builds the editor anew, and Save keeps the focus; the page stays (#872)
-    backend.invoke_macro_insert(0, 3);
+    // after a refused change the editor stays as it is, and Save keeps the focus (#872), also with
+    // so many steps that the page can't stand there without them (#1131)
+    for _ in 0..10 {
+        backend.invoke_macro_insert(0, 3);
+    }
+    let kind = || element(ui, &id("add-kind")).accessible_value();
+    let usual = kind();
     click("add-kind").await;
-    key(ui, "\u{1b}");
+    key(ui, &down);
+    key(ui, "\n");
+    let picked = kind();
+    assert_ne!(picked, usual);
     tabs(3); // Add step, Repeat, Save
+    for saving in [true, false] {
+        // it's off meanwhile
+        let edit = backend.get_macro_edit();
+        backend.set_macro_edit(crate::MacroEdit { saving, ..edit });
+        sleep(PAUSE).await;
+        assert_eq!(element(ui, &id("save")).accessible_enabled(), Some(!saving));
+    }
     (ui.window()).set_size(slint::LogicalSize::new(1400.0, 720.0));
     backend.set_page_y(200.0 - element(ui, &id("save")).absolute_position().y);
     sleep(Duration::from_millis(100)).await;
@@ -6020,6 +6190,12 @@ async fn macro_keyboard(ui: &AppWindow) {
     assert_eq!(backend.get_page_y(), at);
     backend.set_page_y(0.0);
     ui.window().set_size(tall);
+    sleep(PAUSE).await;
+    assert_eq!(kind(), picked);
+    assert_eq!(backend.get_focused(), id("save"));
+    for _ in 1..10 {
+        backend.invoke_macro_remove(0);
+    }
     key(ui, "\n");
     until("saved", || {
         !backend.get_macro_edit().dirty && !backend.get_macro_edit().saving

@@ -1169,17 +1169,11 @@ pub fn connect(ui: &AppWindow) -> Connection {
                 // any list, an empty one too, ends "Looking for devices…"
                 let first = !ui.global::<Backend>().get_devices_listed();
                 ui.global::<Backend>().set_devices_listed(true);
-                sync_devices(devices, rows(list, first))
+                sync_all(&ui, devices, rows(list, first))
             }
-            Update::Device(state) => {
-                let new = device(state);
-                if let Some(refused) = &refused {
-                    hand_over_focus(&ui, &new, refused);
-                }
-                sync_one(devices, new, refused.as_deref())
-            }
+            Update::Device(state) => sync_one(&ui, devices, device(state), refused.as_deref()),
             // a pushed event syncs like a refresh: a failed read in it is no refused write
-            Update::Pushed(state) => sync_one(devices, device(state), None),
+            Update::Pushed(state) => sync_one(&ui, devices, device(state), None),
             // The rows go to the Scenes page, the summary to the tray tooltip and stderr; each
             // written device already updated above.
             Update::Scene { scene, results, .. } => {
@@ -2431,7 +2425,7 @@ fn picture_news(
 
 /// The picture picker's callbacks: loading scales to the control's size; an upload is one
 /// `Value::Picture`, refused by the model if the slot or size is wrong. A disabled control
-/// (a screen cooling down after an upload) takes neither.
+/// (a screen cooling down after an upload) takes no upload; a load stays on this PC (#1120).
 fn picture_callbacks(
     ui: &AppWindow,
     link: &Arc<Mutex<Link>>,
@@ -2441,9 +2435,7 @@ fn picture_callbacks(
     let backend = ui.global::<Backend>();
     let (weak, s, f) = (ui.as_weak(), state.clone(), found.clone());
     backend.on_picture_load(move |d, c, path| {
-        let Some(control) = f(&d, &c).filter(|c| !c.disabled) else {
-            return;
-        };
+        let Some(control) = f(&d, &c) else { return };
         let Some(load) = s.lock().unwrap().begin_load(&d, &c, &path) else {
             return;
         };
@@ -2500,8 +2492,8 @@ fn animation_callbacks(
     found: impl Fn(&str, &str) -> Option<Control> + Clone + 'static,
 ) {
     let backend = ui.global::<Backend>();
-    let usable = move |d: &str, c: &str| found(d, c).filter(|c| !c.disabled && !c.on);
-    let (weak, s, f) = (ui.as_weak(), state.clone(), usable.clone());
+    let idle = move |d: &str, c: &str| found(d, c).filter(|c| !c.on);
+    let (weak, s, f) = (ui.as_weak(), state.clone(), idle.clone());
     backend.on_animation_load(move |d, c, path| {
         let Some(control) = f(&d, &c) else { return };
         let Some(load) = s.lock().unwrap().begin_load(&d, &c, &path) else {
@@ -2538,7 +2530,7 @@ fn animation_callbacks(
     });
     let (weak, s, l) = (ui.as_weak(), state.clone(), link.clone());
     backend.on_animation_upload(move |d, c| {
-        if usable(&d, &c).is_none() {
+        if idle(&d, &c).is_none_or(|c| c.disabled) {
             return;
         }
         let mut s = s.lock().unwrap();
@@ -2751,19 +2743,32 @@ fn model<T: Clone + 'static>(items: impl IntoIterator<Item = T>) -> ModelRc<T> {
 
 /// Updates rows in place when the same devices come back, so open popups, scroll positions
 /// and widget state survive a refresh; replaces the list only when devices come or go.
-fn sync_devices(devices: &VecModel<Device>, new: Vec<Device>) {
+/// False when other devices came or went: every row is new then.
+fn sync_devices(devices: &VecModel<Device>, new: Vec<Device>) -> bool {
     let same =
         devices.row_count() == new.len() && devices.iter().zip(&new).all(|(a, b)| a.id == b.id);
     if !same {
         devices.set_vec(new);
-        return;
+        return false;
     }
     for (i, d) in new.into_iter().enumerate() {
         sync_device(devices, i, d, None);
     }
+    true
 }
 
-fn sync_one(devices: &VecModel<Device>, new: Device, refused: Option<&str>) {
+pub fn sync_all(ui: &AppWindow, devices: &VecModel<Device>, new: Vec<Device>) {
+    for d in &new {
+        hand_over_focus(ui, d, None);
+    }
+    if !sync_devices(devices, new) {
+        // nothing on the new page has the focus (#1107)
+        ui.global::<Backend>().invoke_forget_focus();
+    }
+}
+
+pub fn sync_one(ui: &AppWindow, devices: &VecModel<Device>, new: Device, refused: Option<&str>) {
+    hand_over_focus(ui, &new, refused);
     if let Some(i) = devices.iter().position(|d| d.id == new.id) {
         sync_device(devices, i, new, refused);
     }
@@ -2825,12 +2830,25 @@ fn merged(old: Control, mut c: Control) -> Control {
 /// and the others keep what the user is doing in them (#964). Not one that stages what it writes,
 /// for the keys selected in it: it shows no refused value, and the selection and what was picked
 /// serve the next try (#941). Nor a strip or a key picture: they paint into the model, which gets
-/// the device's colours back, and a refused "Fill all" is one refusal for each LED (#1106).
+/// the device's colours back, and a refused "Fill all" is one refusal for each LED (#1106). Nor the
+/// macros: their editor is in macros.rs, and a new row is too short for the page's place until it
+/// has the steps (#1131).
 fn stays(a: &Control, b: &Control, refused: Option<&str>) -> bool {
-    use ControlKind::{KeyMap, PerKey, PerKeyValue, Strip};
-    let keeps = matches!(a.kind, KeyMap | PerKeyValue | Strip | PerKey);
+    use ControlKind::{KeyMap, Macros, PerKey, PerKeyValue, Strip};
+    let keeps = matches!(a.kind, KeyMap | PerKeyValue | Strip | PerKey | Macros);
     let stale = refused.is_some_and(|c| c.is_empty() || a.id == c);
     compatible(a, b) && (!stale || keeps)
+}
+
+/// Whether the controls that stay keep their order; if not, every row is built anew.
+fn in_order(old: &[Control], fresh: &[Control], refused: Option<&str>) -> bool {
+    let kept = |list: &[Control], other: &[Control]| -> Vec<SharedString> {
+        list.iter()
+            .filter(|c| other.iter().any(|o| stays(c, o, refused)))
+            .map(|c| c.id.clone())
+            .collect()
+    };
+    kept(old, fresh) == kept(fresh, old)
 }
 
 /// Turns `controls` into `fresh` in place (#272): a control that stays keeps its row, updated
@@ -2838,19 +2856,12 @@ fn stays(a: &Control, b: &Control, refused: Option<&str>) -> bool {
 /// shows other controls); the rest are removed or inserted. False, with nothing changed, when
 /// the controls that stay changed their order: the caller then replaces the whole list.
 fn reshape(controls: &VecModel<Control>, fresh: Vec<Control>, refused: Option<&str>) -> bool {
-    let stays_in = |c: &Control, among: &[Control]| among.iter().any(|o| stays(c, o, refused));
     let old: Vec<Control> = controls.iter().collect();
-    let kept = |list: &[Control], other: &[Control]| -> Vec<SharedString> {
-        list.iter()
-            .filter(|c| stays_in(c, other))
-            .map(|c| c.id.clone())
-            .collect()
-    };
-    if kept(&old, &fresh) != kept(&fresh, &old) {
+    if !in_order(&old, &fresh, refused) {
         return false;
     }
     for i in (0..controls.row_count()).rev() {
-        if !stays_in(&old[i], &fresh) {
+        if !fresh.iter().any(|o| stays(&old[i], o, refused)) {
             controls.remove(i);
         }
     }
@@ -2863,29 +2874,36 @@ fn reshape(controls: &VecModel<Control>, fresh: Vec<Control>, refused: Option<&s
     true
 }
 
-/// Before a reply that builds rows of a device's page anew (`sync_device`, after a refused
-/// write): the control that has the focus now gets it back in its new row (#655). Not one that
-/// the reply no longer has, or that is off now: it would take the focus from elsewhere when it
-/// comes back, so it's forgotten. One whose row stays keeps the focus by itself: a request for it
-/// would wait, and take the focus whenever its row is new one day (#954).
-fn hand_over_focus(ui: &AppWindow, new: &Device, refused: &str) {
+/// Before a reply that may build rows of a device's page anew (`sync_device`): the control that
+/// has the focus now gets it back in its new row (#655). Not one that the reply no longer has, or
+/// that is off now: it would take the focus from elsewhere when it comes back, so it's forgotten.
+/// Without a refusal too, or its name would wait for the next one (#1107). One whose row stays
+/// keeps the focus by itself: a request for it would wait, and take the focus whenever its row is
+/// new one day (#954).
+fn hand_over_focus(ui: &AppWindow, new: &Device, refused: Option<&str>) {
     let backend = ui.global::<Backend>();
     let focused = backend.get_focused();
-    let mut on = new.controls.iter().filter(|c| !c.disabled);
-    let control = on.find(|c| in_control(&focused, &new.id, &c.id));
     let here = focused.starts_with(&format!("{}/", new.id));
+    let gone = |c: &Control| {
+        let shown = backend.get_devices().iter().find(|d| d.id == new.id);
+        let old: Vec<_> = shown.iter().flat_map(|d| d.controls.iter()).collect();
+        let fresh: Vec<_> = new.controls.iter().collect();
+        !old.iter().any(|o| stays(o, c, refused)) || !in_order(&old, &fresh, refused)
+    };
+    let mut all = new.controls.iter();
+    let control = all.find(|c| in_control(&focused, &new.id, &c.id));
+    if refused.is_none() && (!here || control.as_ref().is_some_and(|c| !gone(c))) {
+        return;
+    }
+    let control = control.filter(|c| !c.disabled);
     if control.is_none() && here {
         backend.set_focused("".into());
     }
     // A refusal just before may have asked already, also another device's (#991): its new row
     // doesn't exist until the next frame.
     let waits = backend.get_refocus() == focused;
-    let gone = |c: Control| {
-        let old = find(&backend.get_devices(), &new.id, &c.id);
-        !old.is_some_and(|old| stays(&old, &c, Some(refused)))
-    };
     let new_row = match control {
-        Some(c) => waits || gone(c),
+        Some(c) => waits || gone(&c),
         None => waits && !here,
     };
     backend.set_refocus(if new_row { focused } else { "".into() });
@@ -5927,8 +5945,8 @@ mod tests {
             options: model([option.into()]),
             ..Default::default()
         };
-        use ControlKind::{Choice, KeyMap, PerKey, PerKeyValue, Slider, Strip};
-        for kind in [KeyMap, PerKeyValue, Strip, PerKey, Choice, Slider] {
+        use ControlKind::{Choice, KeyMap, Macros, PerKey, PerKeyValue, Slider, Strip};
+        for kind in [KeyMap, PerKeyValue, Strip, PerKey, Macros, Choice, Slider] {
             let keeps = !matches!(kind, Choice | Slider);
             for refused in ["c", ""] {
                 assert_eq!(stays(&c(kind, "a"), &c(kind, "a"), Some(refused)), keeps);

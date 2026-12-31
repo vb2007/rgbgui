@@ -56,6 +56,7 @@ export component PicturePicker inherits VerticalLayout {
     in property <[string]> slots;
     in property <int> pic-width;
     in property <int> pic-height;
+    // whether the device takes an upload now; the slot and the file are chosen without it (#1120)
     in property <bool> enabled: true;
     in property <string> aid;
     private property <bool> mine: Backend.picture.device == root.device && Backend.picture.control == root.control;
@@ -86,7 +87,7 @@ export component PicturePicker inherits VerticalLayout {
             // AT-SPI drops a ComboBox's value on Linux (Slint 1.19), so the choice goes in the description
             label: root.label + " slot";
             description: self.current-value;
-            enabled: root.enabled && !root.uploading;
+            enabled: !root.uploading;
             model: root.slots;
             current-index: root.slot;
             // a user pick replaces the binding: follow the glue's choice again
@@ -111,7 +112,7 @@ export component PicturePicker inherits VerticalLayout {
         spacing: Theme.gap;
 
         Edged {
-            takes-press: root.enabled && !root.uploading && !path.has-focus;
+            takes-press: !root.uploading && !path.has-focus;
             focus-field => {
                 path.focus();
             }
@@ -119,7 +120,7 @@ export component PicturePicker inherits VerticalLayout {
             path := LineEdit {
                 placeholder-text: "Path to a PNG, JPEG or GIF file";
                 accessible-label: root.label + " file path";
-                enabled: root.enabled && !root.uploading;
+                enabled: !root.uploading;
                 text: root.mine ? Backend.picture.path : "";
                 accepted(t) => {
                     // like the Load button: one decode at a time
@@ -133,7 +134,7 @@ export component PicturePicker inherits VerticalLayout {
         Button {
             text: "Load";
             accessible-label: "Load the file for " + root.label;
-            enabled: root.enabled && !root.uploading && !root.loading && path.text != "";
+            enabled: !root.uploading && !root.loading && path.text != "";
             clicked => {
                 Backend.pressed = ""; // a click here takes no focus, and an error comes below
                 Backend.picture-load(root.device, root.control, path.text);
@@ -144,6 +145,7 @@ export component PicturePicker inherits VerticalLayout {
     if root.mine && Backend.picture.error != "": Text {
         text: Backend.picture.error;
         wrap: word-wrap;
+        min-width: 0px; // a long word breaks, and doesn't widen the page
         color: Theme.danger;
     }
 
@@ -237,7 +239,11 @@ export component PicturePicker inherits VerticalLayout {
                 Button {
                     text: "Upload";
                     accessible-label: "Upload and replace " + root.slot-name;
+                    enabled: root.enabled; // the wait after an earlier upload can begin meanwhile
                     clicked => {
+                        if !self.enabled {
+                            return; // see `upload`
+                        }
                         Backend.picture-upload(root.device, root.control);
                         confirm.close();
                         upload.focus();
