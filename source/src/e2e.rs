@@ -4352,6 +4352,11 @@ async fn sliders(ui: &AppWindow) {
         mouse(ui, slider()(v), true);
         mouse(ui, slider()(v), false);
     };
+    // set by another program, beyond what the page offers: shown as it is, and left alone (#1095)
+    for v in [0.0, 9.0] {
+        reply(v).await;
+        assert_eq!((sent().await, shown()), (vec![], v.to_string()));
+    }
     reply(3.0).await;
     sleep(PAUSE).await;
 
