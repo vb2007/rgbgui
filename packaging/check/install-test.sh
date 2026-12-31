@@ -72,8 +72,10 @@ if test -x /usr/bin/systemd-analyze; then
     turn_on; is "link" "$(readlink $link)" $unit
     echo "-- the installer sees that it's on, asks nothing and leaves it (#842)"
     said() { grep -c "^No login autostart\|^systemctl --user enable\|^Restore your saved" /tmp/out || true; }
-    on_text() { grep -A1 "^rgbgui-apply.service restores" /tmp/out | grep "^yourself: systemctl --user disable rgbgui-apply" || bad "DOESN'T SAY IT'S ON"; }
+    on_text() { grep -A1 "^rgbgui-apply.service restores" /tmp/out | grep "^yourself: systemctl --user disable rgbgui-apply" || bad "DOESN'T SAY IT'S ON"
+        grep "^Xfce doesn't start that unit" /tmp/out || bad "NOT A WORD ABOUT XFCE"; }
     SUDO_USER=tester ./install.sh >/tmp/out 2>&1; on_text; is "wrong words" "$(said)" 0
+    is "the command for Xfce" "$(grep -A1 "To set that up, run:$" /tmp/out | tail -n 1)" "SUDO_USER=tester ./install.sh --autostart"
     SUDO_USER=tester ./install.sh --no-autostart >/tmp/out 2>&1; on_text; is "wrong words, --no-autostart" "$(said)" 0
     SUDO_USER=tester script -qec ./install.sh /dev/null </dev/null | tr -d '\r' >/tmp/out; on_text; is "wrong words, in a terminal" "$(said)" 0
     SUDO_USER=tester XDG_CONFIG_HOME=/home/tester/xdg ./install.sh >/tmp/out 2>&1; on_text
@@ -488,6 +490,7 @@ for how in "sudo SUDO_USER=tester SUDO_COMMAND=./uninstall.sh" "SUDO_USER=tester
 done
 SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1; printf '#!/bin/sh\n[ "$*" = "-Qqo /usr/bin/rgbgui" ]\n' >/tmp/stub/pacman; chmod +x /tmp/stub/pacman
 SUDO_USER=tester ./uninstall.sh >/tmp/out 2>&1; rm /tmp/stub/pacman; grep "^run this as yourself: systemctl --user enable rgbgui-apply.service" /tmp/out || bad "NO COMMAND FOR THE PACKAGE"
+grep "^On Xfce" /tmp/out || bad "NOT A WORD ABOUT XFCE"
 if grep "install.sh --" /tmp/out; then bad "INSTALLS OVER PACMAN'S FILES"; fi
 if test -e /root/.config/autostart/rgbgui-apply.desktop; then bad "SET UP FOR ROOT"; fi
 ./install.sh --autostart >/dev/null 2>&1; ./uninstall.sh >/tmp/out 2>&1
