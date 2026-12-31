@@ -2203,10 +2203,17 @@ impl<T: Read + Write> Session<T> {
                          written; pick again",
                     ));
                 }
-                let written = self.write_or_restore(0, &dir, &whole, "enabling the profile");
-                if written.is_err() {
+                let written = self.write_or_restore(0, &dir, &whole, "Enabling the profile");
+                if let Err(e) = written {
+                    let old = self.read_sector(0).is_ok_and(|now| now == whole);
                     let _ = self.reload(); // shows what the mouse holds now
-                    return written;
+                    return Err(match old {
+                        // first, as in `save`
+                        true => io::Error::other(format!(
+                            "The profile wasn't switched: pick it again.\n{e}"
+                        )),
+                        false => e, // the Status says what to do
+                    });
                 }
             }
         }
@@ -6616,6 +6623,7 @@ mod tests {
         m.mouse.0.borrow_mut().cut_writes = true;
         let e = m.press("profile", Value::Index(1)).unwrap_err().to_string();
         assert!(e.contains("A backup is in"), "{e}");
+        assert!(!e.contains("pick it again"), "the list wasn't seen: {e}");
         m.mouse.0.borrow_mut().cut_writes = false;
         m.drop_out(|f| after(f, new));
         m
@@ -6743,10 +6751,22 @@ mod tests {
     fn damage_shows_at_once_when_the_connection_stays() {
         let mut m = Cabled::new("list-here");
         m.page();
-        m.mouse.0.borrow_mut().fail_writes = true;
-        m.press("profile", Value::Index(1)).unwrap_err();
-        m.mouse.0.borrow_mut().fail_writes = false;
-        assert_eq!(says(&mut m), "Saved", "the old list is intact");
+        let before = list(&m);
+        // the next step first while the list is the old one: both writes refused, or written back
+        let next = "The profile wasn't switched: pick it again.\nEnabling the profile failed: ";
+        for refused in [true, false] {
+            let mut f = m.mouse.0.borrow_mut();
+            (f.fail_writes, f.corrupt_next_write) = (refused, !refused);
+            drop(f);
+            let e = m.press("profile", Value::Index(1)).unwrap_err().to_string();
+            assert!(e.starts_with(next), "{e}");
+            assert_eq!(e.contains("back failed too"), refused, "{e}");
+            m.mouse.0.borrow_mut().fail_writes = false;
+            assert_eq!(says(&mut m), "Saved", "the old list is intact");
+            assert_eq!(list(&m), before);
+        }
+        m.press("profile", Value::Index(1)).unwrap(); // and it's true
+        assert_eq!(m.mouse.0.borrow().current, 2);
 
         // a Save's damage, after another program changed the list of profiles
         let mut m = Cabled::new("cut-list-changed");
