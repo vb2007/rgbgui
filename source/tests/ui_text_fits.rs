@@ -37,6 +37,12 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
          tooltip and accessible description",
     ),
     (
+        "edge.slint",
+        "scroll-height",
+        "ScrollView",
+        "the bar under a page that is too wide: a view without any content (#1094)",
+    ),
+    (
         "widgets/keyboard.slint",
         "elide",
         "k.label",
