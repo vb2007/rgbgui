@@ -821,6 +821,7 @@ async fn controls_and_macros_steps() {
     by_label(&ui, "Clear the key selection for Layer 1").invoke_accessible_default_action();
     press(&ui, "mock:keyboard/layer1/7");
     by_label(&ui, "A key combination").invoke_accessible_default_action();
+    by_label(&ui, "1 key selected, no keys added"); // there's no action to pick (#1057)
     pick_key("l shift", "L Shift");
     // a key that's in it can't be added again, nor any key once it's full (#906)
     let add_off = |why: &str| {

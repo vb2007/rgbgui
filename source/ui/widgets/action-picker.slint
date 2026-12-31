@@ -14,7 +14,7 @@ export component ActionPicker inherits VerticalLayout {
     out property <bool> ready: chord-mode ? chord.length > 0 : picked >= 0;
     out property <int> named: chord-mode ? -1 : picked; // an option index, or -1 for the chord
     out property <[int]> chord;
-    private property <bool> chord-mode;
+    out property <bool> chord-mode;
     private property <int> picked: -1;
     private property <int> usage: -1; // index into Backend.usages
     private property <bool> full: root.chord.length >= root.max-keys;
