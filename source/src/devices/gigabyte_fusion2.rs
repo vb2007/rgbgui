@@ -1597,13 +1597,19 @@ impl Fusion2 {
         shown && !hs.leds.is_empty()
     }
 
-    /// A planned `cc 34` with what the controller has right now for every header this app doesn't
-    /// show: another program may have changed it since the last read (#1109).
-    fn on_live_lengths(&mut self, planned: &Packet) -> io::Result<Packet> {
-        let mut n = read_info(self.dev.as_deref().unwrap())?.length_nibbles;
+    /// `cc 34` as it has to go out right now: another program may have changed the length of a
+    /// header this app doesn't show since the last read (#1109).
+    fn live_lengths(&mut self) -> io::Result<Packet> {
+        let dev = self.dev.as_deref().unwrap();
+        let info = read_info(dev).or_else(|e| match e.kind() {
+            // that program may have done it between the two answers
+            io::ErrorKind::InvalidData => read_info(dev),
+            _ => Err(e),
+        })?;
+        let mut n = info.length_nibbles;
         for h in [Header::DLed1, Header::DLed2] {
             if self.owns_length(h) {
-                n[h as usize] = planned[2] >> (4 * h as usize) & 0x0f;
+                n[h as usize] = LengthClass::for_count(self.headers[h as usize].leds.len()) as u8;
             }
         }
         if let Some(info) = &mut self.info {
@@ -2068,7 +2074,7 @@ impl Fusion2 {
                 self.last_effect = Some(Instant::now());
             }
             let p = match p[1] {
-                CMD_LENGTHS => self.on_live_lengths(p)?,
+                CMD_LENGTHS => self.live_lengths()?,
                 _ => *p,
             };
             self.dev.as_deref().unwrap().send_feature(&p)?;
@@ -3731,34 +3737,59 @@ mod tests {
             let sent = sent_for(&mut board, &longer, batch);
             assert_eq!(lengths(&sent), [[0x23, 0, 0]], "batch: {batch}");
         }
-        // both headers in one batch: the second packet keeps the first one's length
-        let mut board = sim_board(100, &[]);
-        board.1.lock().unwrap().lengths = [0x44, 0x01, 0];
-        let both = [
-            ("d_led1.mode", stat(Zone::DLed1)),
-            ("d_led2.mode", stat(Zone::DLed2)),
-        ];
-        let sent = sent_for(&mut board, &both, true);
-        assert_eq!(lengths(&sent).last().unwrap(), &[0x22, 0x01, 0]);
+        // both headers in one batch: no packet puts back what was read before, also if the batch
+        // stops halfway
+        let both = [Zone::DLed1, Zone::DLed2]
+            .map(|z| (format!("{}.mode", ZONE_KEYS[zone_index(z)]), stat(z)));
+        for fail_at in [None, Some(1), Some(2), Some(3), Some(4)] {
+            let (mut d, sim) = sim_board(100, &[]);
+            sim.lock().unwrap().lengths = [0x44, 0x01, 0];
+            sim.lock().unwrap().fail_at = fail_at;
+            assert_eq!(d.apply_scene(&both).is_ok(), fail_at.is_none());
+            for sent in lengths(&sim.lock().unwrap().log) {
+                assert_eq!(sent, [0x22, 0x01, 0], "{fail_at:?}");
+            }
+        }
     }
 
+    /// Another program can send its lengths between the two answers: that's no reason to fail, but
+    /// a controller that goes on like this, or that is gone, gets no length.
     #[test]
-    fn no_length_is_sent_when_the_read_before_it_fails() {
+    fn two_different_answers_before_a_length_are_asked_for_once_more() {
+        let other = |b| Ok(answer_with(8, &[b]));
+        let lost = || Err(io::Error::from_raw_os_error(libc::EPIPE));
         for batch in [false, true] {
-            let mut d = driver();
-            d.calibration_loaded = true;
-            d.save_calibration = false;
-            d.sleep = |_| {};
-            d.zones[zone_index(Zone::DLed1)].mode = Mode::Effect(EffectKind::Static);
-            let (io, log) = answers(vec![Ok(answer_with(8, &[0x21]))]); // unlike the second one
-            d.dev = Some(io);
-            let (id, count) = ("d_led1.leds", Value::LedCount(100));
-            let failed = match batch {
-                true => d.apply_scene(&[(id.into(), count)]).is_err(),
-                false => d.set(id, &count).is_err(),
-            };
-            assert!(failed && d.dev.is_none(), "batch: {batch}");
-            assert!(log.0.lock().unwrap().iter().all(|p| p[1] == CMD_INFO));
+            for (next, works) in [
+                (
+                    vec![other(0x20), other(0x40), other(0x40), other(0x40)],
+                    true,
+                ),
+                (
+                    vec![other(0x20), other(0x40), other(0x20), other(0x40)],
+                    false,
+                ),
+                (vec![lost()], false),
+            ] {
+                let mut d = driver();
+                d.calibration_loaded = true;
+                d.save_calibration = false;
+                d.sleep = |_| {};
+                d.zones[zone_index(Zone::DLed1)].mode = Mode::Effect(EffectKind::Static);
+                let (io, log) = answers(next);
+                d.dev = Some(io);
+                let (id, count) = ("d_led1.leds", Value::LedCount(100));
+                let done = match batch {
+                    true => d.apply_scene(&[(id.into(), count)]).is_ok(),
+                    false => d.set(id, &count).is_ok(),
+                };
+                assert_eq!((done, d.dev.is_some()), (works, works), "batch: {batch}");
+                let sent = log.0.lock().unwrap();
+                let lengths = sent
+                    .iter()
+                    .find(|p| p[1] != CMD_INFO)
+                    .map(|p| p[1..5].to_vec());
+                assert_eq!(lengths, works.then(|| vec![CMD_LENGTHS, 0x42, 0, 0]));
+            }
         }
     }
 
