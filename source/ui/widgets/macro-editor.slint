@@ -637,7 +637,7 @@ export component MacroEditor inherits VerticalLayout {
             color: Theme.danger;
             accessible-role: text;
             accessible-label: self.text;
-            accessible-live-region: polite;
+            accessible-live-region: Backend.macro-edit.problem == "" ? off : polite; // as it goes (#1203)
         }
 
         HorizontalLayout {

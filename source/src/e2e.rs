@@ -3027,6 +3027,7 @@ async fn cursor_and_sliders_steps() {
     until("the refusal", || field() == shows(3.0)).await;
     second_click_does_nothing(&ui).await;
     double_click_on_a_colour(&ui).await;
+    lines_go_silently(&ui).await;
     open_list_waits(&ui).await;
     // the end of the app with About open over a text field: no panic (#470). About gives the focus
     // back when it goes with the window. To a field in the page, which goes later, Slint 1.19
@@ -6306,6 +6307,69 @@ async fn double_click_on_a_colour(ui: &AppWindow) {
     select(ui, "mock:keyboard").await;
 }
 
+/// #1203: a line that a screen reader is told of is no live region while it has nothing to say, nor
+/// as it goes. Its last change would be announced, and Orca drops what comes right after that.
+async fn lines_go_silently(ui: &AppWindow) {
+    use i_slint_core::items::AccessibleLiveness::{Off, Polite};
+    let backend = ui.global::<Backend>();
+    let live = |e: &ElementHandle| e.accessible_live_region();
+
+    // straight in the window, where `find` doesn't look
+    let is_applied = |e: &ElementHandle| e.accessible_id().as_deref() == Some("applied");
+    let query = ElementQuery::from_root(ui).match_predicate(is_applied);
+    let applied = query.find_first().expect("the line");
+    backend.set_applied("".into());
+    assert_eq!(live(&applied), Some(Off));
+    backend.set_applied("LED count: 3".into());
+    assert_eq!(live(&applied), Some(Polite));
+
+    let notice = element(ui, "file-notice");
+    assert_eq!(live(&notice), Some(Off));
+    backend.set_file_notice("damaged".into());
+    assert_eq!(live(&notice), Some(Polite));
+    backend.set_file_notice("".into());
+
+    // the banner and the line that says the device is being read
+    let all = backend.get_devices();
+    let row = backend.get_selected() as usize;
+    let before = all.row_data(row).unwrap();
+    let show = |state, reading| {
+        let mut d = before.clone();
+        (d.state, d.reading) = (state, reading);
+        all.set_row_data(row, d);
+    };
+    use crate::DeviceState::{Disconnected, Error, Ok, Refused};
+    let reading = element(ui, &format!("reading:{}", before.id));
+    show(Ok, true);
+    assert_eq!(live(&reading), Some(Polite));
+    for state in [Refused, Error, Disconnected] {
+        show(state, false);
+        assert_eq!(live(&reading), Some(Off));
+        let banner = element(ui, &format!("status:{}", before.id));
+        assert_eq!(live(&banner), Some(Polite), "{state:?}");
+        show(Ok, false);
+        // it is still there until the next frame
+        assert_eq!(live(&banner), Some(Off), "it says its last text");
+    }
+    all.set_row_data(row, before);
+
+    press(ui, "scenes");
+    until("Scenes", || find(ui, "scenes/save-name").is_some()).await;
+    backend.set_scene_save_error("Couldn't save".into());
+    let error = by_label(ui, "Couldn't save");
+    assert_eq!(live(&error), Some(Polite));
+    backend.set_scene_save_error("".into());
+    assert_eq!(live(&error), Some(Off));
+    let summary = element(ui, "scenes/summary");
+    let before = backend.get_scene_summary();
+    backend.set_scene_summary("".into());
+    assert_eq!(live(&summary), Some(Off));
+    backend.set_scene_summary("shown".into());
+    assert_eq!(live(&summary), Some(Polite));
+    backend.set_scene_summary(before);
+    select(ui, "mock:keyboard").await;
+}
+
 /// #1118: the second click of a double click on a list's entry, or on a question's button, comes
 /// when that is gone. It mustn't press what lay underneath; a click elsewhere works at once.
 async fn second_click_does_nothing(ui: &AppWindow) {
@@ -6923,6 +6987,20 @@ async fn macro_keyboard(ui: &AppWindow) {
     }
     ui.window().set_size(tall);
     sleep(PAUSE).await;
+    // the reason it can't be saved says nothing as it goes (#1203)
+    use i_slint_core::items::AccessibleLiveness::{Off, Polite};
+    let edit = backend.get_macro_edit();
+    let show = |problem: &str| {
+        let (problem, edit) = (problem.into(), edit.clone());
+        backend.set_macro_edit(crate::MacroEdit { problem, ..edit });
+    };
+    assert!(edit.dirty);
+    show("too long");
+    let why = by_label(ui, "Can't save: too long");
+    assert_eq!(why.accessible_live_region(), Some(Polite));
+    show("");
+    assert_eq!(why.accessible_live_region(), Some(Off));
+    backend.set_macro_edit(edit);
     discard();
 
     // after a refused change the editor stays as it is, and Save keeps the focus (#872), also with

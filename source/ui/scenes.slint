@@ -361,7 +361,7 @@ export component ScenesPage inherits Rectangle {
                     color: Theme.danger;
                     accessible-role: text;
                     accessible-label: self.text;
-                    accessible-live-region: polite;
+                    accessible-live-region: self.text == "" ? off : polite; // as it goes (#1203)
                 }
             }
 
@@ -483,7 +483,7 @@ export component ScenesPage inherits Rectangle {
         accessible-role: text;
         accessible-id: "scenes/summary";
         accessible-label: Backend.scene-summary;
-        accessible-live-region: polite;
+        accessible-live-region: Backend.scene-summary == "" ? off : polite; // as it comes (#1203)
     }
 
     confirm := PopupWindow {

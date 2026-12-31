@@ -214,7 +214,8 @@ component StateBanner inherits Banner {
     accessible-role: text;
     accessible-id: "status:" + device.id;
     accessible-label: device.message == "" ? self.title : self.title + ": " + device.message;
-    accessible-live-region: polite;
+    // off as it goes, or it says "Ready"; see "applied" in AppWindow
+    accessible-live-region: device.state == DeviceState.ok ? off : polite;
 
     // scrolls where the window has no room for all of it: a small one with a very large font
     Rectangle {
@@ -313,7 +314,7 @@ component DevicePage inherits VerticalLayout {
                 color: Theme.muted;
                 accessible-role: text;
                 accessible-label: self.text;
-                accessible-live-region: polite;
+                accessible-live-region: self.text == "" ? off : polite; // see "applied"
             }
         }
     }
@@ -594,7 +595,7 @@ export component AppWindow inherits Window {
                     accessible-role: text;
                     accessible-id: "file-notice";
                     accessible-label: Backend.file-notice == "" ? "" : root.notice-title + ": " + Backend.file-notice;
-                    accessible-live-region: polite;
+                    accessible-live-region: Backend.file-notice == "" ? off : polite; // see "applied"
 
                     if Backend.file-notice != "": VerticalLayout {
                         padding: Theme.pad;
@@ -699,7 +700,9 @@ export component AppWindow inherits Window {
         accessible-role: text;
         accessible-id: "applied";
         accessible-label: Backend.applied;
-        accessible-live-region: polite;
+        // Off while there's nothing to say: an emptied line is announced too, and Orca drops
+        // whatever the app announces in the 0.1 s after that (#1203).
+        accessible-live-region: Backend.applied == "" ? off : polite;
     }
 
     changed height => {
