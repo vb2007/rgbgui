@@ -398,7 +398,7 @@ const DEEP_SLEEP: [(&str, &str, usize); 2] = [
     ("deep_rf", "Deep sleep (2.4 GHz)", 3),
 ];
 
-/// `1D preset 00 00`: 0 comfort, 1 sensitive, 2 gaming, 3 custom; keyboardDisable and
+/// One for both key layers, whichever is active (#1044). `1D preset 00 00`: 0 comfort, 1 sensitive, 2 gaming, 3 custom; keyboardDisable and
 /// gamepadEnable always off.
 pub fn encode_hall_preset(preset: u8) -> Option<Report> {
     (preset <= 3).then(|| packet(op::SET_HALL_PRESET, &[preset, 0, 0]))
@@ -1124,7 +1124,7 @@ const LIKE_THE_REQUEST: [u8; 3] = [op::GET_AUTO_OS, op::GET_DEBOUNCE, op::GET_RE
 
 /// One settings read. A request that comes back instead of the answer isn't one, except for
 /// `LIKE_THE_REQUEST`. 0x86 with all options off and 0x85 on key layer 1 are equal to it too, and
-/// are asked twice: writes depend on them (the switch preset goes to the active layer, #575).
+/// are asked twice: writes depend on them (per-key switch values go to the active layer, #575).
 fn get<T: Transport, C: Clock>(link: &mut Link<T, C>, opcode: u8) -> io::Result<Report> {
     let request = packet(opcode, &[]);
     let mut reply = link.query(&request)?;
@@ -1707,7 +1707,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
         readout(
             "layer_settings",
             "Layer 2 settings",
-            "Preset, toggle, mod-tap and DKS: set on Layer 1".into(),
+            "Toggle, mod-tap and DKS: set on Layer 1".into(),
             "Keys",
         ),
         Control::new(
@@ -1889,14 +1889,6 @@ pub fn encode_change(
         }
         _ => {}
     }
-    if let ("hall_preset", Value::Index(i)) = (control, value) {
-        // 0x1D has no layer byte, but the switch settings live per layer (#65)
-        layer_guard(state, "switch settings")?;
-        return u8::try_from(*i)
-            .ok()
-            .and_then(encode_hall_preset)
-            .ok_or_else(bad);
-    }
     match (control, value) {
         ("effect", Value::Index(i)) => {
             let mode = EFFECTS.get(*i).ok_or_else(bad)?.0;
@@ -1997,15 +1989,12 @@ const HALL_PER_KEY: &[&str] = &[
     "hall_rt_release",
 ];
 
-/// Controls written for key layer 0 only: the preset (0x1D has no layer byte; set on layer 0, it
-/// was also read on layer 4, 2026-12-30, but it was never sent there) and what only the key modes
-/// use (their rows are layer 1's). The other per-key values go to the active layer (#285); the
-/// options are global.
-const LAYER0_CONTROLS: &[&str] = &["hall_preset", "hall_mt_time", "hall_dks_start", "hall_dks"];
+/// Controls written for key layer 0 only: what only the key modes use (their rows are layer 1's).
+/// The other per-key values go to the active layer (#285); the preset (#1044) and the options are
+/// global.
+const LAYER0_CONTROLS: &[&str] = &["hall_mt_time", "hall_dks_start", "hall_dks"];
 
 /// Refuses a layer-0 write while the keyboard is on another layer.
-/// shortcut: these writes target layer 0 only; the preset can follow once 0x1D was tried on
-/// layer 4.
 pub fn layer_guard(state: &State, what: &str) -> io::Result<()> {
     if state.profile == 0 {
         return Ok(());
@@ -3457,8 +3446,8 @@ pub struct ResetBackup {
     picture: Option<[[u8; 3]; 128]>,
 }
 
-/// The settings a backup holds, in the order a restore writes them: the active layer before
-/// the switch preset, which belongs to a layer and is written for layer 0 only.
+/// The settings a backup holds, in the order a restore writes them: one for both key
+/// layers each.
 const SETTINGS: [&str; 6] = [
     "lighting", "options", "debounce", "sleep", "layer", "preset",
 ];
@@ -3715,8 +3704,7 @@ enum RestoreWrite {
 
 /// What a restore writes to bring the board from `now` (and the keymaps and macros loaded
 /// since the reset) back to `backup`, and what it can't put back. Settings first, in
-/// `SETTINGS` order, then the keymaps, macros and picture. The switch preset goes only when
-/// the backup's layer is 0 (`layer_guard`), after the layer frame has put the board there.
+/// `SETTINGS` order, then the keymaps, macros and picture.
 /// shortcut: the rows of mod-tap and DKS keys (layers 1..3, 5..7) aren't restored: the reset
 /// clears the key modes too (seen 2026-12-30), and rows without their mode do nothing. Restore
 /// both together if someone needs it.
@@ -3733,27 +3721,10 @@ fn plan_restore(
             .iter()
             .any(|(n, f)| *n == name && *f == Some(*frame))
     };
-    let layer = backup.settings.iter().find(|(n, _)| n == "layer");
-    let layer_moves = layer.is_some_and(|(n, f)| !same(n, f));
     for (name, frame) in &backup.settings {
-        if name == "preset" {
-            if layer.is_none_or(|(_, f)| f[1] != 0) {
-                let was = HALL_PRESETS
-                    .get(usize::from(frame[1]))
-                    .unwrap_or(&"unknown");
-                skipped.push(format!(
-                    "switch preset (was {was}; it can only be set with Layer 1 active)"
-                ));
-                continue;
-            }
-            // after a layer change, the preset read now was another layer's
-            if same(name, frame) && !layer_moves {
-                continue;
-            }
-        } else if same(name, frame) {
-            continue;
+        if !same(name, frame) {
+            writes.push(RestoreWrite::Frame(name.clone(), *frame));
         }
-        writes.push(RestoreWrite::Frame(name.clone(), *frame));
     }
     for layer in [Layer::Base1, Layer::Base2, Layer::Fn] {
         let Some(map) = stored.layers[layer.index()] else {
@@ -4388,11 +4359,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     /// or the picture replaces is backed up first.
     fn restore_write(&mut self, write: RestoreWrite) -> io::Result<bool> {
         match write {
-            RestoreWrite::Frame(name, frame) => {
-                if name == "preset" {
-                    // it lands on the layer the board is on now: read that, as set() does
-                    layer_guard(&self.fresh_layer()?, "switch presets")?;
-                }
+            RestoreWrite::Frame(_, frame) => {
                 let (link, _) = self.link()?;
                 link.write(&frame)?;
                 self.remember(&frame); // the cache follows every SET that lands (#234)
@@ -5244,9 +5211,9 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 self.keep_hall(0, slot, key);
                 Ok(())
             }
-            ("hall_preset", Value::Index(_)) => {
-                let state = self.fresh_layer()?;
-                let report = encode_change(&state, &self.host.modes, control, value)?;
+            ("hall_preset", Value::Index(i)) => {
+                let preset = u8::try_from(*i).ok().and_then(encode_hall_preset);
+                let report = preset.ok_or_else(invalid)?;
                 let (link, _) = self.link()?;
                 link.write(&report).inspect_err(|_| self.drop_link())
             }
@@ -6530,10 +6497,10 @@ mod tests {
         let state = captured_state();
         // layer 0: the preset goes out as 1D 0n 00 00, Bit7
         for n in 0..4u8 {
-            let r = encode_change(&state, &[], "hall_preset", &Value::Index(n.into())).unwrap();
+            let r = encode_hall_preset(n).unwrap();
             assert_eq!(&r[..8], &[0x1D, n, 0, 0, 0, 0, 0, 0xE2 - n]);
         }
-        assert!(encode_change(&state, &[], "hall_preset", &Value::Index(4)).is_err());
+        assert!(encode_hall_preset(4).is_none());
         // per-key values only in Custom: elsewhere a write would flip the board to Custom
         let refused = encode_hall_change(&state, &[None; 128], "hall_actuation", 60, 1.5);
         assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::Unsupported);
@@ -6576,13 +6543,11 @@ mod tests {
             encode_hall_change(&state, &[None; 128], "hall_actuation", 53, 1.5).is_err(),
             "knob"
         );
-        // layer 2 (device layer 4): the preset is refused, a per-key value goes to layer 4
+        // layer 2 (device layer 4): a per-key value goes to layer 4
         let layer2 = State {
             profile: 4,
             ..state.clone()
         };
-        let preset = encode_change(&layer2, &[], "hall_preset", &Value::Index(1));
-        assert_eq!(preset.unwrap_err().kind(), io::ErrorKind::Unsupported);
         let per_key = encode_hall_change(&layer2, &[None; 128], "hall_actuation", 60, 1.5);
         assert_eq!(per_key.unwrap().2[1], 4);
         let c = controls_for("1.13", &layer2, &Host::default());
@@ -9374,39 +9339,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dev.reset_root);
     }
 
-    /// The preset belongs to the layer the board is on when it's written: 0x85 is read fresh
-    /// first, so a board moved to key layer 2 since the plan refuses it; on layer 0 it goes.
-    #[test]
-    fn a_restored_preset_reads_the_layer_first() {
-        let state = captured_state();
-        let mut was = state.clone();
-        was.hall_preset = (state.hall_preset + 1) % 4;
-        let mut backup = ResetBackup {
-            settings: settings_frames(&was)
-                .into_iter()
-                .map(|(n, f)| (n.to_string(), f.unwrap()))
-                .collect(),
-            ..backup_of(&state)
-        };
-        backup.layers[Layer::Base1.index()][60] = [0, 0, 0x43, 0]; // as the sim's F10
-        let cases = [
-            ("8504", vec![], "preset"),
-            ("8500", vec![op::SET_HALL_PRESET], ""),
-        ];
-        for (profile, sets, left) in cases {
-            let mut replies = restore_reads();
-            replies.push(profile);
-            let mut dev = sim_loaded(&replies);
-            backup
-                .save(&dev.reset_root.join(format!("{RESET_DIR}100")))
-                .unwrap();
-            dev.set("factory_restore", &Value::Trigger).unwrap();
-            assert_eq!(sim_sets(&dev), sets, "{profile}");
-            assert_eq!(dev.restore_left, left, "{profile}");
-            let _ = std::fs::remove_dir_all(&dev.reset_root);
-        }
-    }
-
     /// A clock set back can't file a new backup below the newest, which a restore picks.
     #[test]
     fn a_reset_backup_is_filed_above_the_newest() {
@@ -9584,14 +9516,7 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds, ["debounce", "layer", "keymap_1 60", "macro 0"]);
-        // a backup taken on key layer 2 holds layer 2's preset, which is never written
-        assert_eq!(
-            skipped,
-            [
-                "switch preset (was Comfort; it can only be set with Layer 1 active)",
-                "the extra actions of mod-tap and DKS keys"
-            ]
-        );
+        assert_eq!(skipped, ["the extra actions of mod-tap and DKS keys"]);
         let names = |writes: &[RestoreWrite]| -> Vec<String> {
             let frame = |w: &RestoreWrite| match w {
                 RestoreWrite::Frame(n, _) => Some(n.clone()),
@@ -9605,25 +9530,27 @@ mod tests {
                 .map(|(n, f)| (n.to_string(), f.unwrap()))
                 .collect()
         };
-        // on layer 0 in the backup, the board now on layer 2: the layer, then the preset,
-        // though the preset read on layer 2 looks the same
+        // on layer 0 in the backup, the board now on layer 2: the layer alone, as the preset
+        // read on layer 2 is layer 0's too
         let mut on2 = state.clone();
         on2.profile = 4;
         let layer0 = ResetBackup {
             settings: frames(&state),
             ..backup_of(&state)
         };
-        assert_eq!(
-            names(&plan_restore(&layer0, &on2, &stored).0),
-            ["layer", "preset"]
-        );
-        // both on layer 0: a changed preset goes alone
-        let mut comfort = state.clone();
-        comfort.hall_preset = (state.hall_preset + 1) % 4;
-        assert_eq!(
-            names(&plan_restore(&layer0, &comfort, &stored).0),
-            ["preset"]
-        );
+        assert_eq!(names(&plan_restore(&layer0, &on2, &stored).0), ["layer"]);
+        // a changed preset goes alone, from a backup taken on either layer
+        for profile in [0, 4] {
+            let mut was = state.clone();
+            was.profile = profile;
+            let taken = ResetBackup {
+                settings: frames(&was),
+                ..backup_of(&state)
+            };
+            let mut now = was.clone();
+            now.hall_preset = (state.hall_preset + 1) % 4;
+            assert_eq!(names(&plan_restore(&taken, &now, &stored).0), ["preset"]);
+        }
         // nothing differs: nothing to write
         let mut same = backup.clone();
         same.settings = settings_frames(&state)
@@ -11335,22 +11262,37 @@ mod tests {
 
     #[test]
     fn set_reads_the_layer_fresh_before_a_layer_0_write() {
-        // the keyboard went to layer 2 since the last refresh: a switch write is refused, and
-        // the layer remembered
-        let mut dev = sim(&["850400000000007a"]);
-        let err = dev.set("hall_preset", &Value::Index(1)).unwrap_err();
+        // the keyboard went to layer 2 since the last refresh: a DKS grid is refused, and the
+        // layer remembered
+        let grid = Value::KeyGrid(60, vec![0; 16]);
+        let mut dev = sim(&["850400000000007a", "9d03"]);
+        let err = dev.set("hall_dks", &grid).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("on Layer 1 only"), "{err}");
         assert!(sim_sets(&dev).is_empty());
         assert_eq!(dev.state.as_ref().unwrap().profile, 4);
-        // still on layer 1: the preset goes out
-        let layer1 = "850000000000007a";
-        let mut dev = sim(&[layer1, IDENTIFY[1], layer1]);
-        dev.set("hall_preset", &Value::Index(1)).unwrap();
-        assert_eq!(sim_sets(&dev), [op::SET_HALL_PRESET]);
         // on layer 2, but the first read got the request back (#575)
-        let mut dev = sim(&[layer1, IDENTIFY[1], "8504000000000076"]);
-        dev.set("hall_preset", &Value::Index(1)).unwrap_err();
+        let layer1 = "850000000000007a";
+        let mut dev = sim(&[layer1, IDENTIFY[1], "8504000000000076", "9d03"]);
+        let err = dev.set("hall_dks", &grid).unwrap_err();
+        assert!(err.to_string().contains("on Layer 1 only"), "{err}");
         assert!(sim_sets(&dev).is_empty());
+    }
+
+    #[test]
+    fn the_preset_goes_out_on_either_key_layer() {
+        for profile in [0, 4] {
+            let mut dev = sim(&[]);
+            dev.state = Some(State {
+                profile,
+                ..captured_state()
+            });
+            dev.set("hall_preset", &Value::Index(1)).unwrap();
+            assert_eq!(sim_sets(&dev), [op::SET_HALL_PRESET], "layer {profile}");
+        }
+        let mut dev = sim(&[]);
+        dev.set("hall_preset", &Value::Index(4)).unwrap_err();
+        assert!(dev.link.is_none(), "nothing was sent");
     }
 
     #[test]
@@ -11370,11 +11312,11 @@ mod tests {
         }
         let c = controls_for("1.13", &layer2, &Host::default());
         let enabled = |id: &str| c.iter().find(|c| c.id == id).expect(id).enabled;
-        assert!(enabled("backlight") && enabled("win_lock") && !enabled("hall_preset"));
+        assert!(enabled("backlight") && enabled("win_lock") && enabled("hall_preset"));
         let note = &c.iter().find(|c| c.id == "layer_settings").unwrap().kind;
         assert_eq!(
             note,
-            &Kind::Readout("Preset, toggle, mod-tap and DKS: set on Layer 1".into())
+            &Kind::Readout("Toggle, mod-tap and DKS: set on Layer 1".into())
         );
     }
 
