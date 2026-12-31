@@ -278,8 +278,10 @@ export component ScenesPage inherits Rectangle {
                 spacing: Theme.gap;
                 alignment: start;
                 changed height => {
-                    if name.has-focus && (root.name-error != "" || Backend.scene-save-error != "") {
+                    if (name.has-focus || save.has-focus) && (root.name-error != "" || Backend.scene-save-error != "") {
                         saved-heading.ensure-visible(ScrollBehavior.instant);
+                        // from further down the list, that alone leaves the reason above the edge
+                        save.ensure-visible(ScrollBehavior.instant);
                     }
                 }
 
