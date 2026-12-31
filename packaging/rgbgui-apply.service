@@ -1,5 +1,6 @@
 # Writes the saved device settings back at login (#756), for desktops that don't run XDG autostart,
-# such as Hyprland without uwsm. Installed, not enabled. All it needs, as your own user:
+# such as Hyprland 0.57 and later without uwsm. Installed, not enabled. All it needs, as your own
+# user:
 #   systemctl --user enable rgbgui-apply.service
 # With an autostart entry as well, the later one leaves the work to the first.
 [Unit]

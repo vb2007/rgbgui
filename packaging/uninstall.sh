@@ -223,13 +223,13 @@ if [ -n "$home" ]; then
     fi
 fi
 login_with_other() {
-    xfce="On Xfce, which doesn't start that unit, add this under Session and Startup > Application Autostart
-instead: rgbgui --apply"
+    no_unit="On Xfce, MATE and LXQt, which don't start that unit, add this to the autostart programs in the
+desktop's own settings instead: rgbgui --apply"
     echo "To restore your settings at login with the other install, $other,"
     # never install.sh over pacman's files
     if pacman -Qqo "$other" >/dev/null 2>&1; then
         echo "run this as yourself: systemctl --user enable rgbgui-apply.service"
-        echo "$xfce"
+        echo "$no_unit"
         return 0
     fi
     # the program's path, or its fan helper's
@@ -238,7 +238,7 @@ instead: rgbgui --apply"
     # after a plain su, install.sh would set it up for root (#910)
     if [ "$user" = root ]; then run="SUDO_USER=<your user name> $run"; else run="${sudo:-SUDO_USER=$user }$run"; fi
     echo "if it came as a package, run this as yourself: systemctl --user enable rgbgui-apply.service"
-    echo "$xfce"
+    echo "$no_unit"
     echo "If you installed it with install.sh, run this in the folder of its release:"
     echo "$run"
 }
