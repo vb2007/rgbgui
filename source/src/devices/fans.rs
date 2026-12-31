@@ -336,11 +336,11 @@ fn sensor_for(fan: &str, status: &Json) -> Option<String> {
 fn why(e: &io::Error) -> String {
     // the tests' results mustn't depend on what this PC runs
     let proc = if cfg!(test) { "/dev/null" } else { "/proc" };
-    why_beside(e, &other_talkers(Path::new(proc)))
+    why_beside(e, &other_talkers(Path::new(proc)).0)
 }
 
-/// `others`: the fan programs root runs now. The helper refuses to start beside them, but its
-/// own process among them means it did start, so then they aren't the reason (#366).
+/// `others`: the fan programs whose service runs now. The helper refuses to start beside them,
+/// but its own process among them means it did start, so then they aren't the reason (#366).
 fn why_beside(e: &io::Error, others: &[String]) -> String {
     let refused = !others.is_empty() && !others.iter().any(|o| o == "rgbgui-fand");
     match e.kind() {

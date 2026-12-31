@@ -46,38 +46,56 @@ pub trait Backend {
     fn idle(&mut self, _idle: bool) {}
 }
 
-/// Programs that write fans themselves: one talker per fan (§3.5).
+/// Programs that write fans themselves: one talker per fan (§3.5). Each one's service has the
+/// same name as its process, in the distributions' packages and in CoolerControl's own.
 const OTHERS: [&str; 3] = ["fancontrol", "coolercontrold", "rgbgui-fand"];
 
-/// Which of `OTHERS` root runs, by the processes in `proc`; this process left out.
-/// Anyone can give a program one of these names, so only its real user counts: a setuid
-/// program under a borrowed name has root as its effective one (#366).
-pub fn other_talkers(proc: &Path) -> Vec<String> {
+/// Which of `OTHERS` run as their system service, by the processes in `proc`; this process left
+/// out. And a line for the log about each one that is only taken for it.
+/// Anyone can give a program one of these names, but only root can put it into a system service
+/// (#366, #1194).
+/// shortcut: one that root starts by hand, in a container or in another slice isn't seen here;
+/// only a fan that it then changes under the helper is given up.
+pub fn other_talkers(proc: &Path) -> (Vec<String>, Vec<String>) {
     let me = std::process::id();
-    let mut found: Vec<String> = fs::read_dir(proc)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| {
-            e.file_name()
-                .to_str()
-                .and_then(|n| n.parse::<u32>().ok())
-                .is_some_and(|p| p != me)
-        })
-        .filter_map(|e| {
-            let name = fs::read_to_string(e.path().join("comm")).ok()?;
-            let name = name.trim();
-            if !OTHERS.contains(&name) {
-                return None;
-            }
-            let status = fs::read_to_string(e.path().join("status")).ok()?;
-            let uids = status.lines().find_map(|l| l.strip_prefix("Uid:"))?;
-            (uids.split_whitespace().next() == Some("0")).then(|| name.to_string())
-        })
-        .collect();
+    let (mut found, mut unsure) = (Vec::new(), Vec::new());
+    for entry in fs::read_dir(proc).into_iter().flatten().flatten() {
+        let dir = entry.path();
+        let pid = entry.file_name().to_str().and_then(|n| n.parse().ok());
+        let Some(pid) = pid.filter(|p: &u32| *p != me) else {
+            continue;
+        };
+        let comm = || fs::read_to_string(dir.join("comm")).unwrap_or_default();
+        let name = comm().trim().to_string();
+        if !OTHERS.contains(&name.as_str()) {
+            continue;
+        }
+        match fs::read(dir.join("cgroup")) {
+            Ok(text) if in_service(&text, &name) => {}
+            Ok(_) => continue,
+            // it ended while we looked
+            Err(_) if comm().trim() != name => continue,
+            // the safe side: the card goes on controlling its fans
+            Err(e) => unsure.push(format!(
+                "process {pid} counts as {name}'s service, as its cgroup can't be read: {e}"
+            )),
+        }
+        found.push(name);
+    }
     found.sort();
     found.dedup();
-    found
+    (found, unsure)
+}
+
+/// Whether /proc/<pid>/cgroup (`id:controllers:path` lines) names the system service `name` or a
+/// group below it. The path counts from its start: a user can choose the names below their own
+/// services, colons and bytes that aren't UTF-8 included.
+fn in_service(cgroup: &[u8], name: &str) -> bool {
+    let service = format!("/system.slice/{name}.service");
+    String::from_utf8_lossy(cgroup)
+        .lines()
+        .filter_map(|l| l.splitn(3, ':').nth(2)?.strip_prefix(&service))
+        .any(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// How often curves that couldn't be taken back are tried again (s).
@@ -1064,28 +1082,80 @@ mod tests {
 
     /// Anyone can name a program `fancontrol`; only root's own programs count (#366).
     #[test]
-    fn only_programs_that_root_runs_count_as_other_talkers() {
+    fn only_a_system_service_counts_as_another_talker() {
         let p = Paths::new("talkers");
-        let process = |pid: &str, name: &str, uids: &str| {
+        let process = |pid: &str, name: &str, cgroup: &[u8]| {
             let dir = p.dir.join(pid);
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("comm"), format!("{name}\n")).unwrap();
-            let status = format!("Name:\t{name}\nState:\tS\nUid:\t{uids}\nGid:\t0\t0\t0\t0\n");
-            fs::write(dir.join("status"), status).unwrap();
+            fs::write(dir.join("cgroup"), [cgroup, b"\n"].concat()).unwrap();
         };
-        process("10", "fancontrol", "1000\t1000\t1000\t1000");
-        // a setuid program started under that name
-        process("11", "fancontrol", "1000\t0\t0\t0");
-        process("12", "sshd", "0\t0\t0\t0");
-        process(&std::process::id().to_string(), "rgbgui-fand", "0\t0\t0\t0");
-        process("self", "coolercontrold", "0\t0\t0\t0"); // not a process id
-        process("13", "fancontrol", "0\t0\t0\t0");
-        fs::remove_file(p.dir.join("13/status")).unwrap(); // ended while we looked
-        assert_eq!(other_talkers(&p.dir), [""; 0]);
-        process("14", "coolercontrold", "0\t0\t0\t0");
-        process("15", "fancontrol", "0\t0\t0\t0");
-        process("16", "fancontrol", "0\t0\t0\t0");
-        assert_eq!(other_talkers(&p.dir), ["coolercontrold", "fancontrol"]);
+        let user = "0::/user.slice/user-1001.slice";
+        let not_it = [
+            format!("{user}/session-3.scope"),
+            // a user's own service, and names that only end like the system's
+            format!("{user}/user@1001.service/app.slice/fancontrol.service"),
+            format!("{user}/user@1001.service/system.slice/fancontrol.service"),
+            format!("{user}/user@1001.service/x:/system.slice/fancontrol.service"),
+            // another service's
+            "0::/system.slice/cron.service".into(),
+            "0::/system.slice/coolercontrold.service".into(),
+            "0::/system.slice/fancontrol.service.d".into(),
+            // containers: Docker, Podman, systemd-nspawn, and a system in one
+            "0::/system.slice/docker-0123abcd.scope".into(),
+            "0::/machine.slice/libpod-0123abcd.scope/container".into(),
+            "0::/machine.slice/systemd-nspawn@x.service/payload/system.slice/fancontrol.service"
+                .into(),
+            "0::/".into(),
+            "".into(),
+        ];
+        for (i, cgroup) in not_it.iter().enumerate() {
+            process(&(20 + i).to_string(), "fancontrol", cgroup.as_bytes());
+        }
+        process("50", "fancontrol", b"0::/user.slice/\xff\xfe");
+        process("51", "sshd", b"0::/system.slice/fancontrol.service");
+        let own = std::process::id().to_string();
+        process(&own, "rgbgui-fand", b"0::/system.slice/rgbgui-fand.service");
+        process("self", "fancontrol", b"0::/system.slice/fancontrol.service"); // no process id
+        assert_eq!(other_talkers(&p.dir), (vec![], vec![]));
+
+        // the packages of Arch, Fedora, Debian and Ubuntu, and CoolerControl's
+        process("60", "fancontrol", b"0::/system.slice/fancontrol.service");
+        process(
+            "61",
+            "fancontrol",
+            b"0::/system.slice/fancontrol.service/main",
+        );
+        let cooler = "0::/system.slice/coolercontrold.service";
+        process("62", "coolercontrold", cooler.as_bytes());
+        let (found, unsure) = other_talkers(&p.dir);
+        assert_eq!(found, ["coolercontrold", "fancontrol"]);
+        assert!(unsure.is_empty(), "{unsure:?}");
+        fs::remove_dir_all(p.dir.join("62")).unwrap();
+        // systemd's line among cgroup v1's
+        let v1 = "4:memory:/system.slice\n1:name=systemd:/system.slice/coolercontrold.service";
+        process("63", "coolercontrold", v1.as_bytes());
+        assert_eq!(other_talkers(&p.dir).0, ["coolercontrold", "fancontrol"]);
+    }
+
+    #[test]
+    fn a_fan_program_whose_cgroup_cant_be_read_counts_and_is_logged() {
+        let p = Paths::new("talkers-unsure");
+        let dir = p.dir.join("70");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("comm"), "fancontrol\n").unwrap();
+        for missing in [true, false] {
+            if !missing {
+                fs::create_dir(dir.join("cgroup")).unwrap(); // reading a folder fails
+            }
+            let (found, unsure) = other_talkers(&p.dir);
+            assert_eq!(found, ["fancontrol"]);
+            assert_eq!(unsure.len(), 1);
+            let said = "process 70 counts as fancontrol's service, as its cgroup can't be read: ";
+            assert!(unsure[0].starts_with(said), "{unsure:?}");
+        }
+        fs::remove_file(dir.join("comm")).unwrap(); // ended while we looked
+        assert_eq!(other_talkers(&p.dir), (vec![], vec![]));
     }
 
     #[test]

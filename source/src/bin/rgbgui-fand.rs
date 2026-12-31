@@ -96,7 +96,10 @@ fn run() -> io::Result<()> {
             false => Err(io::Error::other("some fans could not be restored")),
         };
     }
-    let others = other_talkers(Path::new("/proc"));
+    let (others, unsure) = other_talkers(Path::new("/proc"));
+    for line in unsure {
+        eprintln!("rgbgui-fand: {line}");
+    }
     if !others.is_empty() {
         return Err(io::Error::other(format!(
             "refusing to start: {} running",
@@ -195,8 +198,9 @@ fn listener(args: &[String]) -> io::Result<UnixListener> {
 
 /// Clients can't pass open files with a request (#409): the helper would have to close them, on
 /// the loop that watches the temperatures, and closing the wrong one takes seconds to minutes.
-/// shortcut: before Linux 6.16 there is no such option, and they still can. A thread for the
-/// clients would close that gap too.
+/// shortcut: before Linux 6.16 there is no such option, and they still can; since then,
+/// those can that connected before the helper's first start. A thread for the clients would close
+/// both gaps.
 fn refuse_descriptors(listener: &UnixListener) {
     const SO_PASSRIGHTS: libc::c_int = 83; // asm-generic/socket.h; not in the libc crate yet
     let off: libc::c_int = 0;

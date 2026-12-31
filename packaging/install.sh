@@ -295,7 +295,7 @@ esac
 # With pipefail, the grep -q on the maps could miss a match (the printf's SIGPIPE): don't set it.
 unit() { systemctl show -p "$1" --value "rgbgui-fand.$2" 2>/dev/null || true; }
 units="rgbgui-fand.socket rgbgui-fand.service"
-beside="It doesn't start while CoolerControl or fancontrol runs."
+beside="It doesn't start while CoolerControl's or fancontrol's service runs."
 # openSUSE mounts /usr/local by itself, after systemd and udev have read their folders at boot (#1031).
 # Not where it's a link into /var: /usr is read-only there, and the README has another way.
 late=

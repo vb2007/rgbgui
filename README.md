@@ -93,7 +93,7 @@ Good to know:
 - If the card can't be read for a moment, it controls its fan itself meanwhile. The helper takes the fan back once the card can be read again and has been at 75 °C or less for 30 s, three times at most (each time with the 5 s at full speed again); after that, pick the curve again. Once a fan has kept its curve for an hour, the count starts anew.
 - When the helper stops, it hands every fan back to its firmware. After an NVIDIA driver update, reboot before the helper starts again: until then it can't hand the GPU's fans back.
 - It reads the GPU's temperature every second, which can keep a laptop's NVIDIA GPU awake. To turn the helper off, run `sudo systemctl disable --now rgbgui-fand.socket rgbgui-fand.service`. Your curves stay saved.
-- It doesn't start while CoolerControl's service or `fancontrol` runs, so that two programs never drive the same fan. To use it, turn the other one off, for example with `sudo systemctl disable --now coolercontrold` (or `fancontrol`), then repeat step 1.
+- It doesn't start while CoolerControl's or fancontrol's service (`coolercontrold`, `fancontrol`) runs, so that two programs never drive the same fan. To use it, turn the other one off, for example with `sudo systemctl disable --now coolercontrold` (or `fancontrol`), then repeat step 1. It doesn't notice one that you start by hand as root, in a container, or as a service moved to another slice: don't use both then.
 - On Fedora, `install.sh` gives the helper an SELinux label that lets it open the NVIDIA card. If you relabel the whole system, install RGB GUI again.
 - With only `rgbgui-fand.socket` enabled, it starts when you first open the app, not at boot, and then runs until you shut down.
 
