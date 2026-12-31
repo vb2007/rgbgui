@@ -389,13 +389,13 @@ pub fn encode_layer(profile: u8) -> Option<Report> {
 /// vendor app's 1..=60 min.
 const SLEEP: [(&str, &str, usize, (u16, u16)); 2] = [
     ("sleep_bt", "Light sleep (Bluetooth)", 0, (1, 60)),
-    ("sleep_rf", "Light sleep (2.4 GHz)", 1, (1, 60)),
+    ("sleep_rf", "Light sleep (2.4\u{a0}GHz)", 1, (1, 60)),
 ];
 /// Deep sleep (`State::sleep` 2 and 3): shown, never changed. The vendor app hides them on
 /// magnetic boards and no changed value was tried live; a sleep write re-sends them as read.
 const DEEP_SLEEP: [(&str, &str, usize); 2] = [
     ("deep_bt", "Deep sleep (Bluetooth)", 2),
-    ("deep_rf", "Deep sleep (2.4 GHz)", 3),
+    ("deep_rf", "Deep sleep (2.4\u{a0}GHz)", 3),
 ];
 
 /// `1D preset 00 00`: 0 comfort, 1 sensitive, 2 gaming, 3 custom; keyboardDisable and
@@ -1644,7 +1644,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
         }
         .help(
             "Also switches the effect to Per-key picture, which has its own brightness. Greyed for \
-             10 s after each use, and after a picture or animation upload.",
+             10\u{a0}s after each use, and after a picture or animation upload.",
         )
         .group("Per-key colour"),
         Control {
@@ -1774,14 +1774,14 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
             per_key_value(hall, |k| f32::from(k.actuation + 1) / 10.0, TRAVEL, &[]),
         )
         .group("Switches")
-        .help("How far down a key has to go to count as pressed. Default: 1.9 mm."),
+        .help("How far down a key has to go to count as pressed. Default: 1.9\u{a0}mm."),
         Control::new(
             "hall_release",
             "Release point",
             per_key_value(hall, |k| f32::from(k.release + 1) / 10.0, TRAVEL, &[]),
         )
         .group("Switches")
-        .help("Where a key on its way back up counts as released. Default: 2.9 mm."),
+        .help("Where a key on its way back up counts as released. Default: 2.9\u{a0}mm."),
         Control::new(
             "hall_rt_press",
             "Rapid trigger, press",
@@ -1790,7 +1790,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
         .group("Switches")
         .help(
             "Used by keys in the Rapid trigger key mode: a released key that goes down this far \
-             counts as pressed again. Default: 0.2 mm.",
+             counts as pressed again. Default: 0.2\u{a0}mm.",
         ),
         Control::new(
             "hall_rt_release",
@@ -1800,7 +1800,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
         .group("Switches")
         .help(
             "Used by keys in the Rapid trigger key mode: a pressed key that goes up this far \
-             counts as released. Default: 0.2 mm.",
+             counts as released. Default: 0.2\u{a0}mm.",
         ),
         Control::new(
             "debounce",
@@ -11770,7 +11770,7 @@ mod tests {
             ("Rapid trigger, release", k.rt_release),
         ] {
             let (_, help) = custom.iter().find(|(l, _)| l == label).unwrap();
-            let default = format!("Default: {:.1} mm.", f32::from(mm) / 10.0);
+            let default = format!("Default: {:.1}\u{a0}mm.", f32::from(mm) / 10.0);
             assert!(
                 help.as_ref().unwrap().ends_with(&default),
                 "{label}: {help:?}"
