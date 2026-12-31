@@ -2,7 +2,7 @@
 
 A Linux desktop app that controls the lighting and settings of the devices in this PC: keyboard, mouse, headset, RAM, the motherboard's RGB Fusion 2 lighting, the graphics card's logo lighting and the Steam Controller. It also shows temperatures and fan speeds, and can run an NVIDIA graphics card's fans on a curve.
 
-It talks to each device directly, through its own drivers. It needs no OpenRGB or vendor software; only an NVIDIA card's temperature and fans go through NVIDIA's own driver ([How it works](#how-it-works)).
+It talks to each device directly, through its own drivers. It needs no OpenRGB or vendor software, only NVIDIA's own driver for an NVIDIA card's temperature, fans and logo lighting ([How it works](#how-it-works)).
 
 ![The keyboard page in demo mode, with the colour picker open](docs/screenshots/keyboard-and-picker.png)
 
@@ -93,15 +93,16 @@ Its exit code is:
 - 1 if the app isn't running, didn't take it or has no saved scene of that name, and always in [demo mode](#demo-mode)
 - 2 for something that is neither a scene nor a name
 
-To bind it to keys in Hyprland 0.55 and later, add this to `~/.config/hypr/hyprland.lua`, for example:
+To bind it to keys in Hyprland, use the config file you already have in `~/.config/hypr`:
+
+- `hyprland.conf` (up to Hyprland 0.56): add `bind = SUPER, F9, exec, rgbgui --scene off`, for example. Don't create a `hyprland.lua` beside it: from 0.55 on, Hyprland then ignores `hyprland.conf`, and all your key binds are gone at the next login.
+- `hyprland.lua` (Hyprland 0.55 and later): add this, for example:
 
 ```lua
 hl.bind("SUPER + F9", hl.dsp.exec_cmd("rgbgui --scene off"))
 hl.bind("SUPER + F10", hl.dsp.exec_cmd("rgbgui --scene static:ff0000"))
 hl.bind("SUPER + F11", hl.dsp.exec_cmd("rgbgui --scene rainbow"))
 ```
-
-Before 0.55, `hyprland.conf` takes the same binds as `bind = SUPER, F9, exec, rgbgui --scene off`.
 
 ## Restoring settings at login
 
@@ -112,15 +113,18 @@ Before 0.55, `hyprland.conf` takes the same binds as `bind = SUPER, F9, exec, rg
 - The app also writes them back when it starts, and after a suspend. It learns of the wake-up from logind, or, without logind, from the clocks within 30 s. The write-back after a suspend hasn't been tried on the real devices yet.
 - Its exit code is 0 once it has tried or the app has queued it, even if a device couldn't be restored; 1 if the running app didn't take it or `--apply` couldn't start; and 2 for any other arguments. With no app running, stderr says which device couldn't be restored and why, or that it wasn't found.
 
-On a desktop that runs XDG autostart, `sudo ./install.sh --autostart` sets it up for you ([Install from a release](#install-from-a-release)). In Hyprland 0.55 and later, add this to `~/.config/hypr/hyprland.lua`:
+On a desktop that runs XDG autostart, `sudo ./install.sh --autostart` sets it up for you ([Install from a release](#install-from-a-release)).
+
+In Hyprland, use the config file you already have in `~/.config/hypr`:
+
+- `hyprland.conf` (up to Hyprland 0.56): add `exec-once = rgbgui --apply`. Don't create a `hyprland.lua` beside it: from 0.55 on, Hyprland then ignores `hyprland.conf`, and all your key binds are gone at the next login.
+- `hyprland.lua` (Hyprland 0.55 and later): add this:
 
 ```lua
 hl.on("hyprland.start", function()
     hl.exec_cmd("rgbgui --apply")
 end)
 ```
-
-Before 0.55, add `exec-once = rgbgui --apply` to `hyprland.conf`.
 
 `rgbgui --version` prints the version and `rgbgui --help` lists the options. Any other option is refused with exit code 2, without opening the app.
 
@@ -268,7 +272,7 @@ Its RGB Fusion 2 lighting (USB `048d:5702`).
 
 ### Graphics card: Gigabyte GeForce RTX 4060 Ti Gaming OC 16G
 
-Its RGB Fusion logo (I2C `0x71` on the NVIDIA adapter; PCI `10de:2805`, subsystem `1458:4112`).
+Its RGB Fusion logo (I2C `0x71` on the NVIDIA adapter; PCI `10de:2805`, subsystem `1458:4112`). It needs NVIDIA's own driver: with the kernel's nouveau driver the card isn't listed.
 
 - Effect (static, pulse, flash, double flash, cycle or off), colour, brightness and speed, all tried on the card
 - "Save to card", which keeps the lighting through a full power-off
@@ -348,7 +352,7 @@ RGBGUI_MOCK=1 cargo run
 
 By default only root can open the device nodes. The release installer sets this up; for a build from source, do it by hand. The rules in [`udev/`](udev/) give the logged-in user access to the devices the app drives. For the keyboard and the mouse, that's only their configuration interface, so the interfaces that carry keystrokes and pointer movement stay root-only. The I2C rule is broader: it opens the whole chipset SMBus, including the RAM sticks' SPD EEPROMs, to any program you run. The NVIDIA I2C line is for the graphics card's logo lighting. The Steam Controller has no line here: Steam's own rules (the `steam-devices` package on most distributions) already open it to the logged-in user. `i2c-dev` is loaded at boot so that the RAM and GPU buses get device nodes.
 
-Run these in the repository's top folder:
+Run these in the repository's top folder, or in the folder of the release you extracted:
 
 ```sh
 sudo install -m 644 udev/70-rgbgui.rules /etc/udev/rules.d/
