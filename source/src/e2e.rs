@@ -1349,6 +1349,8 @@ async fn recording_and_refusals_steps() {
         brush(strip).invoke_accessible_default_action();
         by_label(&ui, preset).invoke_accessible_default_action();
         crate::glue::close_popups(&ui);
+        let name = preset.trim_start_matches("Preset ");
+        until("the preset said", || heard() == format!("{name} picked")).await;
     }
     let shown = |strip: &str| brush(strip).accessible_value().unwrap();
     assert_eq!([shown("D_LED1"), shown("D_LED2")], ["#0000ff", "#00ff00"]);
