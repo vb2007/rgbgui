@@ -1540,6 +1540,7 @@ async fn popups_mouse_and_closing_steps() {
         ..none.clone()
     });
     a_resize_closes_popups(&ui).await;
+    a_list_gives_the_focus_back(&ui).await;
     let send = connection.sender();
     for (opener, inside) in popups {
         if opener.ends_with("/save") {
@@ -3601,6 +3602,59 @@ async fn page_starts_at_top(ui: &AppWindow, refresh: impl Fn()) {
     }
     select(ui, "mock:mouse").await;
     ui.window().set_size(size);
+}
+
+/// #1076: a row above an open list goes, and its box with it out of sight: it still has the focus
+/// once the list closes.
+async fn a_list_gives_the_focus_back(ui: &AppWindow) {
+    let backend = ui.global::<Backend>();
+    let size = ui.window().size();
+    select(ui, "mock:keyboard").await;
+    barrier(ui).await; // no reply of the worker's comes later
+    ui.window().set_size(slint::LogicalSize::new(1100.0, 600.0));
+    sleep(PAUSE).await;
+    let rows = devices(ui).into_iter().find(|d| d.id == "mock:keyboard");
+    let rows = rows.unwrap().controls;
+    let rows = rows.as_any().downcast_ref::<VecModel<Control>>().unwrap();
+    let above = rows.iter().position(|c| c.id == "keys").unwrap();
+    let keys = rows.row_data(above).unwrap();
+    let id = "mock:keyboard/mode@2";
+    let list = Control {
+        id: "mode@2".into(),
+        ..control(ui, "mock:keyboard", "mode")
+    };
+    rows.insert(above + 1, list);
+    frame(ui);
+    for outside in [false, true] {
+        let top = element(ui, id).absolute_position().y;
+        backend.set_page_y(backend.get_page_y() + 150.0 - top);
+        sleep(PAUSE).await;
+        single_click(ui, id).await;
+        let open = || {
+            let mut options = ElementHandle::find_by_accessible_label(ui, "Static");
+            options.next().is_some()
+        };
+        assert!(open(), "the list didn't open");
+        rows.remove(above); // the box went out of sight then, and wasn't focused again
+        frame(ui);
+        sleep(PAUSE).await;
+        if outside {
+            let at = slint::LogicalPosition::new(1090.0, 5.0);
+            mouse(ui, at, true);
+            mouse(ui, at, false);
+        } else {
+            crate::glue::close_popups(ui);
+        }
+        assert!(!open());
+        sleep(Duration::from_millis(50)).await; // `changed has-focus` runs on the next turn
+        assert_eq!(backend.get_focused(), id, "outside: {outside}");
+        rows.insert(above, keys.clone());
+        frame(ui);
+    }
+    rows.remove(above + 1);
+    backend.set_page_y(0.0);
+    ui.window().set_size(size);
+    sleep(PAUSE).await;
 }
 
 /// The page never stands beyond its end when the window grows or rows go, but rows that are
