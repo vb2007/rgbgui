@@ -223,11 +223,17 @@ fn present(ui: &AppWindow) -> Result<(), slint::PlatformError> {
         .get()
         .filter(|_| window.is_maximized() || window.is_fullscreen());
     let size = usual.unwrap_or_else(|| window.size().to_logical(window.scale_factor()));
+    let maximize = usual.is_some() && window.is_maximized();
+    // a place still waiting is the right one: Slint has moved the page since
+    let mut was = PLACE.take().map(|(p, _)| p).or_else(|| place(ui));
+    if let Some(p) = was.as_mut().filter(|_| maximize) {
+        p.window = [size.width, size.height]; // only a step: the window becomes no lower
+    }
     // two redraws: on X11 the resize comes only inside the first
-    PLACE.set(place(ui).map(|p| (p, 2)));
+    PLACE.set(was.map(|p| (p, 2)));
     if window.with_winit_window(|_| ()).is_none() && size.width > 0.0 {
         window.set_size(size);
-        MAXIMIZE.set(usual.is_some() && window.is_maximized());
+        MAXIMIZE.set(maximize);
     }
     ui.show()?;
     // showing a visible window again makes Slint 1.19 forget a pending redraw: it froze on X11 (#540)
@@ -256,12 +262,12 @@ thread_local! {
     /// The window's last size while it was neither maximized nor full screen, to go back to
     /// (#1006). None on Hyprland, which calls every window maximized: there it must not be asked
     /// for.
-    static SIZE: Cell<Option<slint::LogicalSize>> = const { Cell::new(None) };
+    pub static SIZE: Cell<Option<slint::LogicalSize>> = const { Cell::new(None) };
     /// The window made anew was maximized. It is again only once the desktop has placed it: GNOME
     /// would else go back to a place under its top bar.
     static MAXIMIZE: Cell<bool> = const { Cell::new(false) };
     /// The page's place before a resize, and at how many redraws to go back to it.
-    static PLACE: Cell<Option<(Place, u8)>> = const { Cell::new(None) };
+    pub static PLACE: Cell<Option<(Place, u8)>> = const { Cell::new(None) };
     /// Frames `insist` still waits for, and its timer: a second click starts both again.
     static FRAMES: Cell<u8> = const { Cell::new(0) };
     static INSIST: Timer = Timer::default();
@@ -305,10 +311,10 @@ pub fn show_again(ui: &AppWindow) {
 /// Where the page and its focused control stand.
 #[derive(Clone, Copy)]
 pub struct Place {
-    page: f32,
-    window: f32,
-    /// the control's top, in the window
-    control: f32,
+    page: [f32; 2],
+    window: [f32; 2],
+    /// the control's top left corner, in the window
+    control: [f32; 2],
 }
 
 /// `None` without a control that has the focus.
@@ -316,10 +322,12 @@ pub fn place(ui: &AppWindow) -> Option<Place> {
     let window = slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window());
     let item = window.focus_item.borrow().upgrade()?;
     let size = ui.window().size().to_logical(ui.window().scale_factor());
+    let control = item.map_to_window(item.geometry().origin);
+    let backend = ui.global::<Backend>();
     Some(Place {
-        page: ui.global::<Backend>().get_page_y(),
-        window: size.height,
-        control: item.map_to_window(item.geometry().origin).y,
+        page: [backend.get_page_x(), backend.get_page_y()],
+        window: [size.width, size.height],
+        control: [control.x, control.y],
     })
 }
 
@@ -336,15 +344,20 @@ pub fn before_resize(ui: &AppWindow, width: u32, height: u32) -> Option<Place> {
 
 /// Slint 1.19 scrolls to the focused control at every resize, also when a window is shown again
 /// (#1022). That's right for one that was wholly in sight: it stays so. That moves the page no
-/// further than the window became lower and the control moved within the page. Any other goes
-/// back out of sight, and the page to where it was.
+/// further than the window became smaller and the control moved within the page. Any other goes
+/// back out of sight, and the page to where it was, also sideways (a tile can be narrower than the
+/// page).
 pub fn keep_place(ui: &AppWindow, was: Place) {
     let Some(now) = place(ui) else { return };
-    let down = was.page - now.page;
-    let shifted = (now.control - now.page) - (was.control - was.page);
-    let most = (was.window - now.window).max(0.0) + shifted.max(0.0);
-    if down > most + 1.0 || down < shifted.min(0.0) - 1.0 {
-        ui.global::<Backend>().set_page_y(was.page);
+    let too_far = |i: usize| {
+        let on = was.page[i] - now.page[i];
+        let shifted = (now.control[i] - now.page[i]) - (was.control[i] - was.page[i]);
+        let most = (was.window[i] - now.window[i]).max(0.0) + shifted.max(0.0);
+        on > most + 1.0 || on < shifted.min(0.0) - 1.0
+    };
+    if too_far(0) || too_far(1) {
+        ui.global::<Backend>().set_page_x(was.page[0]);
+        ui.global::<Backend>().set_page_y(was.page[1]);
     }
 }
 
@@ -1538,10 +1551,17 @@ fn record_callbacks(ui: &AppWindow, state: &Arc<Mutex<MacroState>>) {
                     ui.window().with_winit_window(|w| w.request_redraw());
                 }
             }
-            // this comes before Slint sees it; the first of several has the place
-            WindowEvent::Resized(size) => {
+            // this comes before Slint sees it; the first of several has the place. A new scale comes
+            // first: at the resize after it Slint has the new scale, but the old size in pixels.
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(ui) = weak.upgrade() {
-                    let place = before_resize(&ui, size.width, size.height);
+                    let place = match event {
+                        WindowEvent::Resized(size) => before_resize(&ui, size.width, size.height),
+                        _ => {
+                            close_popups(&ui); // the resize would, but the place needs the opener
+                            place(&ui)
+                        }
+                    };
                     PLACE.set(PLACE.get().or(place.map(|p| (p, 1))));
                 }
             }

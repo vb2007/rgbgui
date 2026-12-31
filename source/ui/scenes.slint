@@ -71,8 +71,10 @@ export component ScenesPage inherits Rectangle {
         // Bound to a global, so that Slint leaves a position beyond the end to the pane (see
         // edge.slint): at the page's end both moved the list when the results became shorter.
         content-y <=> Backend.page-y;
+        content-x <=> Backend.page-x;
         init => {
             self.content-y = 0; // the last page's, through page-y
+            self.content-x = 0;
         }
 
         VerticalLayout {

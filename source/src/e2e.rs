@@ -2998,7 +2998,8 @@ async fn popups_keep_the_page(ui: &AppWindow) {
         slints
     };
     let e = element(ui, MODE);
-    let slints = resize(1100.0, e.absolute_position().y + e.size().height - 10.0);
+    let low = e.absolute_position().y + e.size().height - 10.0;
+    let slints = resize(1100.0, low);
     assert!(slints < 0.0, "Slint didn't scroll to the drop-down");
     assert_eq!(page_y(), slints, "it went out of sight");
     resize(1100.0, 600.0);
@@ -3007,6 +3008,39 @@ async fn popups_keep_the_page(ui: &AppWindow) {
         assert_ne!(resize(width, height), at, "Slint left the page alone");
         assert_eq!(page_y(), at, "{width}x{height} scrolled the page");
     }
+    // nor does showing the window, also when a second click comes before the first frame
+    let shown = || {
+        let (was, _) = crate::glue::PLACE.take().unwrap();
+        crate::glue::keep_place(ui, was);
+        page_y()
+    };
+    crate::glue::PLACE.take(); // an earlier step's: no redraw uses it up here
+    crate::glue::bring_forward(ui).unwrap();
+    crate::glue::bring_forward(ui).unwrap();
+    assert_eq!(shown(), at, "a double click on the tray scrolled the page");
+    // nor sideways, in a tile that is narrower than the page
+    let page_x = || ui.global::<Backend>().get_page_x();
+    resize(646.0, 600.0);
+    assert_eq!((page_x(), page_y()), (0.0, at), "out of sight, it moved");
+    resize(1100.0, 600.0);
+    ui.global::<Backend>().set_page_y(0.0);
+    resize(646.0, 600.0);
+    assert!(page_x() < 0.0, "in sight, the drop-down was cut off");
+    sleep(PAUSE).await; // the pane sees its new width
+    resize(1100.0, 600.0);
+    until("the page back at the left", || page_x() == 0.0).await;
+    // maximized, it is shown in its usual size first: a control in sight only later stays there
+    let usual = slint::LogicalSize::new(1100.0, low);
+    crate::glue::SIZE.set(Some(usual));
+    ui.window().set_maximized(true);
+    crate::glue::bring_forward(ui).unwrap();
+    let window = ui.window().size().to_logical(ui.window().scale_factor());
+    assert_eq!(window.height, usual.height.round());
+    assert_eq!(shown(), 0.0, "the usual size scrolled the page");
+    resize(1100.0, 600.0);
+    assert_eq!(page_y(), 0.0, "maximized again, the page moved");
+    ui.window().set_maximized(false);
+    crate::glue::SIZE.set(None);
     ui.global::<Backend>().set_page_y(0.0);
     ui.window().set_size(size);
 }
@@ -3421,9 +3455,16 @@ async fn page_keeps_its_end(ui: &AppWindow) {
     settled().await;
 
     let end = to_end().await;
+    key(ui, &slint::SharedString::from(slint::platform::Key::Tab)); // a control has the focus
+    assert_eq!(to_end().await, end);
+    let was = crate::glue::place(ui).unwrap();
     tall(800.0);
     let taller = settled().await;
     assert!((taller - end - 200.0).abs() < 1.0, "from {end} to {taller}");
+    // also when the app puts it back only then, as the first frame came late
+    crate::glue::keep_place(ui, was);
+    assert_eq!(backend.get_page_y(), end);
+    assert_eq!(settled().await, taller, "an empty strip under the page");
     backend.set_page_y(0.0);
     ui.window().set_size(size);
 }
