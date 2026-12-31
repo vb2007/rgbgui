@@ -217,7 +217,7 @@ fn a_macro_that_reads_empty_all_at_once_is_not_replaced_unseen() {
     let new = steps(5, 1);
     let mut left_over = blob(&[]);
     left_over[100] = 7; // past the end marker, from a longer macro
-    let mut replies = read(&left_over).repeat(2);
+    let mut replies = read(&left_over).repeat(4); // twice for each save
     replies.extend(read_back(&blob(&new)));
     let mut dev = showing(&steps(4, 1), vec![replies]);
     let e = save(&mut dev, &new).unwrap_err().to_string();
@@ -230,11 +230,33 @@ fn a_macro_that_reads_empty_all_at_once_is_not_replaced_unseen() {
     assert_eq!(saved, [("macro-04.bin".into(), blob(&steps(4, 1)))]);
 }
 
+/// #1098: another program stored a macro in a slot the page shows as empty, and the first answer
+/// is another one's, about an empty slot.
+#[test]
+fn a_slot_that_reads_empty_is_read_again() {
+    let [other, new] = [4, 5].map(|k| steps(k, 1));
+    let mut replies = read(&blob(&[]));
+    replies.extend(read(&blob(&other)));
+    let mut dev = showing(&[], vec![replies]);
+    let e = save(&mut dev, &new).unwrap_err().to_string();
+    assert!(e.contains("macro 4 has changed on the keyboard"), "{e}");
+    assert!(!wrote(&dev));
+    assert_eq!(page(&mut dev), Some(other), "the page shows it");
+    backups(dev.backup_dir.clone().unwrap());
+    // the second reading fails: the macro shown stays
+    let old = steps(6, 1);
+    let mut dev = showing(&old, vec![read(&blob(&[]))]);
+    save(&mut dev, &new).unwrap_err();
+    assert_eq!(page(&mut dev), Some(old), "still shown");
+    assert!(!wrote(&dev));
+    backups(dev.backup_dir.clone().unwrap());
+}
+
 /// #1083: with no backup of it, the macro shown stays loaded, so the next save is refused too.
 #[test]
 fn a_macro_shown_is_not_forgotten_without_a_backup() {
     let [old, new] = [4, 5].map(|k| steps(k, 1));
-    let mut dev = showing(&old, vec![read(&blob(&[])).repeat(2)]);
+    let mut dev = showing(&old, vec![read(&blob(&[])).repeat(4)]);
     let dir = dev.backup_dir.clone().unwrap();
     std::fs::write(dir.join("file"), b"").unwrap();
     dev.backup_dir = Some(dir.join("file/inside"));

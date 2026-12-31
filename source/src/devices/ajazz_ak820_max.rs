@@ -4770,8 +4770,15 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     /// program may have changed it, or the link was reopened since. `None` if the slot already
     /// holds `new`.
     fn macro_to_replace(&mut self, slot: u8, new: &[u8]) -> io::Result<Option<Vec<u8>>> {
-        let now = self.read_macro_now(slot)?;
-        let why = match &self.shown_macros[usize::from(slot)] {
+        let at = usize::from(slot);
+        let mut now = self.read_macro_now(slot)?;
+        if macro_is_empty(&now) {
+            // it may be another program's answer about an empty slot: read once more, with the
+            // macro shown loaded in case that fails (#1098)
+            self.stored.macros[at].clone_from(&self.shown_macros[at]);
+            now = self.read_macro_now(slot)?;
+        }
+        let why = match &self.shown_macros[at] {
             _ if same_macro(new, &now) => return Ok(None),
             Some(shown) if same_macro(shown, &now) => return Ok(Some(now)),
             Some(shown) => {
@@ -4780,9 +4787,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 if macro_is_empty(&now) {
                     let shown = shown.clone();
                     self.backup_again(&format!("macro-{:02}", slot + 1), &shown)
-                        .inspect_err(|_| {
-                            self.stored.macros[usize::from(slot)] = Some(shown.clone())
-                        })?;
+                        .inspect_err(|_| self.stored.macros[at] = Some(shown.clone()))?;
                 }
                 "has changed on the keyboard"
             }
@@ -11402,7 +11407,7 @@ mod tests {
     /// set doesn't reload it, the next idle slice does (#255).
     #[test]
     fn idle_time_reloads_a_macro_its_set_unloaded() {
-        let mut replies: Vec<&'static str> = vec!["80010d", "", ""]; // empty, as loaded
+        let mut replies = ["80010d", "", ""].repeat(2); // empty, as loaded: read twice
         replies.extend(["80010d", "01", "02"]); // the read-back: unreliable page 0
         replies.extend(PASS); // the set's read-back
         replies.extend(["80010d", "", ""]); // slot 4's page 0, empty: no more pages
