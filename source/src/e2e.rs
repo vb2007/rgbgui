@@ -3742,6 +3742,32 @@ async fn pressed_button_stays(ui: &AppWindow) {
     assert_eq!(y(), Some(at), "rows that went moved the pressed button");
     assert_eq!(backend.get_page_y(), page);
 
+    // the same with a device's replies (#1107)
+    let model = backend.get_devices();
+    let list = model.as_any().downcast_ref::<VecModel<Device>>().unwrap();
+    let reply = |change: &dyn Fn(&mut Vec<Control>)| {
+        let mut new = list.iter().find(|d| d.id == "mock:keyboard").unwrap();
+        let mut controls = new.controls.iter().collect();
+        change(&mut controls);
+        new.controls = ModelRc::new(VecModel::from(controls));
+        crate::glue::sync_one(ui, list, new, None);
+        frame(ui);
+    };
+    let nkro = rows().iter().position(|c| c.id == "nkro").unwrap();
+    reply(&|c| {
+        let id = "nkro@2".into();
+        c.insert(
+            nkro,
+            Control {
+                id,
+                ..c[nkro].clone()
+            },
+        );
+    });
+    assert_eq!(y(), Some(at), "a reply's new row moved the pressed button");
+    reply(&|c| drop(c.remove(nkro)));
+    assert_eq!((y(), backend.get_page_y()), (Some(at), page));
+
     // out of sight
     backend.set_page_y(page - 1500.0);
     frame(ui);
