@@ -1644,7 +1644,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
         }
         .help(
             "Also switches the effect to Per-key picture, which has its own brightness. Greyed for \
-             10 s after each upload.",
+             10 s after each use, and after a picture or animation upload.",
         )
         .group("Per-key colour"),
         Control {
