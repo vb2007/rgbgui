@@ -334,7 +334,8 @@ pub fn show_again(ui: &AppWindow) {
 /// Slint only looks when the size changes, which it doesn't always on Xfce.
 fn note_maximized(ui: &AppWindow) {
     let maximized = ui.window().with_winit_window(|w| w.is_maximized());
-    MAXIMIZE.set(SIZE.get().is_some() && maximized == Some(true));
+    // (one that is still to be maximized stays so)
+    MAXIMIZE.set(SIZE.get().is_some() && (MAXIMIZE.get() || maximized == Some(true)));
 }
 
 /// On X11, tells the window manager that the window was hidden. Some (marco, openbox) unmap the
