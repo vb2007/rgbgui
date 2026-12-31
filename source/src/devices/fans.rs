@@ -58,7 +58,7 @@ pub struct Fans {
 }
 
 /// After a pick the page is read this often, until the helper is done with its check of the fan
-/// (about 10 s): the timed refresh alone would show "proving" for up to 30 s.
+/// (about 10 s): the timed refresh alone would show "testing" for up to 30 s.
 const READS: u32 = 4;
 const READ_EVERY: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 4000 });
 
@@ -196,6 +196,11 @@ const CURVE: &str = ".curve";
 const OWN_HELP: &str = "From 85 °C on, the fan always runs at full speed. A slider moves the \
      others along where needed, so that the fan never slows down as it gets hotter. Picking \
      another curve replaces these speeds.";
+
+/// On the first fan's "Curve" only: it's the same for all of them.
+const CURVE_HELP: &str = "Automatic leaves the fan to the PC, as without RGB GUI. A curve works \
+     without the app too, and gives full speed when it gets hot. After Automatic, the fan is loud \
+     for about 5 s first, as a test.";
 
 /// The slider of the control id's end `.40`, by its place in `OWN`.
 fn own_at(id: &str) -> Option<usize> {
@@ -467,17 +472,20 @@ fn fan_control(socket: &Path) -> Vec<Control> {
         let group = fan_label(id, cards.len());
         let choice = choice_of(fan);
         let names = PRESETS.iter().map(|(name, _)| *name).chain(["Custom"]);
-        out.push(
-            Control::new(
-                &format!("{FAN}{id}{CURVE}"),
-                "Curve",
-                Kind::Choice {
-                    options: names.map(String::from).collect(),
-                    index: Some(choice),
-                },
-            )
-            .group(&group),
-        );
+        let curve = Control::new(
+            &format!("{FAN}{id}{CURVE}"),
+            "Curve",
+            Kind::Choice {
+                options: names.map(String::from).collect(),
+                index: Some(choice),
+            },
+        )
+        .group(&group);
+        let first = !out.iter().any(|c| c.id.ends_with(CURVE));
+        out.push(match first {
+            true => curve.help(CURVE_HELP),
+            false => curve,
+        });
         let own = curve_of(fan).filter(|_| choice == CUSTOM);
         let duties = own.as_ref().map(|c| own_duties(c, own_floor(fan)));
         for (t, duty) in OWN.iter().zip(duties.into_iter().flatten()) {
@@ -546,6 +554,7 @@ fn fan_control(socket: &Path) -> Vec<Control> {
             (None | Some("released" | "handed back on a retry"), None) => "automatic".into(),
             // a new curve first proves its writes: about 5 s loud, then about 5 s down to the curve
             (Some(state), _) | (None, Some(state)) if state.starts_with("proving") => {
+                let state = state.replace("proving", "testing");
                 // short: a second line, in a narrow window with a large font, would move the next
                 // fan's sliders when it comes and goes
                 let follows = match fan["duty"] == 100 {
@@ -1641,14 +1650,18 @@ mod tests {
             fan(3, follows, 95)
         ]);
         let (sock, _) = canned("two-cards", status(fans, true));
-        let shown = shown_fans(&fan_control(&sock.path()));
+        let controls = fan_control(&sock.path());
+        let curves = controls.iter().filter(|c| c.label == "Curve");
+        let helped: Vec<_> = curves.map(|c| c.help.is_some()).collect();
+        assert_eq!(helped, [true, false, false]); // once, not beside every fan (#1060)
+        let shown = shown_fans(&controls);
         let states: Vec<_> = shown
             .iter()
             .filter(|r| r.1 != "Curve")
             .map(|r| &*r.2)
             .collect();
         let hot = "too hot: the hot card's fans run at full speed";
-        let (loud, slowing) = ("proving: full speed, 5 s", "proving: slowing, 5 s");
+        let (loud, slowing) = ("testing: full speed, 5 s", "testing: slowing, 5 s");
         assert_eq!(states, ["running", loud, slowing, hot]);
     }
 
@@ -1879,7 +1892,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 row("GPU fan 1", "Curve", "Quiet"),
-                row("GPU fan 1", "State", "proving: full speed, 5 s"),
+                row("GPU fan 1", "State", "testing: full speed, 5 s"),
             ]
         );
         // every preset is a curve the helper takes, and reads back as itself
