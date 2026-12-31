@@ -1480,7 +1480,7 @@ pub fn controls_for(revision: &str, state: &State, host: &Host) -> Vec<Control> 
         let text = if custom {
             "As last set here"
         } else {
-            "Pick the Custom preset to use them"
+            "Pick the Custom preset on Layer 1 to use them"
         };
         // its help in every preset, so the rows below stay where they are
         let note =

@@ -87,8 +87,9 @@ export component SearchList inherits VerticalLayout {
                     return accept;
                 }
                 if e.text == "\n" {
-                    // the first match, after a search that left some out: a space alone doesn't
-                    root.pick(root.cursor < 0 && root.shown.length < root.items.length ? 0 : root.cursor);
+                    // the first match, after a search that left some out: a space alone doesn't, nor
+                    // an item without a name, which is never shown
+                    root.pick(root.cursor < 0 && root.shown.length < Backend.filter(root.items, "").length ? 0 : root.cursor);
                     if root.cursor >= 0 {
                         root.activated(root.shown[root.cursor]);
                     }
