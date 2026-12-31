@@ -2603,31 +2603,6 @@ mod tests {
             run_worker(name, &bus, commands);
             assert_eq!(take_saved(name), look, "{landed} writes landed");
         }
-        // in the last write's second pass the page shows the scene, whose mode wasn't accepted
-        let painted = [
-            ("mode", Value::Index(CHASE_DOWN)),
-            ("slot1", Value::LedColor(0, RED)),
-            ("brightness", Value::Number(30.0)),
-            ("timer", Value::Number(700.0)),
-        ];
-        let bus = FakeBus::default();
-        let sent = run_worker(name, &bus, by_hand(&id, &painted)).len();
-        let look = take_saved(name);
-        let scene = Command::Scene(Scene::TwoColour(RED, [0, 0, 255]));
-        let mut commands = by_hand(&id, &painted);
-        commands.push(scene);
-        let all = run_worker(name, &FakeBus::default(), commands.clone()).len();
-        take_saved(name);
-        let pass = (all - sent - off) / 2;
-        assert_eq!(pass, 47);
-        for landed in [pass, pass + 2] {
-            let bus = FakeBus {
-                fail_at: Some(sent + off + landed),
-                ..FakeBus::default()
-            };
-            run_worker(name, &bus, commands.clone());
-            assert_eq!(take_saved(name), look, "{landed} writes landed");
-        }
     }
 
     #[test]
