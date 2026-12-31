@@ -198,21 +198,46 @@ fn a_deleted_backup_folder_is_made_again() {
     assert_eq!(backups(dir), [("macro-04.bin".into(), blob(&old))]);
 }
 
-/// Nothing to lose: an empty slot is written unseen, with no backup, and a slot that already
-/// holds the macro (a failed read-back, say) isn't written again.
+/// A slot that already holds the macro (a failed read-back, say) isn't written again.
 #[test]
-fn an_empty_or_equal_slot_needs_no_second_save() {
+fn an_equal_slot_needs_no_second_save() {
+    let new = steps(5, 1);
+    let mut dev = showing(&steps(4, 1), vec![read(&blob(&new)).repeat(2)]);
+    save(&mut dev, &new).unwrap();
+    dev.shown_macros[usize::from(SLOT)] = None;
+    save(&mut dev, &new).unwrap();
+    assert!(!wrote(&dev), "written again");
+    assert!(backups(dev.backup_dir.clone().unwrap()).is_empty());
+}
+
+/// #1063: a macro that reads empty all at once may be another program's answer, so it's no
+/// "nothing to lose" until the page shows it so. Then it's written with no backup.
+#[test]
+fn a_macro_that_reads_empty_all_at_once_is_not_replaced_unseen() {
     let new = steps(5, 1);
     let mut left_over = blob(&[]);
     left_over[100] = 7; // past the end marker, from a longer macro
-    let mut replies = read(&left_over);
+    let mut replies = read(&left_over).repeat(2);
     replies.extend(read_back(&blob(&new)));
-    replies.extend(read(&blob(&new)));
     let mut dev = showing(&steps(4, 1), vec![replies]);
+    let e = save(&mut dev, &new).unwrap_err().to_string();
+    assert!(e.contains("macro 4 has changed on the keyboard"), "{e}");
+    assert!(!wrote(&dev));
+    assert_eq!(page(&mut dev), Some(vec![]), "the page shows it");
     save(&mut dev, &new).unwrap();
-    let writes = sim_sets(&dev).len();
-    dev.shown_macros[usize::from(SLOT)] = None;
-    save(&mut dev, &new).unwrap();
-    assert_eq!(sim_sets(&dev).len(), writes, "written again");
+    assert!(wrote(&dev));
     assert!(backups(dev.backup_dir.clone().unwrap()).is_empty());
+}
+
+/// #1063: the same in a restore, which goes on: what was loaded is saved before it's replaced.
+#[test]
+fn a_restore_saves_the_loaded_macro_when_the_slot_reads_empty() {
+    let [old, new] = [4, 5].map(|k| steps(k, 1));
+    let mut replies = read(&blob(&[]));
+    replies.extend(read_back(&blob(&new)));
+    let mut dev = showing(&old, vec![replies]);
+    dev.restore_write(RestoreWrite::Macro(SLOT, 1, new))
+        .unwrap();
+    let saved = backups(dev.backup_dir.clone().unwrap());
+    assert_eq!(saved, [("macro-04.bin".into(), blob(&old))]);
 }
