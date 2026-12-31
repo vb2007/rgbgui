@@ -891,6 +891,13 @@ fn scene_from(kind: i32, a: Rgb, b: Rgb) -> Option<Scene> {
     })
 }
 
+/// The scene that is picked on the Scenes page.
+fn picked_scene(ui: &AppWindow) -> Option<Scene> {
+    let b = ui.global::<Backend>();
+    let (first, second) = (rgb(b.get_scene_a()), rgb(b.get_scene_b()));
+    scene_from(b.get_scene_kind(), first, second)
+}
+
 /// A saved scene as the page shows it: kind, colours for its solid chips, and a description.
 fn saved_row(name: &str, scene: &Scene) -> SavedScene {
     let (kind, a, b) = match *scene {
@@ -993,12 +1000,7 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
     let (weak, s) = (ui.as_weak(), send.clone());
     backend.on_apply_scene(move || {
         let Some(ui) = weak.upgrade() else { return };
-        let b = ui.global::<Backend>();
-        if let Some(scene) = scene_from(
-            b.get_scene_kind(),
-            rgb(b.get_scene_a()),
-            rgb(b.get_scene_b()),
-        ) {
+        if let Some(scene) = picked_scene(&ui) {
             s(scene);
         }
     });
@@ -1034,10 +1036,16 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
             .into()
     });
     let st = state.clone();
-    backend.on_scene_saved_index(move |name| {
-        let state = st.lock().unwrap();
-        let at = state.saved.iter().position(|(n, _)| *n == name.as_str());
-        at.map_or(-1, |i| i as i32)
+    let weak = ui.as_weak();
+    backend.on_scene_replaces(move |name| {
+        let Some(ui) = weak.upgrade() else {
+            return false;
+        };
+        let picked = picked_scene(&ui);
+        let saved = &st.lock().unwrap().saved;
+        saved
+            .iter()
+            .any(|(n, scene)| *n == name.as_str() && Some(*scene) != picked)
     });
     // Saving writes scenes.conf (and fsyncs): only on a click, never per keystroke.
     // shortcut: the write runs on the UI thread and can wait on config's SAVING lock while
@@ -1046,11 +1054,7 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
     backend.on_save_scene(move |name| {
         let Some(ui) = weak.upgrade() else { return };
         let b = ui.global::<Backend>();
-        let Some(scene) = scene_from(
-            b.get_scene_kind(),
-            rgb(b.get_scene_a()),
-            rgb(b.get_scene_b()),
-        ) else {
+        let Some(scene) = picked_scene(&ui) else {
             return;
         };
         let page = st.lock().unwrap().saved.clone();

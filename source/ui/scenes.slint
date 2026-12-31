@@ -55,7 +55,7 @@ export component ScenesPage inherits Rectangle {
     }
 
     function save() {
-        if Backend.scene-saved-index(name.text) >= 0 {
+        if Backend.scene-replaces(name.text) {
             root.confirm-delete = false;
             root.confirm-name = name.text;
             // Enter may come while the field is scrolled away; Save fills the row's height
@@ -312,7 +312,7 @@ export component ScenesPage inherits Rectangle {
                         accessible-description: name.text == "" ? "Type a name first" : root.name-error;
                         enabled: name.text != "" && root.name-error == "";
                         clicked => {
-                            if Backend.scene-saved-index(name.text) >= 0 {
+                            if Backend.scene-replaces(name.text) {
                                 save.ensure-visible(ScrollBehavior.instant);
                                 save.focus(); // see fit-combobox.slint, show-list
                             }
@@ -511,7 +511,7 @@ export component ScenesPage inherits Rectangle {
                                 root.refocus-new = -1;
                                 name.focus(); // why it's still there stands below the name
                             } else if Backend.saved-scenes.length == 0 {
-                                apply.focus();
+                                name.focus(); // right above the list
                             }
                         } else {
                             Backend.save-scene(root.confirm-name);
