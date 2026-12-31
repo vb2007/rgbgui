@@ -1653,9 +1653,7 @@ fn macro_callbacks(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<Ma
         let (weak, state) = (ui.as_weak(), state.clone());
         move |a: i32, b: i32| {
             let mut s = state.lock().unwrap();
-            if let Some(e) = s.editable() {
-                f(e, a, b);
-            }
+            s.edit(|e| f(e, a, b));
             if let Some(ui) = weak.upgrade() {
                 publish_macro(&ui, s.view());
             }
@@ -1681,9 +1679,7 @@ fn macro_callbacks(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<Ma
     let (weak, s) = (ui.as_weak(), state.clone());
     backend.on_macro_set_step(move |i, step| {
         let mut s = s.lock().unwrap();
-        if let Some(e) = s.editable() {
-            e.set(index(i), macros::from_ui(&step));
-        }
+        s.edit(|e| e.set(index(i), macros::from_ui(&step)));
         if let Some(ui) = weak.upgrade() {
             publish_macro(&ui, s.view());
         }
@@ -2331,10 +2327,13 @@ fn grid_callbacks(
         s.pick(&d, &control, index(key));
         p(&s);
     });
-    let (s, p) = (state.clone(), publish.clone());
+    let (s, f, p) = (state.clone(), found.clone(), publish.clone());
     backend.on_grid_set(move |cell, option| {
         let mut s = s.lock().unwrap();
-        s.set(index(cell), option);
+        let view = s.view();
+        if let Some(control) = f(&view.device, &view.control) {
+            s.set(&control, index(cell), option);
+        }
         p(&s);
     });
     let (s, l, f, p, weak) = (

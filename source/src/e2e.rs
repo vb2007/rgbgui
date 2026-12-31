@@ -5090,6 +5090,7 @@ async fn large_font(ui: &AppWindow) {
             (29.33, 960.0),
             (14.67, 960.0),
             (29.33, 1400.0),
+            (29.33, 1100.0),
             (29.33, 960.0),
         ] {
             desktop_font(Some(font));
@@ -5114,6 +5115,13 @@ async fn large_font(ui: &AppWindow) {
                     &format!("a layer still loading at {font} px, {width} wide"),
                 );
                 layer_off(ui, false);
+                // nor does the first change of a DKS key, whose line above gets shorter (#1125)
+                let backend = ui.global::<Backend>();
+                backend.invoke_grid_set(0, 1);
+                assert!(backend.get_grid_edit().dirty);
+                sleep(Duration::from_millis(50)).await;
+                assert_eq!(below(), ready, "a DKS change: {font} px, {width} wide");
+                backend.invoke_grid_discard();
             }
         }
     }

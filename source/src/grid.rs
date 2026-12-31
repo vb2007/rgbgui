@@ -59,13 +59,14 @@ impl GridState {
         }
     }
 
-    pub fn set(&mut self, cell: usize, option: i32) {
-        if self.applying.is_some() {
+    /// Stages a cell. Cells changed back to what the device holds are no edit any more (#1119).
+    pub fn set(&mut self, control: &Control, cell: usize, option: i32) {
+        let Some(key) = self.key.filter(|_| self.applying.is_none()) else {
             return;
-        }
-        if let Some(c) = self.cells.get_mut(cell) {
-            self.dirty |= *c != option;
+        };
+        if let Some(c) = self.cells.get_mut(cell).filter(|c| **c != option) {
             *c = option;
+            self.dirty = self.cells != cells_of(control, key);
         }
     }
 
@@ -164,7 +165,7 @@ mod tests {
         let mut s = GridState::default();
         s.pick("d", &c, 0);
         assert_eq!(s.view().cells.iter().collect::<Vec<_>>(), [-1, -1]);
-        s.set(0, 2);
+        s.set(&c, 0, 2);
         assert!(s.view().dirty);
         // the unknown cell goes out as its column's first allowed option, 1
         assert_eq!(s.apply(&c).unwrap().2, Value::KeyGrid(0, vec![2, 1]));
@@ -198,11 +199,11 @@ mod tests {
         let c = control();
         let mut s = GridState::default();
         s.pick("d", &c, 1);
-        s.set(0, 0);
+        s.set(&c, 0, 0);
         let staged = s.view().cells.iter().collect::<Vec<_>>();
         s.sending(5);
         assert!(s.view().applying);
-        s.set(1, 2);
+        s.set(&c, 1, 2);
         assert!(
             s.apply(&c).is_none(),
             "a second Apply while one is in flight"
@@ -236,7 +237,7 @@ mod tests {
         let mut c = control();
         let mut s = GridState::default();
         s.pick("d", &c, 0);
-        s.set(0, 0);
+        s.set(&c, 0, 0);
         c.cells = ModelRc::new(VecModel::from(vec![2, 1, 2, 1])); // key 0 now known
         s.follow(&c);
         let v = s.view();
@@ -246,11 +247,29 @@ mod tests {
     }
 
     #[test]
+    fn cells_changed_back_by_hand_are_no_edit() {
+        let mut c = control();
+        let mut s = GridState::default();
+        s.pick("d", &c, 1);
+        s.set(&c, 0, 0);
+        assert!(s.view().dirty);
+        s.set(&c, 0, 2);
+        assert!(!s.view().dirty);
+        // a refused Apply that left other cells on the device: the old ones are an edit now
+        s.set(&c, 0, 0);
+        s.sending(5);
+        s.observe(&reply(5, Status::Error("cut off".into())));
+        c.cells = ModelRc::new(VecModel::from(vec![-1, -1, 0, 0]));
+        s.set(&c, 0, 2);
+        assert!(s.view().dirty);
+    }
+
+    #[test]
     fn discard_waits_for_an_apply_in_flight() {
         let c = control();
         let mut s = GridState::default();
         s.pick("d", &c, 1);
-        s.set(0, 0);
+        s.set(&c, 0, 0);
         s.sending(5);
         s.discard(&c);
         assert!(s.view().dirty && s.view().applying, "discarded mid-Apply");

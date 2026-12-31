@@ -68,11 +68,25 @@ export component KeyGridEditor inherits VerticalLayout {
         color: Theme.muted;
         wrap: word-wrap;
     }
-    // always one line here, so the first change moves nothing
-    if root.enabled: Text {
-        text: root.editing && Backend.grid-edit.applying ? "Applying…" : root.editing && Backend.grid-edit.dirty ? "Apply or discard the changes to pick another key." : "Pick a DKS key to see or set what it does at each stage.";
-        color: Theme.muted;
-        wrap: word-wrap;
+    // as tall as its longest text, so the first change moves nothing (#1125)
+    if root.enabled: Rectangle {
+        property <string> what-to-do: "Pick a DKS key to see or set what it does at each stage.";
+        height: max(line.preferred-height, longest.preferred-height);
+
+        longest := Text {
+            visible: false;
+            width: parent.width;
+            text: what-to-do;
+            wrap: word-wrap;
+        }
+
+        line := Text {
+            y: 0;
+            width: parent.width;
+            text: root.editing && Backend.grid-edit.applying ? "Applying…" : root.editing && Backend.grid-edit.dirty ? "Apply or discard the changes to pick another key." : what-to-do;
+            color: Theme.muted;
+            wrap: word-wrap;
+        }
     }
 
     if root.editing: VerticalLayout {
