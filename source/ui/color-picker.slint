@@ -43,6 +43,7 @@ component PickerArea inherits FocusScope {
 // Saturation/brightness square, hue bar and presets. Emits picked() while dragging.
 component ColorPanel inherits Rectangle {
     in property <color> value;
+    in property <bool> enabled; // whether a pick is taken
     callback picked(color);
     callback close();
     // The panel's own state, seeded once when the picker opens. Re-deriving it from `value`
@@ -207,6 +208,7 @@ component ColorPanel inherits Rectangle {
                 background: preset;
                 border-width: 1px;
                 border-color: Theme.border;
+                private property <string> name: ["red", "orange", "yellow", "green", "cyan", "blue", "magenta", "white"][i];
 
                 if fs.has-focus: FocusRing {
                     x: -3px;
@@ -222,11 +224,14 @@ component ColorPanel inherits Rectangle {
                     s = preset.to-hsv().saturation;
                     v = preset.to-hsv().value;
                     emit();
+                    if root.enabled {
+                        Backend.say(cell.name + " picked");
+                    }
                 }
 
                 fs := FocusScope {
                     accessible-role: button;
-                    accessible-label: "Preset " + ["red", "orange", "yellow", "green", "cyan", "blue", "magenta", "white"][i];
+                    accessible-label: "Preset " + cell.name;
                     accessible-action-default => {
                         cell.pick();
                     }
@@ -357,6 +362,7 @@ export component ColorSwatch inherits Rectangle {
 
         panel := ColorPanel {
             value: root.value;
+            enabled: root.enabled;
             picked(c) => {
                 // a swatch switched off while its picker was open takes no pick
                 if root.enabled {

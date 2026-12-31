@@ -32,6 +32,19 @@ export component AnimationPicker inherits VerticalLayout {
     spacing: Theme.gap;
     max-width: 640px;
 
+    // For a screen reader: a line out of sight would be silent, and speak when it's scrolled to.
+    changed starting => {
+        if root.starting {
+            Backend.say("Starting…");
+        }
+    }
+    // the result, not every frame
+    changed running => {
+        if !root.running && root.status != "" {
+            Backend.say(root.status);
+        }
+    }
+
     Text {
         text: root.pic-width + " × " + root.pic-height + " pixels, up to " + root.max-frames + " frames";
         color: Theme.muted;
@@ -54,7 +67,7 @@ export component AnimationPicker inherits VerticalLayout {
                 enabled: root.free;
                 text: root.mine ? Backend.animation.path : "";
                 accepted(t) => {
-                    if root.free && !root.loading {
+                    if t != "" && root.free && !root.loading {
                         Backend.animation-load(root.device, root.control, t);
                     }
                 }
@@ -76,9 +89,6 @@ export component AnimationPicker inherits VerticalLayout {
         text: Backend.animation.error;
         wrap: word-wrap;
         color: Theme.danger;
-        accessible-role: text;
-        accessible-label: self.text;
-        accessible-live-region: polite;
     }
 
     HorizontalLayout {
@@ -159,10 +169,6 @@ export component AnimationPicker inherits VerticalLayout {
                 text: root.starting ? "Starting…" : root.status;
                 wrap: word-wrap;
                 color: Theme.text;
-                accessible-role: text;
-                accessible-label: self.text;
-                // the result, not every frame
-                accessible-live-region: root.running ? off : polite;
             }
         }
     }
@@ -180,7 +186,7 @@ export component AnimationPicker inherits VerticalLayout {
             clicked => {
                 if root.running {
                     Backend.trigger(root.device, root.control);
-                } else if !root.starting {
+                } else if self.enabled && !root.starting { // see picture-picker.slint
                     upload.ensure-visible(ScrollBehavior.instant);
                     upload.focus(); // see fit-combobox.slint, show-list
                     confirm.show();

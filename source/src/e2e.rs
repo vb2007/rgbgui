@@ -1346,6 +1346,8 @@ async fn recording_and_refusals_steps() {
         colors.row_count() == 40 && colors.iter().all(|c| c == rgb(255, 0, 0))
     })
     .await;
+    let heard = || ui.global::<Backend>().get_applied();
+    assert_eq!(heard(), "D_LED1: filled 40 LEDs");
     // each strip keeps its own brush, also over a page change (#740); this page has only one
     // strip, so a second one is shown until the device's next update
     let all = devices(&ui);
@@ -1361,6 +1363,8 @@ async fn recording_and_refusals_steps() {
         brush(strip).invoke_accessible_default_action();
         by_label(&ui, preset).invoke_accessible_default_action();
         crate::glue::close_popups(&ui);
+        let name = preset.trim_start_matches("Preset ");
+        until("the preset said", || heard() == format!("{name} picked")).await;
     }
     let shown = |strip: &str| brush(strip).accessible_value().unwrap();
     assert_eq!([shown("D_LED1"), shown("D_LED2")], ["#0000ff", "#00ff00"]);
@@ -1771,12 +1775,19 @@ async fn uploads_and_large_font_steps() {
     let slot = || element(&ui, "mock:keyboard/screen").absolute_position().y;
     let place = slot();
     let missing = format!("/no/such/folder{}.png", "/and/another".repeat(4));
-    backend.invoke_picture_load("mock:keyboard".into(), "screen".into(), missing.into());
+    backend.invoke_picture_load(
+        "mock:keyboard".into(),
+        "screen".into(),
+        missing.as_str().into(),
+    );
     until("picture error", || !backend.get_picture().error.is_empty()).await;
     assert_eq!(slot(), place, "the error moved the row above it");
+    let heard = || backend.get_applied();
+    until("the error said", || heard() == backend.get_picture().error).await;
     let png = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/screenshots/about.png");
     backend.invoke_picture_load("mock:keyboard".into(), "screen".into(), png.into());
     until("picture loaded", || backend.get_picture().loaded).await;
+    until("the load said", || heard() == "Picture loaded").await;
     // Another control's reply leaves the image alone: a new one lays the whole page out anew,
     // which took seconds at "Fill all" with a screen reader on (#1017).
     let loaded = backend.get_picture().preview;
@@ -1796,6 +1807,11 @@ async fn uploads_and_large_font_steps() {
     let file = by_label(&ui, "Screen picture file path");
     file.set_accessible_value("/another.png");
     assert_eq!(can_upload(), Some(false), "it would send {png}");
+    // Enter in an empty field loads nothing, as the greyed Load button (#1106)
+    file.set_accessible_value("");
+    file.single_click(PointerEventButton::Left).await;
+    key(&ui, "\n");
+    assert!(backend.get_picture().loaded, "it dropped the picture");
     file.set_accessible_value(png);
     assert_eq!(can_upload(), Some(true));
     // "Upload…" only asks; Return there presses Cancel, which has the focus, and Escape
@@ -1864,6 +1880,9 @@ async fn uploads_and_large_font_steps() {
     // Cooling down, the screen's control is disabled: neither a load nor an upload goes
     // through, from assistive tech either.
     assert!(control(&ui, "mock:keyboard", "screen").disabled);
+    // the button still has the focus, and Slint passes it the key all the same (#1106)
+    key(&ui, "\n");
+    assert!(!shown("Upload and replace Picture 3"), "it asked");
     backend.invoke_picture_upload("mock:keyboard".into(), "screen".into());
     backend.invoke_picture_load("mock:keyboard".into(), "screen".into(), png.into());
     let p = backend.get_picture();
@@ -1871,6 +1890,10 @@ async fn uploads_and_large_font_steps() {
         !p.uploading && !p.loading && p.done,
         "a disabled screen took a write"
     );
+    until("the picture upload said", || {
+        heard() == "Sent to Picture 3."
+    })
+    .await;
     // and it comes back on its own once the cooldown (1 s) is over: the refresh is stopped
     // here, so only the cooldown's own poll can bring it back
     until("screen usable again", || {
@@ -2671,7 +2694,7 @@ async fn closing(ui: AppWindow, connection: crate::glue::Connection) {
     })
     .await;
     assert!(!asked(), "asked about saved changes");
-    // the same with a refused write in between, which rebuilds the colours' row
+    // the same with a refused write in between
     crate::glue::bring_forward(&ui).unwrap();
     select(&ui, "mock:keyboard").await;
     let red = slint::Color::from_rgb_u8(255, 0, 0);
@@ -3305,7 +3328,8 @@ async fn refusal_keeps_cursor(ui: &AppWindow) {
     };
     for fill in [false, true] {
         select(ui, "mock:motherboard").await;
-        let brush = backend.invoke_strip_brush("mock:motherboard/dled1".into());
+        let swatch = || by_label(ui, "D_LED1 brush colour");
+        let brush = swatch().accessible_value().unwrap();
         set(ui, "mock:motherboard/dled1/count", &count.to_string());
         until("no refusal", || !board()).await;
         frame(ui);
@@ -3315,7 +3339,7 @@ async fn refusal_keeps_cursor(ui: &AppWindow) {
             press_key(Key::Backtab);
         }
         turn().await;
-        backend.invoke_keep_strip_brush("mock:motherboard/dled1".into(), red);
+        swatch().set_accessible_value("#c90203");
         replace(ui, "mock:motherboard", far.clone());
         set(ui, "mock:motherboard/dled1/count", "300");
         until("refused", board).await;
@@ -3332,7 +3356,7 @@ async fn refusal_keeps_cursor(ui: &AppWindow) {
             false => assert_eq!(painted(), [3], "the strip lost its cursor"),
             true => until("Fill all", || painted().len() == count as usize).await,
         }
-        backend.invoke_keep_strip_brush("mock:motherboard/dled1".into(), brush);
+        swatch().set_accessible_value(brush);
     }
     // the count itself, typed (#964)
     set(ui, "mock:motherboard/dled1/count", &count.to_string());
@@ -5950,6 +5974,10 @@ async fn animation(ui: &AppWindow) {
         (&*edit.facts, &*edit.time),
         ("All 3 frames are used.", "about 3 seconds")
     );
+    until("the load said", || {
+        backend.get_applied() == "Animation loaded. All 3 frames are used."
+    })
+    .await;
     // The preview plays (200 ms a frame): a new frame only repaints. If it touches the page's
     // layout, every frame costs a new one. A refresh does that rightly, hence three tries.
     let below = element(ui, &format!("{ID}/upload"));
@@ -6000,6 +6028,10 @@ async fn animation(ui: &AppWindow) {
     until("an upload", || now().on).await;
     until("the upload to finish", || !now().on).await;
     assert_eq!(now().text, "Sent 3 frames in the last upload.");
+    until("the animation upload said", || {
+        backend.get_applied() == now().text
+    })
+    .await;
 
     // the rest needs an upload that still runs on a slow machine (#770); which frame is shown
     // depends on how old the first progress is
