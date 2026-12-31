@@ -1333,6 +1333,26 @@ fn macro_callbacks(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<Ma
     });
 }
 
+/// Maximizes a window that a small or scaled screen has no room for (#987). `None` while the
+/// window doesn't know its screen, as on Wayland until it's shown. Call it once after that: later
+/// the size is the user's.
+fn fit_screen(ui: &AppWindow) -> Option<()> {
+    const TITLE_AND_PANEL: f32 = 90.0;
+    // not its size now: a tiling compositor makes it as high as the screen
+    let (width, height) = (
+        ui.get_usual_width(),
+        ui.get_usual_height() + TITLE_AND_PANEL,
+    );
+    let scale = ui.window().scale_factor().into();
+    ui.window().with_winit_window(|w| {
+        let screen = w.current_monitor()?.size().to_logical::<f32>(scale);
+        if screen.width < width || screen.height < height {
+            w.set_maximized(true);
+        }
+        Some(())
+    })?
+}
+
 /// Recording a macro (#550). The window's own events have a key's place on the keyboard, which
 /// Slint's leave out, and come before Slint reacts to them.
 fn record_callbacks(ui: &AppWindow, state: &Arc<Mutex<MacroState>>) {
@@ -1349,7 +1369,11 @@ fn record_callbacks(ui: &AppWindow, state: &Arc<Mutex<MacroState>>) {
         }
     });
     let (weak, s) = (ui.as_weak(), state.clone());
+    let mut fitted = false;
     ui.window().on_winit_window_event(move |_, event| {
+        if !fitted && let Some(ui) = weak.upgrade() {
+            fitted = fit_screen(&ui).is_some();
+        }
         match event {
             WindowEvent::KeyboardInput {
                 event,
