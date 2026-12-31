@@ -810,7 +810,8 @@ struct HeaderState {
     ruler: bool,
     order_test: bool,
     seen: [Option<Channel>; 2],
-    /// How many LEDs the last frame lit, so a shorter frame blanks the rest.
+    /// How many LEDs may be lit, by the last frame or an earlier run, so a shorter frame blanks
+    /// the rest.
     lit: usize,
     /// What the last frame lit (trailing dark LEDs trimmed), its byte order and the
     /// calibrated count it darkened up to.
@@ -995,6 +996,13 @@ impl Fusion2 {
         let first = !self.calibration_loaded;
         if first {
             self.load_calibration(saved());
+        }
+        // An earlier run may have lit that much: the first frame has to darken it, also when its
+        // own length is shorter (#1138).
+        for h in [Header::DLed1, Header::DLed2] {
+            let old = info.length_class(h).map_or(0, LengthClass::capacity);
+            let hs = &mut self.headers[h as usize];
+            hs.lit = hs.lit.max(old).min(MAX_ARGB_LEDS);
         }
         self.set_info(info);
         if first {
@@ -1674,6 +1682,12 @@ impl Fusion2 {
         let want = LengthClass::for_count(n);
         if info.length_class(h) == Some(want) {
             return None;
+        }
+        if self.direct[h as usize] != Some(true) {
+            // An effect may have lit that much: the first frame has to darken it (#1138).
+            let old = info.length_class(h).map_or(0, LengthClass::capacity);
+            let hs = &mut self.headers[h as usize];
+            hs.lit = hs.lit.max(old);
         }
         let p = encode_lengths(h, want, info);
         info.length_nibbles[h as usize] = want as u8;
@@ -3789,6 +3803,67 @@ mod tests {
                     .find(|p| p[1] != CMD_INFO)
                     .map(|p| p[1..5].to_vec());
                 assert_eq!(lengths, works.then(|| vec![CMD_LENGTHS, 0x42, 0, 0]));
+            }
+        }
+    }
+
+    /// An earlier run may have painted the strip up to the length class it left on the controller:
+    /// the first frame darkens all of that, also with a lower count (#1138).
+    #[test]
+    fn the_first_frame_after_a_start_darkens_the_old_length() {
+        let ruler = ("d_led1.ruler", Value::Bool(true));
+        let per_led = ("d_led1.mode", mode_index(Zone::DLed1, Mode::Direct));
+        let stat = |z| mode_index(z, Mode::Effect(EffectKind::Static));
+        let first = ("d_led1.mode", stat(Zone::DLed1));
+        let other = ("d_led2.mode", stat(Zone::DLed2));
+        for steps in [
+            vec![&ruler],
+            vec![&per_led],
+            vec![&first, &per_led],
+            vec![&other, &per_led],
+        ] {
+            for fail_at in (0..12).map(Some).chain([None]) {
+                let (mut d, sim) = sim_board(20, &[]);
+                sim.lock().unwrap().lengths = [0x01, 0, 0]; // 64 LEDs
+                let saved = [("d_led1.leds.count".to_string(), "20".to_string())].into();
+                d.attach(Box::new(Sim(sim.clone())), || saved).unwrap();
+                sim.lock().unwrap().fail_at = fail_at;
+                for (id, value) in &steps {
+                    if d.set(id, value).is_err() {
+                        d.attach(Box::new(Sim(sim.clone())), Settings::new).unwrap();
+                        d.set(id, value).unwrap();
+                    }
+                }
+                let s = sim.lock().unwrap();
+                let past = &s.frames[0][20 * 3..64 * 3];
+                assert!(
+                    past.iter().all(|b| *b == 0),
+                    "{steps:?}, failed at {fail_at:?}"
+                );
+                assert_eq!(s.lengths, [0, 0, 0]);
+            }
+        }
+    }
+
+    /// An effect lights the strip up to the length class: after a longer one in between, the first
+    /// frame darkens all of that (#1138).
+    #[test]
+    fn the_first_frame_after_an_effect_darkens_its_longest_length() {
+        let per_led = ("d_led1.mode", mode_index(Zone::DLed1, Mode::Direct));
+        let effect = mode_index(Zone::DLed1, Mode::Effect(EffectKind::Static));
+        let effect = ("d_led1.mode", effect);
+        let count = |n| ("d_led1.leds", Value::LedCount(n));
+        for last in [("d_led1.ruler", Value::Bool(true)), per_led.clone()] {
+            for (first, steps, lit) in [
+                (20, vec![effect.clone(), count(60), count(20)], 64),
+                (100, vec![per_led.clone(), effect.clone(), count(20)], 256),
+            ] {
+                let (mut d, sim) = sim_board(first, &steps);
+                d.set(last.0, &last.1).unwrap();
+                let s = sim.lock().unwrap();
+                let past = &s.frames[0][20 * 3..lit * 3];
+                assert!(past.iter().all(|b| *b == 0), "{first} LEDs, {last:?}");
+                assert_eq!(s.lengths, [0, 0, 0]);
             }
         }
     }
