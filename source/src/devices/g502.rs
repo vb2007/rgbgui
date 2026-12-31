@@ -2135,6 +2135,12 @@ impl<T: Read + Write> Session<T> {
         // writing (the backup and the rescan take ~290 and ~256 reads), to keep the window
         // for another tool small.
         self.check_new_macro_bindings()?;
+        // If this Save breaks off, `settle` knows the mouse by its list, which another tool may
+        // have changed since (#1137). A damaged list stops no Save.
+        let dir = self.read_sector(0)?;
+        if crc_ok(&dir) {
+            self.dir = parse_directory(&dir);
+        }
         self.check_writable()?;
         self.check_unchanged()?;
         let data = self.staged.sealed();
@@ -6500,6 +6506,43 @@ mod tests {
         assert_eq!(m.dpi1(1), 1200);
     }
 
+    /// Another tool turned a profile on after the app had read the list: a Save that breaks off is
+    /// repaired all the same (#1137).
+    #[test]
+    fn a_cut_off_save_is_repaired_after_another_tool_changed_the_list() {
+        let mut m = Cabled::new("cut-new-list");
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        let before = list(&m);
+        enable_in_directory(m.mouse.0.borrow_mut().sectors.get_mut(&0).unwrap(), 2).unwrap();
+        assert_ne!(list(&m), before);
+        m.mouse.0.borrow_mut().fail_writes = true;
+        m.press("save@1", Value::Trigger).unwrap_err();
+        m.mouse.0.borrow_mut().fail_writes = false;
+        let new = m.session.as_ref().unwrap().staged.sealed();
+        half(&mut m.mouse.0.borrow_mut(), new);
+        assert!(says(&mut m).contains("cut off"));
+        m.press("save@1", Value::Trigger).unwrap();
+        assert_eq!((says(&mut m).as_str(), m.dpi1(1)), ("Saved", 1200));
+    }
+
+    /// The list only serves a repair: a damaged one stops no Save, one that can't be read does,
+    /// before anything is written (#1137).
+    #[test]
+    fn a_save_with_a_damaged_or_unreadable_list() {
+        let mut m = Cabled::new("save-bad-list");
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        m.page();
+        let unread: Trigger = Box::new(|f| f.fail_after_reads = Some((0, HW_ERROR)));
+        m.mouse.0.borrow_mut().trigger = Some((0, unread));
+        let from = sent(&m);
+        m.press("save@1", Value::Trigger).unwrap_err();
+        assert!(m.mouse.0.borrow().trigger.is_none(), "never fired");
+        assert_eq!(writes(&m, from), []);
+        m.mouse.0.borrow_mut().sectors.get_mut(&0).unwrap()[3] ^= 0xFF;
+        m.press("save@1", Value::Trigger).unwrap();
+        assert_eq!(m.dpi1(1), 1200);
+    }
+
     // both the Save and the write-back refused, with the connection still up
     #[test]
     fn a_failed_write_back_is_repaired_without_a_dropout() {
@@ -6794,17 +6837,17 @@ mod tests {
         m.press("profile", Value::Index(1)).unwrap(); // and it's true
         assert_eq!(m.mouse.0.borrow().current, 2);
 
-        // a Save's damage, after another program changed the list of profiles
+        // a Save's damage, and another program changes the list of profiles after it
         let mut m = Cabled::new("cut-list-changed");
         m.press("dpi1@1", Value::Number(1200.0)).unwrap();
         let old = m.session.as_ref().unwrap().flash.dpi(0) as f32;
+        m.mouse.0.borrow_mut().fail_writes = true;
+        m.press("save@1", Value::Trigger).unwrap_err();
         {
             let mut f = m.mouse.0.borrow_mut();
             enable_in_directory(f.sectors.get_mut(&0).unwrap(), 5).unwrap();
-            f.fail_writes = true;
+            f.fail_writes = false;
         }
-        m.press("save@1", Value::Trigger).unwrap_err();
-        m.mouse.0.borrow_mut().fail_writes = false;
         let new = m.session.as_ref().unwrap().staged.sealed();
         half(&mut m.mouse.0.borrow_mut(), new);
         for _ in 0..2 {
