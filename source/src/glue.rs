@@ -22,7 +22,7 @@ use slint::winit_030::{EventResult, WinitWindowAccessor, winit::window::UserAtte
 use slint::{
     Color, ComponentHandle, Model, ModelExt, ModelRc, SharedString, Timer, TimerMode, VecModel,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -193,7 +193,7 @@ fn quick_scene(i: i32) -> Option<Scene> {
 
 /// Brings the window forward from minimized, hidden or another workspace: un-minimize, show,
 /// then ask the compositor for focus (on Wayland only that works: xdg-activation focuses the
-/// window or marks it urgent; Hyprland: misc:focus_on_activate). A window shown from hidden
+/// window or, as on Hyprland, only marks it urgent). A window shown from hidden
 /// has no platform window until the loop has run, so the focus request then waits a moment.
 /// For a second launch (#107) and the tray.
 pub fn bring_forward(ui: &AppWindow) -> Result<(), slint::PlatformError> {
@@ -209,9 +209,10 @@ fn present(ui: &AppWindow) -> Result<(), slint::PlatformError> {
     ui.global::<Backend>().set_out_of_sight(false);
     // on Wayland a hidden window is made anew, and Slint 1.19 then leaves out its limits, that
     // it was maximized, and a size the app didn't set itself (#984)
-    let maximized = window.is_maximized();
-    let size = window.size().to_logical(window.scale_factor());
-    if window.with_winit_window(|_| ()).is_none() && !maximized && size.width > 0.0 {
+    let usual = SIZE.get().filter(|_| window.is_maximized());
+    let maximized = usual.is_some();
+    let size = usual.unwrap_or_else(|| window.size().to_logical(window.scale_factor()));
+    if window.with_winit_window(|_| ()).is_none() && size.width > 0.0 {
         window.set_size(size);
     }
     ui.show()?;
@@ -240,15 +241,32 @@ fn present(ui: &AppWindow) -> Result<(), slint::PlatformError> {
     Ok(())
 }
 
+thread_local! {
+    /// The window's last size while it wasn't maximized, to go back to (#1006). None on Hyprland,
+    /// which calls every window maximized: there it must not be asked for.
+    static SIZE: Cell<Option<slint::LogicalSize>> = const { Cell::new(None) };
+    /// Frames `insist` still waits for.
+    static FRAMES: Cell<u8> = const { Cell::new(0) };
+}
+
 /// For the tray, whose click no toolkit hands on as the user's wish to the compositor: many then
 /// only mark a window that asks for the focus. They do show one that was hidden, so a window
-/// still without the focus after a moment is hidden and shown (#986). Only with the tray's icon
+/// that has neither the focus after a moment nor is in sight is hidden and shown (#986). In
+/// sight it stays: a tiling compositor would give it another place. Only with the tray's icon
 /// there: without it, hiding the window ends the app.
 fn insist(ui: &AppWindow) {
+    // Wayland tells only by asking for no frames that a window is out of sight. The first redraw
+    // comes in any case, the second once the compositor has shown the first.
+    FRAMES.set(2);
+    ui.window().with_winit_window(|w| w.request_redraw());
     let weak = ui.as_weak();
     Timer::single_shot(Duration::from_millis(300), move || {
+        let unseen = FRAMES.take() > 0;
         if let Some(ui) = weak.upgrade()
-            && ui.window().with_winit_window(|w| w.has_focus()) == Some(false)
+            // (only on Wayland winit can't tell whether a window is visible)
+            && ui.window().with_winit_window(|w| {
+                !w.has_focus() && (unseen || w.is_visible().is_some())
+            }) == Some(true)
         {
             show_again(&ui);
         }
@@ -1387,8 +1405,8 @@ fn macro_callbacks(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<Ma
 }
 
 /// Maximizes a window that a small or scaled screen has no room for (#987). `None` while the
-/// window doesn't know its screen, as on Wayland until it's shown. Call it once after that: later
-/// the size is the user's.
+/// window doesn't have the focus, and with it, on Wayland, its screen and state. Call it once
+/// after that: later the size is the user's.
 fn fit_screen(ui: &AppWindow) -> Option<()> {
     const TITLE_AND_PANEL: f32 = 90.0;
     // not its size now: a tiling compositor makes it as high as the screen
@@ -1398,8 +1416,9 @@ fn fit_screen(ui: &AppWindow) -> Option<()> {
     );
     let scale = ui.window().scale_factor().into();
     ui.window().with_winit_window(|w| {
-        let screen = w.current_monitor()?.size().to_logical::<f32>(scale);
-        if screen.width < width || screen.height < height {
+        let screen = w.current_monitor().filter(|_| w.has_focus())?.size();
+        let screen = screen.to_logical::<f32>(scale);
+        if (screen.width < width || screen.height < height) && !w.is_maximized() {
             w.set_maximized(true);
         }
         Some(())
@@ -1424,9 +1443,6 @@ fn record_callbacks(ui: &AppWindow, state: &Arc<Mutex<MacroState>>) {
     let (weak, s) = (ui.as_weak(), state.clone());
     let mut fitted = false;
     ui.window().on_winit_window_event(move |_, event| {
-        if !fitted && let Some(ui) = weak.upgrade() {
-            fitted = fit_screen(&ui).is_some();
-        }
         match event {
             WindowEvent::KeyboardInput {
                 event,
@@ -1446,6 +1462,29 @@ fn record_callbacks(ui: &AppWindow, state: &Arc<Mutex<MacroState>>) {
                     && let Some(ui) = weak.upgrade()
                 {
                     publish_macro(&ui, s.view());
+                }
+            }
+            WindowEvent::Focused(true) => {
+                if let Some(ui) = weak.upgrade() {
+                    ui.window().with_winit_window(|w| w.request_redraw());
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                if let Some(ui) = weak.upgrade() {
+                    ui.window().with_winit_window(|w| {
+                        // Hyprland says that it's maximized only together with the focus
+                        if w.has_focus() && !w.is_maximized() && w.fullscreen().is_none() {
+                            let size = w.inner_size().to_logical(w.scale_factor());
+                            SIZE.set(Some(slint::LogicalSize::new(size.width, size.height)));
+                        }
+                        if FRAMES.get() > 0 {
+                            FRAMES.set(FRAMES.get() - 1);
+                            w.request_redraw();
+                        }
+                    });
+                    if !fitted {
+                        fitted = fit_screen(&ui).is_some();
+                    }
                 }
             }
             _ => {}
