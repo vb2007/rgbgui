@@ -156,9 +156,9 @@ printf '#!/bin/sh\nif [ "$*" = "-c %%d /usr/local" ]; then echo 99999; else exec
 chmod +x /tmp/stat; mv /tmp/stat /tmp/stub/stat
 ./install.sh >/tmp/out 2>&1; boot "another device number" "0 1"
 way() { is "$1" "$(tail -n 2 /tmp/out | tr '\n' ';')" "$2"; }
-way "root" "SUDO_USER=<your user name> ./install.sh --prefix /usr;SUDO_USER=<your user name> ./uninstall.sh;"
+way "root" "SUDO_USER=<your user name> ./install.sh --prefix /usr &&;SUDO_USER=<your user name> ./uninstall.sh;"
 is "still sends into a reboot" "$(grep -c "a reboot is surest" /tmp/out || true)" 0
-SUDO_USER=tester SUDO_COMMAND=./install.sh ./install.sh >/tmp/out 2>&1; way "sudo" "sudo ./install.sh --prefix /usr;sudo ./uninstall.sh;"
+SUDO_USER=tester SUDO_COMMAND=./install.sh ./install.sh >/tmp/out 2>&1; way "sudo" "sudo ./install.sh --prefix /usr &&;sudo ./uninstall.sh;"
 echo "-- the printed commands, typed: what restores the settings at login stays (#1046)"
 wants=/home/tester/.config/systemd/user/graphical-session.target.wants
 runuser -u tester -- mkdir -p $wants; runuser -u tester -- ln -s /usr/local/lib/systemd/user/rgbgui-apply.service $wants/
