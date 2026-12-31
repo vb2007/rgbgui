@@ -259,7 +259,8 @@ fn initial_state() -> Vec<Control> {
         )
         .help(
             "The card can't report its lighting: \"\u{2014}\" means not known. Your first change also \
-             sets Static and full brightness, unless you choose those yourself.",
+             sets Static and full brightness, unless you choose those yourself. If the logo stays \
+             dark, choose a colour.",
         ),
         Control::new("color", "Colour", Kind::Color(None)),
         Control::new("speed", "Speed", slider(SPEED_MAX as f32)),
