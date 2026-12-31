@@ -130,13 +130,13 @@ fn own(code: &str, (open, close): (usize, usize)) -> String {
         .collect()
 }
 
-/// Line numbers of each `accessible-value` whose element has no `accessible-description`.
-fn undescribed(src: &str) -> Vec<usize> {
+/// Line numbers of each `has` whose element doesn't set `needs` too.
+fn without(src: &str, has: &str, needs: &str) -> Vec<usize> {
     let code = code_only(src);
-    bindings(&code, "accessible-value")
+    bindings(&code, has)
         .filter(|&at| {
             let body = own(&code, element(&code, at));
-            bindings(&body, "accessible-description").next().is_none()
+            bindings(&body, needs).next().is_none()
         })
         .map(|at| code[..at].lines().count())
         .collect()
@@ -153,26 +153,46 @@ fn slint_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-#[test]
-fn every_accessible_value_has_a_description() {
+/// Every `has` in `ui/` stands beside a `needs`; the scan has to find `least` of them.
+fn check(has: &str, needs: &str, least: usize, why: &str) {
     let ui = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
     let mut files = Vec::new();
     slint_files(&ui, &mut files);
     let (mut found, mut missing) = (0, Vec::new());
     for file in files {
         let src = std::fs::read_to_string(&file).unwrap();
-        found += bindings(&code_only(&src), "accessible-value").count();
-        for line in undescribed(&src) {
+        found += bindings(&code_only(&src), has).count();
+        for line in without(&src, has, needs) {
             missing.push(format!(
                 "{}:{line}",
                 file.strip_prefix(&ui).unwrap().display()
             ));
         }
     }
-    assert!(found >= 7, "the scan found only {found} accessible-values");
+    assert!(found >= least, "the scan found only {found} of {has}");
     assert!(
         missing.is_empty(),
-        "accessible-value without accessible-description (AT-SPI drops string values, #151): {missing:?}"
+        "{has} without {needs} ({why}): {missing:?}"
+    );
+}
+
+#[test]
+fn every_accessible_value_has_a_description() {
+    check(
+        "accessible-value",
+        "accessible-description",
+        7,
+        "AT-SPI drops string values, #151",
+    );
+}
+
+#[test]
+fn every_selected_item_is_selectable() {
+    check(
+        "accessible-item-selected",
+        "accessible-item-selectable",
+        5,
+        "Slint passes the selection on only then, #632",
     );
 }
 
@@ -192,5 +212,6 @@ C {
 E { accessible-value-minimum: 0; text: "accessible-value: 1"; }
 /* F { accessible-value: 2; } */
 "#;
-    assert_eq!(undescribed(src), [3, 9]);
+    let found = without(src, "accessible-value", "accessible-description");
+    assert_eq!(found, [3, 9]);
 }

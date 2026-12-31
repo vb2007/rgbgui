@@ -143,7 +143,7 @@ fn g733_ready(c: &[Control]) -> Result<(), String> {
     writable(c, "logo.effect").map_err(|_| "headset is off or not answering".into())
 }
 
-// --- HyperX RAM: write-only; "Off" is wiki-only, so off is static black --------------------
+// --- HyperX RAM: write-only; off is static black, though "Off" works too (#8) --------------
 
 fn hyperx_writes(look: Look) -> Vec<(String, Value)> {
     let rgb = match look {

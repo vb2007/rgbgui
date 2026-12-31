@@ -20,6 +20,11 @@ const MAX_AGE: Duration = Duration::from_secs(2);
 /// With the 1 s loop, a limit crossed is acted on within 1.25 s; up to about 1.55 s on a tick
 /// where a chip (re)appears with a slow first read (that tick waits up to `NEW_PASS` for it).
 const READ_EVERY: Duration = Duration::from_millis(250);
+/// While no fan follows a curve (#902): the loop looks at the values once a second anyway. Well
+/// below `MAX_AGE`, or a curve picked then would find its temperature unreadable.
+/// shortcut: a chip that needs over 0.5 s per read can still look unreadable when a curve is
+/// picked; look at this again before motherboard headers are enabled (#75).
+const READ_IDLE: Duration = Duration::from_secs(1);
 /// How long the threaded backend waits for new readers' first values: at start, and on a
 /// later scan that found a chip (appeared, or moved to another hwmonN).
 const FIRST_PASS: Duration = Duration::from_secs(1);
@@ -37,6 +42,7 @@ type Slot = Arc<Mutex<Option<(Instant, Vec<Sensor>)>>>;
 /// publish the newcomer's temperatures under the old chip's id and failsafe class.
 struct Sampler {
     stop: Arc<AtomicBool>,
+    idle: Arc<AtomicBool>,
     readers: BTreeMap<String, Reader>,
 }
 
@@ -82,6 +88,7 @@ impl Hwmon {
     pub fn threaded(root: &Path, headers: bool) -> Hwmon {
         let sampler = Sampler {
             stop: Arc::default(),
+            idle: Arc::default(),
             readers: BTreeMap::new(),
         };
         let mut h = Hwmon {
@@ -115,10 +122,11 @@ impl Hwmon {
             }
             let (stop, slot) = (Arc::<AtomicBool>::default(), Slot::default());
             let (all, own, theirs) = (s.stop.clone(), stop.clone(), slot.clone());
+            let idle = s.idle.clone();
             let (at, name) = (dir.clone(), chip.clone());
             let spawned = std::thread::Builder::new()
                 .name(format!("hwmon {chip}"))
-                .spawn(move || read_chip(&at, &name, &theirs, &all, &own));
+                .spawn(move || read_chip(&at, &name, &theirs, &all, &own, &idle));
             // on a failed spawn the chip reads as missing, and is tried again at the next scan
             if let Ok(thread) = spawned {
                 new.push(slot.clone());
@@ -168,7 +176,14 @@ impl Hwmon {
 /// A reader's loop, until `scan` stops it. It checks the chip is still the one it was started
 /// for before and after each read: while it isn't (gone, or another chip took the directory)
 /// it publishes nothing, and it reads again if the chip comes back to the same directory.
-fn read_chip(dir: &Path, chip: &str, slot: &Slot, all: &AtomicBool, own: &AtomicBool) {
+fn read_chip(
+    dir: &Path,
+    chip: &str,
+    slot: &Slot,
+    all: &AtomicBool,
+    own: &AtomicBool,
+    idle: &AtomicBool,
+) {
     let publish = |v| *slot.lock().unwrap_or_else(|e| e.into_inner()) = v;
     while !all.load(Ordering::SeqCst) && !own.load(Ordering::SeqCst) {
         // the time the read started: a slow read mustn't make its values look newer
@@ -178,13 +193,30 @@ fn read_chip(dir: &Path, chip: &str, slot: &Slot, all: &AtomicBool, own: &Atomic
             Some(v) if identity(dir) == chip => publish(Some((at, v))),
             _ => publish(None),
         }
-        std::thread::sleep(READ_EVERY);
+        // `Backend::idle` ends a long wait early
+        std::thread::park_timeout(match idle.load(Ordering::SeqCst) {
+            true => READ_IDLE,
+            false => READ_EVERY,
+        });
     }
     publish(None);
 }
 
+/// Whether the chip in `dir` is on a PCI graphics card (class 03) that may switch itself off.
+/// Its sensors are never read: that wakes a sleeping AMD card before Linux 6.13, and at `READ_EVERY`
+/// it keeps an awake one from falling asleep, on current kernels too (#607). No curve the app sets
+/// follows one: NVIDIA's temperatures come through NVML.
+fn may_sleep(dir: &Path) -> bool {
+    let card = dir.join("device");
+    read(&card, "class").is_some_and(|c| c.starts_with("0x03"))
+        && read(&card, "power/control").as_deref() == Some("auto")
+}
+
 /// The temperatures of one chip, `chip` being its stable name.
 fn chip_sensors(dir: &Path, chip: &str) -> Vec<Sensor> {
+    if may_sleep(dir) {
+        return Vec::new();
+    }
     let name = chip.split('@').next().unwrap_or_default();
     channels(dir)
         .into_iter()
@@ -299,6 +331,15 @@ impl Backend for Hwmon {
             }
         }
         out
+    }
+
+    fn idle(&mut self, idle: bool) {
+        let Some(s) = &self.sampler else {
+            return;
+        };
+        if s.idle.swap(idle, Ordering::SeqCst) && !idle {
+            s.readers.values().for_each(|r| r.thread.thread().unpark());
+        }
     }
 
     /// The mode must still be manual (1) and the duty ours (within the chip's rounding).
@@ -484,6 +525,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_graphics_card_that_may_switch_itself_off_isnt_read() {
+        let root = fake("sleepy");
+        let card = root.join("devices/0000:03:00.0");
+        fs::create_dir_all(card.join("power")).unwrap();
+        let d = root.join("hwmon4");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("name"), "amdgpu\n").unwrap();
+        fs::write(d.join("temp1_input"), "50000\n").unwrap();
+        std::os::unix::fs::symlink(&card, d.join("device")).unwrap();
+        let read = |class: &str, control: &str| {
+            fs::write(card.join("class"), class).unwrap();
+            fs::write(card.join("power/control"), control).unwrap();
+            let s = Hwmon::new(&root, false).sensors();
+            assert_eq!(s.iter().filter(|s| !s.id.starts_with("amdgpu@")).count(), 3);
+            s.iter().any(|s| s.id == "amdgpu@0000:03:00.0/temp1")
+        };
+        assert!(!read("0x030000\n", "auto\n"));
+        assert!(!read("0x038000\n", "auto\n"), "a card without a screen");
+        // it always stays on: nothing to keep awake
+        assert!(read("0x030000\n", "on\n"));
+        // another kind of device is read as before, whatever its power setting
+        assert!(read("0x010802\n", "auto\n"));
+        // and it doesn't hold up the start
+        read("0x030000\n", "auto\n");
+        let start = Instant::now();
+        assert_eq!(Hwmon::threaded(&root, false).sensors().len(), 3);
+        assert!(start.elapsed() < FIRST_PASS, "{:?}", start.elapsed());
+    }
+
+    #[test]
     fn set_save_and_restore_touch_only_pwm_and_enable() {
         let root = fake("write");
         let mut h = Hwmon::new(&root, true);
@@ -659,6 +730,37 @@ pub(crate) mod tests {
             assert!(start.elapsed() < Duration::from_secs(2), "never read again");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// #902: idle, a chip is read once a second; a picked curve gets a fresh reading at once.
+    #[test]
+    fn an_idle_reader_waits_longer_and_wakes_at_once() {
+        let root = fake("idle");
+        let mut h = Hwmon::threaded(&root, false);
+        let set = |t: &str| fs::write(root.join("hwmon2/temp1_input"), t).unwrap();
+        // until the reader has published `t`: how long that took
+        let wait = |h: &mut Hwmon, t: f32| {
+            let start = Instant::now();
+            let shows = |s: &Sensor| s.id == "nvme@nvme0/temp1" && s.celsius == Some(t);
+            while !h.sensors().iter().any(shows) {
+                assert!(start.elapsed() < Duration::from_secs(5), "never read");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            start.elapsed()
+        };
+        h.idle(true);
+        set("41000");
+        wait(&mut h, 41.0); // from here on the reader is in a long wait
+        set("42000");
+        let idle = wait(&mut h, 42.0);
+        assert!(idle > READ_EVERY * 2, "{idle:?}");
+        set("43000");
+        h.idle(false);
+        let woken = wait(&mut h, 43.0);
+        assert!(woken < READ_IDLE * 3 / 4, "{woken:?}");
+        set("44000");
+        let busy = wait(&mut h, 44.0);
+        assert!(busy < READ_IDLE * 3 / 4, "{busy:?}");
     }
 
     /// The NVMe leaves hwmon2 for hwmon7 (hot), and drivetemp takes hwmon2: each chip's

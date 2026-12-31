@@ -1,7 +1,8 @@
 #!/bin/bash
 # Tests the G733 equalizer (src/devices/g733_sound.rs) against a private PipeWire with two
 # fake outputs. It never reaches your own sound: bwrap gives it an empty /run, /tmp and /home,
-# no sound devices and no network. Needs bwrap, PipeWire and WirePlumber 0.5. About a minute.
+# no sound devices and no network. Needs bwrap, PipeWire and WirePlumber 0.5. About two minutes.
+# With a test's name it runs only that one.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -24,13 +25,16 @@ CONF
   export PIPEWIRE_PID=$!
   sleep 1
   wireplumber -p policy 2> /tmp/wireplumber.log &
+  export WIREPLUMBER_PID=$!
   sleep 2
-  exec "$2" --exact devices::g733_sound::sandbox::in_the_sandbox --ignored --nocapture
+  exec "$2" --exact "devices::g733_sound::sandbox::$3" --ignored --nocapture
 fi
 
 bin=$(cargo test --lib --no-run --message-format=json 2>/dev/null |
   grep -o '"executable":"[^"]*"' | tail -1 | cut -d'"' -f4)
-timeout 150 bwrap --unshare-all --die-with-parent --ro-bind / / --dev /dev --proc /proc \
-  --tmpfs /run --tmpfs /tmp --tmpfs /home --tmpfs /mnt \
-  --ro-bind "$bin" /mnt/test --ro-bind "$PWD/tests/sound-sandbox.sh" /mnt/run.sh \
-  --chdir /tmp bash /mnt/run.sh inside /mnt/test
+for test in ${1:-in_the_sandbox comes_back_with_pipewire comes_back_with_the_rest}; do
+  timeout 150 bwrap --unshare-all --die-with-parent --ro-bind / / --dev /dev --proc /proc \
+    --tmpfs /run --tmpfs /tmp --tmpfs /home --tmpfs /mnt \
+    --ro-bind "$bin" /mnt/test --ro-bind "$PWD/tests/sound-sandbox.sh" /mnt/run.sh \
+    --chdir /tmp bash /mnt/run.sh inside /mnt/test "$test"
+done

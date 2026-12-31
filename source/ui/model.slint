@@ -13,19 +13,21 @@ export enum ControlKind {
     per-key,
     per-key-value,
     strip,
-    button-map,
     key-map,
     picture,
+    animation,
     macros,
     key-grid }
 
 // Geometry in key units (1 = one standard key); led is the index the driver writes.
 // value/known: the key's value in a per-key-value control (known is false while the device can't tell).
 // selected: UI-only selection for editing values; the glue keeps it across updates.
-// text: in a key-map, the key's action ("—" when unknown); pending: its write hasn't run yet.
+// text: in a key-map, the key's action ("—" when unknown); pending: its write hasn't run yet (its value's, too).
 // In a key-map, led is the key's position: the model indexes key maps by position.
+// name: the label, with the side where two keys share one ("Left Shift").
 export struct Key {
         label: string,
+        name: string,
         led: int,
         x: float,
         y: float,
@@ -42,7 +44,6 @@ export struct Key {
 // A HID usage a key-map chord may use (page << 16 | id), with its short name.
 export struct Usage { code: int, name: string }
 
-export struct Binding { button: string, action: int }
 
 // One macro step. kind: 0 key, 1 consumer key, 2 mouse button, 3 delay, 4 move, 5 scroll.
 // key/consumer: usage, down · button: button (1 = left), down · delay: ms · move/scroll: dx, dy
@@ -58,8 +59,11 @@ export struct MacroEdit {
         control: string,
         slot: int,
         name: string,
-        bound: bool,
+        // a key or button runs it, and saving it empty would leave that one doing nothing
+        asks-empty: bool,
         unread: bool,
+        // why an unread slot takes no steps: the driver never replaces it; "" if it does
+        kept: string,
         // the device holds something else than the editing started from
         changed: bool,
         steps: [MacroStep],
@@ -69,25 +73,31 @@ export struct MacroEdit {
         problem: string,
         dirty: bool,
         saving: bool,
+        recording: bool,
+        // how the last recording ended, until the next one or another slot
+        record-note: string,
     }
 
 // One flat struct for every kind; each kind reads only its own fields:
 // color: color · choice: options, index · slider: value, min, max, step, unit · toggle: on
 // readout: text · per-key: keys, cols × rows (layout extent in key units)
-// per-key-value: keys (with value), cols × rows, min, max, step, unit, or options for an option index per key · strip: colors, value (LED count), max · button-map: bindings, options
+// per-key-value: keys (with value), cols × rows, min, max, step, unit, or options for an option index per key · strip: colors, value (LED count), max
 // Unknown values (write-only devices that can't report them) show as "—":
 // colours and LEDs are transparent, a choice has index -1, toggles and sliders set `unknown`.
 export struct Control {
         id: string,
         label: string,
+    // the label for a screen reader: with its group where the page has the label more than once
+        spoken: string,
         group: string,
         kind: ControlKind,
         disabled: bool,
     // why it's disabled: spoken with its name, and shown once per group, through the
-    // group-note on the group's first control (glue.rs note_unavailable); a key-map and a
-    // key-grid show it under their keys instead
+    // group-note on the first of them that is (glue.rs note_unavailable); a key-map and a
+    // key-grid show it under their keys instead, and a per-key-value only speaks it
         unavailable: string,
         group-note: string,
+        copyable: bool, // a readout with a command to run: its text can be selected
     // what it does or costs, shown under its row
         help: string,
         unknown: bool,
@@ -103,6 +113,7 @@ export struct Control {
         text: string,
     // an Action that can't be undone: what it does, asked before the trigger is sent
         confirm: string,
+        running: bool, // such an Action was sent and hasn't run yet
         keys: [Key],
         of-buttons: bool, // the keys are a mouse's buttons, and called that
     // macros: a summary of each slot (kept in place across updates, unlike options, so a
@@ -119,7 +130,6 @@ export struct Control {
         colors: [color],
     // a strip's LED count sent last, until the device has replied; its own count otherwise
         sent-count: int,
-        bindings: [Binding],
     // key-grid (DKS): row and column names, the option indices each column allows (options
     // holds their names), and every key's cells, row-major per key (-1 = unknown)
         grid-rows: [string],
@@ -143,6 +153,23 @@ export struct PictureEdit {
         done: bool,
     }
 
+// The GIF read for an animation upload (see src/animation.rs): the frames that are sent, how
+// long each shows, what was dropped, and how long the upload takes. The control itself says how
+// an upload goes: on (running), value (0 to 1) and text.
+export struct AnimationEdit {
+        device: string,
+        control: string,
+        path: string,
+        error: string,
+        loading: bool,
+        starting: bool, // sent, and not answered by the device yet
+        count: int,
+        frames: [image],
+        delay: duration,
+        facts: string,
+        time: string,
+    }
+
 // The key-grid key being edited (see src/grid.rs): its staged cells, -1 for unknown.
 export struct GridEdit {
         device: string,
@@ -154,7 +181,7 @@ export struct GridEdit {
     }
 
 // One device's line in a scene's result (#76). `state` picks the dot's colour: ok = shown,
-// permission = only approximately, disconnected = not shown, error = failed. `text` says it.
+// permission = shown, but not quite so, disconnected = not shown, error = failed. `text` says it.
 export struct SceneRow {
         device: string,
         name: string,
@@ -178,15 +205,70 @@ export struct Device {
         detail: string,
         state: DeviceState,
         message: string,
+        // Refused, but other changes of the same press were made (hold_batch_errors, glue.rs).
+        partial: bool,
         controls: [Control],
         // Listed at startup but not read yet (#226): the page says so instead of "no controls".
         reading: bool,
     }
 
 export global Backend {
-    // Set once the worker has sent its first device list: until then the app is still looking.
+    // The accessible id of the page's control with the focus, or "". A refused change builds the
+    // page's rows anew (glue.rs, sync_device): the glue then copies it to `refocus`, and the new
+    // control with that id takes the focus back (#655). Every control that can be refused calls
+    // note-focus in `changed has-focus` and asks take-focus in `init`. The page stays where it is
+    // (app-window.slint), as the control may be out of sight, and as the rows below it don't exist
+    // yet in its `init`.
+    in-out property <string> focused;
+        in-out property <string> refocus;
+        // In the strip or key picture that has the focus: the LED or key its cursor is on. The new row
+        // takes it over with the focus, as Enter there would paint another one.
+        in-out property <int> cursor;
+        in-out property <length> page-y; // the open page's content-y
+        in-out property <length> page-x; // and its content-x, in a window under the least width
+        // The accessible id of the action pressed last, or "" once something else was changed or it
+        // was refused: it stays in its place while the rows above it change height (app-window.slint).
+        in-out property <string> pressed;
+        out property <length> kept-y; // the same at the last keep-page
+        out property <int> kept; // counts them
+        public function note-focus(id: string, has: bool) {
+            if has {
+                self.focused = id;
+            } else if self.focused == id {
+                self.focused = "";
+            }
+        }
+        public function take-focus(id: string) -> bool {
+            if self.refocus != id || id == "" {
+                return false;
+            }
+            self.refocus = "";
+            // `focused` stays: a control that takes the focus in its `init` gets no `changed
+            // has-focus` for it, only the one for losing it
+            self.keep-page();
+            true
+        }
+        // Before a focus() in a new row's `init`: the page stays where it is.
+        public function keep-page() {
+            self.kept-y = self.page-y;
+            self.kept += 1;
+        }
+        // Whether the release of `e` ends a Tab that brought the focus: Tab moves it on the press.
+        // Slint scrolls to a slider's top left corner only (#664), so the sliders scroll on this;
+        // not on the focus, which also comes back with the window or by a press.
+        public pure function tabbed(e: KeyEvent) -> bool {
+            (e.text == Key.Tab || e.text == Key.Backtab) && !e.modifiers.alt && !e.modifiers.control && !e.modifiers.meta
+        }
+        public function forget-focus() {
+            self.focused = "";
+            self.refocus = "";
+        }
+
+        // Set once the worker has sent its first device list: until then the app is still looking.
     in property <bool> devices-listed;
         in-out property <int> selected;
+    // Closed to the tray or minimised: what only moves for the eye rests.
+    in-out property <bool> out-of-sight;
     // Every callback takes (device id, control id, ...).
     callback set-color(string, string, color);
         callback set-value(string, string, float);
@@ -200,13 +282,17 @@ export global Backend {
         callback set-selected-keys(string, string, float); // every selected key of a per-key-value control
     callback select-all-keys(string, string, bool);
         callback set-led-count(string, string, int);
-        callback set-binding(string, string, int, int);
     // Accessibility (and e2e): set a control from text: "#rrggbb", an option or an action name.
     // The int is the LED or button index, or -1 for the control itself.
     callback set-text(string, string, int, string);
         pure callback color-hex(color) -> string;
     // The app's version, for the About dialog.
     in property <string> version;
+    // What a screen reader hears beside what's on the page, such as the last "Apply to selected
+    // keys" that the device took whole (#897).
+    in property <string> applied;
+    // Puts a text into `applied`, spoken also when it's the same as the last one.
+    callback say(string);
     // Keyboard navigation on a key layout: the key nearest to key `index` in direction
     // (dx, dy), or `index` itself if there is none.
     pure callback neighbour([Key], int, int, int) -> int;
@@ -238,16 +324,23 @@ export global Backend {
     callback picture-choose(string, string, int);
         pure callback picture-slot(string, string, int) -> int;
         pure callback picture-sent(string, string, int, int) -> image;
+    // Animations: load a GIF for a control and upload it; `trigger` cancels the upload.
+    in property <AnimationEdit> animation;
+        callback animation-load(string, string, string);
+        callback animation-upload(string, string);
     // Macros: the macro being edited and the edits; the glue keeps the staged macro.
     in property <MacroEdit> macro-edit;
         callback macro-open(string, string, int); // (device, control, slot)
     callback macro-set-step(int, MacroStep);
         callback macro-insert(int, int); // (index, step kind)
+    callback macro-set-kind(int, int); // (index, step kind): a fresh step in the same place
     callback macro-remove(int);
         callback macro-move(int, int); // (index, -1 up or +1 down)
     callback macro-repeat(int);
         callback macro-save();
         callback macro-discard();
+    // Record the keys pressed in the window, with the pauses between them, or stop (#550).
+    callback macro-record(bool, bool); // (on, pauses)
     // a key step picks from keyboard-names (Key) or consumer-names (Consumer) below
         // A macro key step lists only its own page: keyboard keys (Key) or media keys (Consumer).
     in property <[string]> keyboard-names;
@@ -281,6 +374,15 @@ export global Backend {
         in-out property <int> scene-kind: 1;
         in-out property <color> scene-a: #ff0000;
         in-out property <color> scene-b: #0000ff;
+        in-out property <string> scene-name; // typed under "Save as"; outlives the page
+        // The brush of the per-key colours: a page's rows are rebuilt (#652).
+        in-out property <color> key-brush: #00c8ff;
+        in-out property <bool> macro-pauses: true; // "With pauses" beside "Record keys"; as the brush
+        // An LED strip's brush, by the strip's accessible-id prefix.
+        pure callback strip-brush(string) -> color;
+        callback keep-strip-brush(string, color);
+        // "#rrggbb" as a colour, or the one given with it.
+        pure callback color-of(string, color) -> color;
         callback apply-scene(); // the scene above, on every device
         callback scene-kind-text(string); // accessibility: a kind by its name
         callback scene-color-text(int, string); // accessibility: colour 0 or 1 as "#rrggbb"
@@ -292,11 +394,18 @@ export global Backend {
         // Why a name can't be saved, or "" when it can. Pass the saved count, so a binding is
         // evaluated again when the list changes (a delete frees a place).
         pure callback scene-name-check(string, int) -> string;
-        // The saved scene with this name, or -1.
-        pure callback scene-saved-index(string) -> int;
+        // The name field's description for a screen reader: the rule before a name is typed, then
+        // the error of the name (from scene-name-check).
+        pure callback scene-name-spoken(string, string) -> string;
+        // Whether saving under this name would change a saved scene; the same one again, as by a
+        // double click, doesn't ask (#1128).
+        pure callback scene-replaces(string) -> bool;
+        // Whether the scene saved under this name is the one picked above (#1164). Pass the saved
+        // count, as for scene-name-check.
+        pure callback scene-is-saved(string, int) -> bool;
         callback save-scene(string); // saves the scene above under a name (replacing one)
-        // Why the last save failed (too many scenes, the file), or "".
-        in property <string> scene-save-error;
+        // Why the last save or delete failed (too many scenes, the file), or "". The page clears it.
+        in-out property <string> scene-save-error;
         callback apply-saved(int);
         callback delete-saved(int);
 

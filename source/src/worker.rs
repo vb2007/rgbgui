@@ -63,6 +63,9 @@ pub struct DeviceState {
     pub name: String,
     pub kind: DeviceKind,
     pub status: Status,
+    /// The change was refused, so nothing was sent for it: also when `status` tells of the read
+    /// after it, which failed.
+    pub unsent: bool,
     /// The last list read from the device: kept when a read fails.
     pub controls: Vec<Control>,
     /// See `Device::unsaved`.
@@ -85,7 +88,11 @@ pub enum Update {
     Device(DeviceState),
     /// After a `Scene`, once every device's own update is out: what each device could show,
     /// in the order they were written. `seq` numbers the scene like `DeviceState::seq`.
-    Scene { seq: u64, results: Vec<SceneResult> },
+    Scene {
+        seq: u64,
+        scene: Scene,
+        results: Vec<SceneResult>,
+    },
     /// A device's state after it pushed an event (`Device::watcher`) or did idle work
     /// (`Device::background`, #239). It answers no command:
     /// `seq` is the last one finished, and an error in it is the last command's, still shown, or
@@ -298,9 +305,10 @@ pub fn run_until(
     );
 }
 
-/// Whether to print where startup (#226) and each scene (#198) spend their time on stderr:
+/// Whether to print where startup (#226) and each scene (#198) spend their time, and when a
+/// pushed event's read is done (#294), on stderr:
 /// `RGBGUI_SCENE_TIMING` is set.
-fn timing() -> bool {
+pub(crate) fn timing() -> bool {
     std::env::var_os("RGBGUI_SCENE_TIMING").is_some()
 }
 
@@ -526,7 +534,11 @@ fn serve(
                 }
                 Command::Scene(scene) => {
                     let results = show_scene(&mut slots, &scene, seq, &send, stop, &clock);
-                    send(Update::Scene { seq, results });
+                    send(Update::Scene {
+                        seq,
+                        scene,
+                        results,
+                    });
                 }
                 Command::Restore => {
                     // read first: the list may date from before a suspend, and a device that is
@@ -552,10 +564,21 @@ fn serve(
             }
             // before the read, so an event during it wakes the worker again
             queued.store(false, Ordering::Release);
+            let t = Instant::now();
             send(Update::Pushed(DeviceState {
                 seq: received,
                 ..slots[i].unasked(Ok(()))
             }));
+            if timing() {
+                // Unix time, to compare with the kernel's log (`journalctl -k -o short-unix`)
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+                eprintln!(
+                    "rgbgui: event timing: {} read in {:.1?}, sent at {:.3}",
+                    slots[i].id,
+                    t.elapsed(),
+                    now.unwrap_or_default().as_secs_f64()
+                );
+            }
             restore(&mut slots, received);
         }
         if closed {
@@ -761,16 +784,27 @@ fn show_scene(
                 let outcome = match ran {
                     Ok(Ok(())) => (Ok(()), None),
                     // the state gets the device's own error, so it reads right (Disconnected)
-                    // the report names the control as the app shows it, not by its id
+                    // the report names the control as the app shows it, not by its id; one that
+                    // isn't on the page (a brightness while off), by its nearest neighbour
                     Ok(Err((i, e))) => {
-                        let id = &plan.changes[i].0;
-                        let label = planned(&before, id).map(|c| &c.label);
-                        let error = match label {
-                            Some(l) => format!("{l} failed: {e}"),
+                        let (upto, from) = (&plan.changes[..=i], &plan.changes[i..]);
+                        let mut near = upto.iter().rev().chain(from);
+                        let named = near.find_map(|(id, _)| planned(&before, id));
+                        let mut error = match named {
+                            Some(c) => match &c.group {
+                                Some(group) => format!("{group}: {}: {e}", c.label),
+                                None => format!("{}: {e}", c.label),
+                            },
                             None => e.to_string(),
                         };
-                        // the changes before this one reached the device
-                        let e = if i > 0 { model::after_write(e) } else { e };
+                        // the driver took the changes before this one, and may have sent them
+                        let e = match applied {
+                            0 => e,
+                            _ => {
+                                error += "; part of the scene may be shown";
+                                model::after_write(e)
+                            }
+                        };
                         (Err(e), Some(error))
                     }
                     Err(e) => {
@@ -787,7 +821,18 @@ fn show_scene(
             let t = Instant::now();
             let state = slot.state(written, clock);
             read = t.elapsed();
-            for (control, value) in &accepted {
+            // plain words for the system's own errors: the device's page says the rest
+            error = error.map(|e| match &state.status {
+                Status::Disconnected => "disconnected".into(),
+                Status::PermissionDenied(m) if m.contains("(os error") => {
+                    "no permission, see its page".into()
+                }
+                Status::Error(m) if m == BACK => m.clone(),
+                _ => e,
+            });
+            // backwards: a colour records the effect shown before the scene, then the scene's
+            // own effect, which comes first in a plan, replaces it (#551)
+            for (control, value) in accepted.iter().rev() {
                 slot.record(control, value, &before);
             }
             send(Update::Device(DeviceState { seq, ..state }));
@@ -839,8 +884,9 @@ fn at_once(value: &Value) -> bool {
 /// One device and what the worker knows about it.
 struct Slot {
     device: Box<dyn Device>,
-    // read once, so a driver that panicked is never called again, not even for these
+    // kept, so a driver that panicked is never called again, not even for these
     id: String,
+    /// Taken again after each read that worked: the AK820 learns it from the board (#554).
     name: String,
     kind: DeviceKind,
     /// `Device::has_lighting`: a scene leaves the device out when false.
@@ -883,7 +929,8 @@ impl Slot {
         }
         let device = self.device.as_mut();
         catch(|| call(device)).unwrap_or_else(|panic| {
-            let message = format!("driver panicked: {panic}");
+            let message =
+                format!("driver panicked: {panic}; restart RGB GUI to use this device again");
             self.panicked = Some(message.clone());
             Err(io::Error::other(message))
         })
@@ -921,6 +968,7 @@ impl Slot {
             name: self.name.clone(),
             kind: self.kind,
             status: Status::Ok,
+            unsent: false,
             controls: Vec::new(),
             unsaved: None,
             seq: 0,
@@ -975,6 +1023,9 @@ impl Slot {
         }
         if back {
             self.shown = self.version;
+            if let Ok(name) = self.call(|d| Ok(d.name())) {
+                self.name = name;
+            }
         }
         if !self.volatile.is_empty() {
             let seen = self.call(|d| Ok(d.take_reconnected())).ok().flatten();
@@ -985,9 +1036,10 @@ impl Slot {
         }
         let lost = |e: &io::Error| e.raw_os_error() == Some(libc::ENODEV);
         // a read that fails tells more about the device than a refused change
-        let refused = back && matches!(&written, Err(e) if model::is_refusal(e));
+        let unsent = matches!(&written, Err(e) if model::is_refusal(e));
+        let refused = back && unsent;
         let result = match &written {
-            Err(e) if model::is_refusal(e) => read.and(written),
+            _ if unsent => read.and(written),
             _ => written.and(read),
         };
         let status = match result {
@@ -1025,6 +1077,7 @@ impl Slot {
             name: self.name.clone(),
             kind: self.kind,
             status,
+            unsent,
             controls,
             unsaved: self.call(|d| Ok(d.unsaved())).ok().flatten(),
             seq: 0,
@@ -1081,7 +1134,6 @@ fn coalesce_by<T>(queued: Vec<T>, command: impl Fn(&T) -> &Command) -> Vec<T> {
         } => {
             let slot = match value {
                 Value::LedColor(i, _)
-                | Value::Binding(i, _)
                 | Value::KeyValue(i, _)
                 | Value::Action(i, _)
                 | Value::Macro(i, _)
@@ -1433,7 +1485,6 @@ mod tests {
         let stored = [
             Value::Trigger,
             Value::Macro(0, macro_),
-            Value::Binding(0, 0),
             Value::Action(0, Action::Named(0)),
             Value::KeyValue(0, 1.0),
             Value::KeyGrid(0, vec![]),
@@ -1558,12 +1609,78 @@ mod tests {
             .iter()
             .find(|r| r.device == "test:gone")
             .unwrap();
-        assert!(
-            r.error
-                .as_deref()
-                .is_some_and(|e| e.starts_with("Colour failed: ")),
-            "{r:?}"
-        );
+        assert_eq!(r.error.as_deref(), Some("disconnected"));
+    }
+
+    /// Two zones with an effect each. A change to `fails` ends with `error`. The scene also sets
+    /// "dim" and "tint", which the page doesn't have.
+    struct Zones {
+        fails: &'static str,
+        error: Fail,
+    }
+
+    type Fail = fn() -> io::Error;
+
+    impl Device for Zones {
+        fn id(&self) -> String {
+            "test:zones".into()
+        }
+        fn name(&self) -> String {
+            "Zones".into()
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::Headset
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            let zone = |id, group| Control::new(id, "Effect", Kind::Toggle(None)).group(group);
+            Ok(vec![zone("a", "Bottom LEDs"), zone("b", "Top LEDs")])
+        }
+        fn set(&mut self, control: &str, _: &Value) -> io::Result<()> {
+            match control == self.fails {
+                true => Err((self.error)()),
+                false => Ok(()),
+            }
+        }
+        fn scene(&self, _: &Scene) -> ScenePlan {
+            ScenePlan::exact(
+                ["dim", "a", "b", "tint"]
+                    .map(|c| (c.into(), Value::Bool(true)))
+                    .into(),
+            )
+        }
+    }
+
+    /// #744: which control, whether part of the scene shows, and no raw system errors.
+    #[test]
+    fn a_failed_scene_says_where_and_what_is_shown() {
+        let refused = || model::refusal(io::ErrorKind::Other, "it's off");
+        let denied = || io::Error::from_raw_os_error(libc::EACCES);
+        let guard = || io::Error::new(io::ErrorKind::PermissionDenied, "not by this app");
+        let no_node = || io::Error::from_raw_os_error(libc::ENODEV);
+        let cases: [(&str, Fail, &str); 7] = [
+            // not on the page: the nearest one that is, before it if there is one
+            ("dim", refused, "Bottom LEDs: Effect: it's off"),
+            (
+                "tint",
+                refused,
+                "Top LEDs: Effect: it's off; part of the scene may be shown",
+            ),
+            (
+                "b",
+                refused,
+                "Top LEDs: Effect: it's off; part of the scene may be shown",
+            ),
+            ("a", denied, "no permission, see its page"),
+            ("dim", guard, "Bottom LEDs: Effect: not by this app"),
+            ("b", no_node, BACK),
+            ("", refused, ""),
+        ];
+        for (fails, error, expected) in cases {
+            let updates = scene_updates(vec![Box::new(Zones { fails, error })]);
+            let results = report(&updates);
+            let r = results.iter().find(|r| r.device == "test:zones").unwrap();
+            assert_eq!(r.error.as_deref().unwrap_or_default(), expected);
+        }
     }
 
     #[test]
@@ -1632,6 +1749,53 @@ mod tests {
             Fit::Unsupported("the driver stopped after an earlier failure".into())
         );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1); // not called again
+    }
+
+    /// Named after its number of reads, of which only the second works.
+    struct Renamed(usize);
+
+    impl Device for Renamed {
+        fn id(&self) -> String {
+            "test:renamed".into()
+        }
+        fn name(&self) -> String {
+            format!("name {}", self.0)
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::Keyboard
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            self.0 += 1;
+            match self.0 {
+                2 => Ok(Vec::new()),
+                _ => Err(io::Error::other("no answer")),
+            }
+        }
+        fn set(&mut self, _: &str, _: &Value) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_name_learned_by_a_read_that_worked_is_shown() {
+        let (tx, rx) = mpsc::channel();
+        let (utx, urx) = mpsc::channel();
+        // each reads once, and they don't merge
+        tx.send(Command::Refresh).unwrap();
+        tx.send(set_on("test:renamed", "c", Value::Bool(true)))
+            .unwrap();
+        drop(tx);
+        run(vec![Box::new(Renamed(0))], rx, |u| utx.send(u).unwrap());
+        let names: Vec<_> = urx
+            .try_iter()
+            .map(|u| match u {
+                Update::Devices(mut all) => all.remove(0).name,
+                Update::Device(d) => d.name,
+                u => panic!("not asked for: {u:?}"),
+            })
+            .collect();
+        // listed, a read that failed, one that worked, another that failed
+        assert_eq!(names, ["name 0", "name 0", "name 2", "name 2"]);
     }
 
     /// A device with no lights, for the scene tests.
@@ -1747,6 +1911,7 @@ mod tests {
         assert_eq!(written, ["mock:keyboard", "mock:mouse", "mock:motherboard"]);
         let Update::Scene {
             seq: 1,
+            scene: Scene::Static([1, 2, 3]),
             results: report,
         } = &updates[4]
         else {
@@ -1837,6 +2002,7 @@ mod tests {
         }
         // two presses: the second gets a copy of the first one's answer (#379)
         let told = |write: io::Error, read: Option<io::Error>| {
+            let marked = model::is_refusal(&write);
             let (tx, rx) = mpsc::channel();
             for _ in 0..2 {
                 tx.send(Command::Set {
@@ -1853,7 +2019,10 @@ mod tests {
             run(vec![device], rx, |u| updates.lock().unwrap().push(u));
             let all = updates.into_inner().unwrap().into_iter();
             all.filter_map(|u| match u {
-                Update::Device(d) if d.seq > 0 => Some(d.status),
+                Update::Device(d) if d.seq > 0 => {
+                    assert_eq!(d.unsent, marked, "whatever the read says");
+                    Some(d.status)
+                }
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -2083,7 +2252,10 @@ mod tests {
         };
         assert_eq!(
             d.status,
-            Status::Error("driver panicked: controls exploded".into())
+            Status::Error(
+                "driver panicked: controls exploded; restart RGB GUI to use this device again"
+                    .into()
+            )
         );
     }
 
@@ -3349,6 +3521,7 @@ mod tests {
         while entries(&log, "bg").is_empty() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
+        let sent = Instant::now();
         tx.send(set_on("spin", "x", Value::Trigger)).unwrap();
         // the slice only ends through stop(), so this update proves it stopped mid-call
         let reply = loop {
@@ -3361,9 +3534,10 @@ mod tests {
         assert_eq!(reply.status, Status::Ok);
         // re-armed by the command, but idle work waits for the queue to be quiet first
         thread::sleep(SAVE_AFTER / 2);
-        assert_eq!(
-            entries(&log, "bg").len(),
-            1,
+        // counted before the time is read: on a busy PC this thread can wake after the quiet time
+        let slices = entries(&log, "bg").len();
+        assert!(
+            slices == 1 || sent.elapsed() >= SAVE_AFTER,
             "idle work right after a command"
         );
         let log_now = log.lock().unwrap().clone();
@@ -3486,6 +3660,7 @@ mod tests {
                 break;
             }
         }
+        wait_for(&log, "bg none", 2);
         // past the quiet time after the refresh, so a re-armed device would have been called
         thread::sleep(SAVE_AFTER * 2);
         drop(tx);

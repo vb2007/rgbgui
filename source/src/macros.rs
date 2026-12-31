@@ -1,11 +1,14 @@
 //! Macro editing for the glue: the macro being edited, its checks, and conversions between the
 //! model's steps and the UI's.
 
+use crate::record::{self, Recorder};
 use crate::{MacroEdit, MacroStep};
 use rgbgui::model::{self, Kind, Macro, MacroSize, Step, StepKind, Value};
 use rgbgui::worker::{self, Status, Update};
+use slint::winit_030::winit::keyboard::PhysicalKey;
 use slint::{ModelRc, SharedString, VecModel};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 /// Step kinds in the order the UI numbers them (`MacroStep::kind`).
 pub const KINDS: [StepKind; 6] = [
@@ -89,7 +92,7 @@ pub fn from_ui(s: &MacroStep) -> Step {
 pub fn kind_name(kind: i32) -> &'static str {
     [
         "Key",
-        "Consumer key",
+        "Media key",
         "Mouse button",
         "Delay",
         "Move",
@@ -145,18 +148,18 @@ pub fn new_step(kind: StepKind) -> Step {
     }
 }
 
-/// Each slot as the slot picker lists it: "Macro 1 — 3 steps · bound to a key".
+/// Each slot as the slot picker lists it: "Macro 1 — 3 steps · in use".
 pub fn summaries(macros: &[Macro]) -> Vec<SharedString> {
     macros
         .iter()
         .map(|m| {
             let steps = match m.steps.as_deref() {
-                None => "—".to_string(),
+                None => "not read".to_string(),
                 Some([]) => "empty".into(),
                 Some([_]) => "1 step".into(),
                 Some(s) => format!("{} steps", s.len()),
             };
-            let bound = if m.bound { " · bound to a key" } else { "" };
+            let bound = if m.bound { " · in use" } else { "" };
             format!("{} — {steps}{bound}", m.name).into()
         })
         .collect()
@@ -219,6 +222,8 @@ impl Editor {
             macros,
             size,
             steps: kinds,
+            keeps_unread,
+            keeps_bound,
             ..
         } = kind
         else {
@@ -260,8 +265,20 @@ impl Editor {
             control: self.control.as_str().into(),
             slot: self.slot as i32,
             name: m.name.as_str().into(),
-            bound: m.bound,
-            unread: m.steps.is_none(),
+            asks_empty: m.bound && !keeps_bound,
+            // not over steps that stay while the slot loads again: see `observe`
+            unread: m.steps.is_none() && (self.dirty || !self.stays(kind)),
+            kept: match m.steps.is_none() && *keeps_unread {
+                false => "",
+                true if macros.iter().all(|m| m.steps.is_none()) => {
+                    "The app can't read the macros on this device, so it changes none."
+                }
+                true => {
+                    "This slot holds a macro the app can't show, so it stays as it is. Pick \
+                     another slot."
+                }
+            }
+            .into(),
             changed: self.dirty
                 && m.steps.is_some()
                 && (&m.steps, m.repeat) != (&self.base.0, self.base.1)
@@ -274,7 +291,45 @@ impl Editor {
             problem: SharedString::from(problem.unwrap_or_default()),
             dirty: self.dirty,
             saving: self.saving.is_some(),
+            // the state fills these in
+            recording: false,
+            record_note: SharedString::default(),
         }
+    }
+
+    /// Whether the slot was read and no longer is, on a device that reads it again soon.
+    fn stays(&self, kind: &Kind) -> bool {
+        let Kind::Macros {
+            macros,
+            keeps_unread,
+            ..
+        } = kind
+        else {
+            return false;
+        };
+        let unread = macros.get(self.slot).is_some_and(|m| m.steps.is_none());
+        unread && !keeps_unread && self.base.0.is_some()
+    }
+
+    /// Whether `steps` fit in this slot, as the model checks it.
+    fn fits(&self, kind: &Kind, steps: &[Step]) -> bool {
+        let Kind::Macros {
+            macros,
+            size,
+            max_bytes,
+            max_total,
+            ..
+        } = kind
+        else {
+            return false;
+        };
+        let bytes = size.0(steps);
+        let slots = macros.iter().enumerate().filter(|(i, _)| *i != self.slot);
+        let total = slots
+            .filter_map(|(_, m)| m.steps.as_deref().map(size.0))
+            .fold(bytes, usize::saturating_add);
+        // 0: nothing can be saved now, which the page says already
+        bytes <= *max_bytes && (*max_total == 0 || total <= *max_total)
     }
 
     pub fn set(&mut self, i: usize, step: Step) {
@@ -318,6 +373,28 @@ impl Editor {
 pub struct MacroState {
     kinds: HashMap<(String, String), Kind>,
     pub editor: Option<Editor>,
+    /// Slots (device, control, slot) whose last Save failed. The device may hold half of a macro
+    /// there, which the mouse reports as an empty one.
+    failed: HashSet<(String, String, usize)>,
+    recording: Option<Recording>,
+    /// Keys whose press the app didn't get. It doesn't get their repeats and their release
+    /// either, also when the recording has ended meanwhile.
+    withheld: Vec<PhysicalKey>,
+    /// How the last recording ended.
+    note: String,
+    /// The last key typed straight on after a recording had ended by itself, or that end.
+    quiet: Option<Instant>,
+}
+
+/// After a recording has ended by itself, the user may type on: keys that follow each other
+/// faster than this don't reach the app, where Space or Enter would press "Record keys" again.
+const QUIET: Duration = Duration::from_secs(1);
+
+struct Recording {
+    recorder: Recorder,
+    /// The editor when it started: how many steps, and whether they were edited.
+    start: usize,
+    dirty: bool,
 }
 
 impl MacroState {
@@ -331,6 +408,14 @@ impl MacroState {
             // a scene's device changes come as Device updates of their own
             Update::Scene { .. } => vec![],
         };
+        // an error can be an earlier change's, on a device that answers
+        let gone = |e: &Editor, d: &worker::DeviceState| {
+            d.id == e.device && d.status == Status::Disconnected
+        };
+        let editor = self.editor.as_ref();
+        if editor.is_some_and(|e| states.iter().any(|d| gone(e, d))) {
+            self.stop(" because the device doesn't answer");
+        }
         for d in &states {
             for c in &d.controls {
                 if matches!(c.kind, Kind::Macros { .. }) {
@@ -345,26 +430,43 @@ impl MacroState {
             && e.saving.is_some_and(|n| d.seq >= n)
         {
             e.saving = None;
+            let slot = (e.device.clone(), e.control.clone(), e.slot);
+            match d.status {
+                Status::Ok => self.failed.remove(&slot),
+                Status::Refused(_) => false, // nothing was written
+                _ => self.failed.insert(slot),
+            };
             if d.status != Status::Ok {
                 return; // keep the staged edits: the banner says why
             }
             e.dirty = false; // saved: reopened from the device below
+            self.note.clear();
         }
-        // With nothing staged, the editor follows the device: an unread slot ("—") that has
+        // With nothing staged, the editor follows the device: an unread slot ("not read") that has
         // loaded since, or a saved one, shows what the device holds, so a later Save never
-        // overwrites steps the user never saw.
+        // overwrites steps the user never saw. Steps that were read stay while the slots load
+        // again, as after a replug, and the page with them (#1124).
+        let key = (e.device.clone(), e.control.clone());
+        if self.kinds.get(&key).is_some_and(|k| e.stays(k)) {
+            return;
+        }
         let updated = states.iter().any(|d| d.id == e.device);
         if updated && !e.dirty && e.saving.is_none() {
             let (device, control, slot) = (e.device.clone(), e.control.clone(), e.slot);
             self.editor = None;
+            let note = std::mem::take(&mut self.note);
             self.open(&device, &control, slot);
+            self.note = note;
         }
     }
 
     /// Drops the staged edits and starts again from what the device holds. Not through
     /// `open`, which refuses while there are unsaved edits.
     pub fn discard(&mut self) {
-        let Some(e) = self.editor.take_if(|e| e.saving.is_none()) else {
+        if self.editable().is_none() {
+            return;
+        }
+        let Some(e) = self.editor.take() else {
             return;
         };
         self.open(&e.device, &e.control, e.slot);
@@ -376,6 +478,7 @@ impl MacroState {
         if self.editor.as_ref().is_some_and(|e| e.dirty) {
             return;
         }
+        self.note.clear();
         let key = (device.to_string(), control.to_string());
         self.editor = self
             .kinds
@@ -392,7 +495,7 @@ impl MacroState {
     pub fn save_value(&self) -> Option<(String, String, Value)> {
         let (e, kind) = (self.editor.as_ref()?, self.kind()?);
         let view = e.view(kind);
-        (view.problem.is_empty() && e.saving.is_none())
+        (view.problem.is_empty() && e.saving.is_none() && self.recording.is_none())
             .then(|| {
                 e.value(kind)
                     .map(|v| (e.device.clone(), e.control.clone(), v))
@@ -402,8 +505,139 @@ impl MacroState {
 
     pub fn view(&self) -> MacroEdit {
         match (self.editor.as_ref(), self.kind()) {
-            (Some(e), Some(k)) => e.view(k),
+            (Some(e), Some(k)) => MacroEdit {
+                recording: self.recording.is_some(),
+                // as before the recording: the page says "Save or discard the changes" while there
+                // are edits, and neither works until it ends
+                dirty: self.recording.as_ref().map_or(e.dirty, |r| r.dirty),
+                record_note: self.note.as_str().into(),
+                ..e.view(k)
+            },
             _ => MacroEdit::default(),
+        }
+    }
+
+    /// The editor, unless its steps can't be edited just now.
+    pub fn editable(&mut self) -> Option<&mut Editor> {
+        let free = self.recording.is_none();
+        self.editor.as_mut().filter(|e| free && e.saving.is_none())
+    }
+
+    /// Runs an edit. Steps changed back to what the device holds are no edit any more (#1119);
+    /// a slot that isn't read has none to compare with, so its edits stay. An empty macro stays
+    /// one after a failed Save: saving it is a repair (#1169).
+    pub fn edit(&mut self, f: impl FnOnce(&mut Editor)) {
+        let Some(e) = self.editable() else { return };
+        f(e);
+        let as_held = match (&self.editor, self.kind()) {
+            (Some(e), Some(Kind::Macros { macros, .. })) => macros
+                .get(e.slot)
+                .is_some_and(|m| (m.steps.as_ref(), m.repeat) == (Some(&e.steps), e.repeat)),
+            _ => false,
+        };
+        if as_held && let Some(e) = &mut self.editor {
+            let slot = (e.device.clone(), e.control.clone(), e.slot);
+            e.dirty = e.steps.is_empty() && self.failed.contains(&slot);
+        }
+    }
+
+    /// Starts recording keys at the end of the steps (#550).
+    pub fn record(&mut self, pauses: bool) {
+        let Some(e) = self.editable() else { return };
+        let (start, dirty) = (e.steps.len(), e.dirty);
+        // from the start: an update must not replace the editor meanwhile (`observe`)
+        e.dirty = true;
+        self.recording = Some(Recording {
+            recorder: Recorder::new(pauses),
+            start,
+            dirty,
+        });
+        self.note.clear();
+        self.quiet = None;
+    }
+
+    /// Ends the recording. Whether there was one; `why` goes on after "Recording stopped".
+    pub fn stop(&mut self, why: &str) -> bool {
+        let (Some(r), Some(e)) = (self.recording.take(), self.editor.as_mut()) else {
+            return false;
+        };
+        r.recorder.finish(&mut e.steps);
+        let added = e.steps.len().saturating_sub(r.start);
+        e.dirty = r.dirty || added > 0;
+        let steps = match added {
+            0 => "Nothing was added".into(),
+            1 => "1 step was added".into(),
+            n => format!("{n} steps were added"),
+        };
+        self.note = format!("Recording stopped{why}. {steps}.");
+        self.quiet = (!why.is_empty()).then(Instant::now);
+        true
+    }
+
+    /// The window lost the keyboard: it won't hear when a held key is released. Whether that
+    /// ended a recording.
+    pub fn unfocused(&mut self) -> bool {
+        self.withheld.clear();
+        let ended = self.stop(" because this window lost the keyboard");
+        self.quiet = None;
+        ended
+    }
+
+    /// A key of the window's went down (or repeats) or up. Whether to keep that from the app:
+    /// while recording, until the keys pressed meanwhile are released, and while the user types
+    /// straight on after a recording that ended by itself.
+    pub fn key(&mut self, key: PhysicalKey, down: bool, repeat: bool, at: Instant) -> bool {
+        let known = self.withheld.contains(&key);
+        if !down {
+            self.withheld.retain(|k| *k != key);
+        }
+        if self.recording.is_none() {
+            let since = self.quiet.map(|t| at.saturating_duration_since(t));
+            if !down || since.is_none_or(|t| t >= QUIET) {
+                return known;
+            }
+            self.quiet = Some(at);
+            if !known && !repeat {
+                self.withheld.push(key);
+            }
+            return true;
+        }
+        if !known && !down {
+            return false;
+        }
+        if repeat {
+            return true;
+        }
+        if down && !known {
+            self.withheld.push(key);
+        }
+        let editor = self.editor.as_mut();
+        let kind = editor.as_ref().and_then(|e| {
+            let id = (e.device.clone(), e.control.clone());
+            self.kinds.get(&id)
+        });
+        let (Some(r), Some(e), Some(kind)) = (&mut self.recording, editor, kind) else {
+            return true;
+        };
+        if let Some(usage) = record::usage(key) {
+            let mut steps = std::mem::take(&mut e.steps);
+            let fits = |s: &[Step]| e.fits(kind, s);
+            let fitted = r.recorder.key(&mut steps, usage, down, at, fits);
+            e.steps = steps;
+            if !fitted {
+                self.stop(" because the macro is full");
+            }
+        }
+        true
+    }
+
+    /// Ends the recording if Escape, pressed at `since`, is still held and nothing came after
+    /// it. Asked `record::STOP_HOLD` later.
+    pub fn held_escape(&mut self, since: Instant) {
+        if let (Some(r), Some(e)) = (&mut self.recording, &mut self.editor)
+            && r.recorder.held_escape(&mut e.steps, since)
+        {
+            self.stop("");
         }
     }
 }
@@ -412,6 +646,16 @@ impl MacroState {
 mod tests {
     use super::*;
     use model::MacroSize;
+
+    /// The slot list serves keyboards and mice, and the README speaks of media keys.
+    #[test]
+    fn names_fit_every_device() {
+        let Kind::Macros { macros, .. } = kind() else {
+            panic!()
+        };
+        assert_eq!(summaries(&macros)[0], "Macro 1 — 2 steps · in use");
+        assert_eq!(kind_name(kind_index(StepKind::Consumer)), "Media key");
+    }
 
     fn kind() -> Kind {
         fn size(steps: &[Step]) -> usize {
@@ -451,6 +695,8 @@ mod tests {
             buttons: 5,
             max_bytes: 24,
             max_total: 40,
+            keeps_unread: false,
+            keeps_bound: false,
             size: MacroSize(size),
         }
     }
@@ -531,6 +777,20 @@ mod tests {
         let k = kind();
         let mut e = Editor::open("d", "macros", &k, 1).unwrap();
         assert!(e.steps.is_empty() && e.view(&k).unread);
+        // only a driver that never replaces such a slot closes the editor for it (#761, #802)
+        assert_eq!(e.view(&k).kept, "");
+        let mut stays = kind();
+        if let Kind::Macros { keeps_unread, .. } = &mut stays {
+            *keeps_unread = true;
+        }
+        assert!(e.view(&stays).kept.contains("Pick another slot"));
+        let readable = Editor::open("d", "macros", &stays, 0).unwrap();
+        assert_eq!(readable.view(&stays).kept, "");
+        if let Kind::Macros { macros, .. } = &mut stays {
+            macros[0].steps = None;
+        }
+        let none = e.view(&stays).kept;
+        assert!(none.contains("changes none"), "no other slot works: {none}");
         e.insert(0, Step::Delay(1));
         e.insert(1, Step::Delay(2));
         e.shift(1, -1);
@@ -538,6 +798,18 @@ mod tests {
         e.shift(0, -1); // nothing above
         e.shift(1, 1); // nothing below
         assert_eq!(e.steps, vec![Step::Delay(2), Step::Delay(1)]);
+    }
+
+    #[test]
+    fn only_a_driver_that_would_empty_a_macro_in_use_asks_first() {
+        let mut k = kind();
+        let used = Editor::open("d", "macros", &k, 0).unwrap();
+        let unused = Editor::open("d", "macros", &k, 1).unwrap();
+        assert!(used.view(&k).asks_empty && !unused.view(&k).asks_empty);
+        if let Kind::Macros { keeps_bound, .. } = &mut k {
+            *keeps_bound = true;
+        }
+        assert!(!used.view(&k).asks_empty);
     }
 
     fn state_with(kind: Kind) -> MacroState {
@@ -552,6 +824,7 @@ mod tests {
             name: "D".into(),
             kind: model::DeviceKind::Keyboard,
             status,
+            unsent: false,
             unsaved: None,
             controls: vec![model::Control::new("macros", "Macros", kind)],
             seq,
@@ -601,6 +874,175 @@ mod tests {
         s.observe(&reply(8, Status::Ok, after));
         let e = s.editor.as_ref().unwrap();
         assert!(!e.dirty && e.saving.is_none() && e.steps.len() == 3);
+    }
+
+    #[test]
+    fn an_open_macro_stays_while_its_slots_load_again() {
+        let steps = |s: &MacroState| s.editor.as_ref().unwrap().steps.len();
+        let with = |to: Option<Vec<Step>>| {
+            let mut k = kind();
+            if let Kind::Macros { macros, .. } = &mut k {
+                macros[0].steps = to;
+            }
+            reply(1, Status::Ok, k)
+        };
+        let mut s = state_with(kind());
+        s.open("d", "macros", 0);
+        s.observe(&with(None));
+        assert!(steps(&s) == 2 && !s.view().unread && !s.view().dirty);
+        s.observe(&with(Some(vec![Step::Delay(1)]))); // changed meanwhile
+        assert_eq!(steps(&s), 1);
+        // changed while it loads: that it isn't read is said, and it stays an edit
+        s.observe(&with(None));
+        s.edit(|e| e.insert(0, Step::Delay(5)));
+        assert!(s.view().unread && s.view().dirty);
+    }
+
+    #[test]
+    fn a_macro_changed_back_by_hand_is_no_edit() {
+        let mut s = state_with(kind());
+        let dirty = |s: &MacroState| s.view().dirty;
+        s.open("d", "macros", 0);
+        s.edit(|e| e.insert(2, Step::Delay(5)));
+        assert!(dirty(&s));
+        s.edit(|e| e.remove(2));
+        assert!(!dirty(&s));
+        s.edit(|e| e.set_repeat(2));
+        assert!(dirty(&s));
+        s.edit(|e| e.set_repeat(1));
+        assert!(!dirty(&s));
+        // a refused save that left other steps on the device: the old ones are an edit now
+        s.edit(|e| e.insert(2, Step::Delay(5)));
+        s.editor.as_mut().unwrap().saving = Some(7);
+        let mut other = kind();
+        if let Kind::Macros { macros, .. } = &mut other {
+            macros[0].steps = Some(vec![Step::Delay(1)]);
+        }
+        s.observe(&reply(7, Status::Error("cut off".into()), other));
+        s.edit(|e| e.remove(2));
+        assert!(dirty(&s));
+        // nor is an empty macro what a slot that isn't read holds
+        s.discard();
+        s.open("d", "macros", 1);
+        s.edit(|e| e.insert(0, Step::Delay(5)));
+        s.edit(|e| e.remove(0));
+        assert!(s.view().unread && dirty(&s));
+    }
+
+    /// The mouse shows a macro that a save left incomplete as an empty one: saving it empty is a
+    /// repair, so that stays an edit (#1169).
+    #[test]
+    fn an_empty_macro_stays_an_edit_after_a_failed_save() {
+        let mut k = kind();
+        if let Kind::Macros { macros, .. } = &mut k {
+            macros[1].steps = Some(vec![]);
+        }
+        let mut s = state_with(k.clone());
+        s.open("d", "macros", 1);
+        // saves one step, takes it out again after the reply, and says whether that's an edit
+        let mut emptied = |status: Status| {
+            s.edit(|e| e.insert(0, Step::Delay(5)));
+            s.editor.as_mut().unwrap().saving = Some(7);
+            s.observe(&reply(7, status, k.clone()));
+            s.edit(|e| e.insert(0, Step::Delay(5)));
+            s.edit(|e| e.steps.clear());
+            let dirty = s.view().dirty;
+            assert!(s.save_value().is_some());
+            s.discard();
+            dirty
+        };
+        assert!(
+            !emptied(Status::Refused("no".into())),
+            "nothing was written"
+        );
+        for failed in [
+            Status::Error("cut off".into()),
+            Status::PermissionDenied("no".into()),
+            Status::Disconnected,
+        ] {
+            assert!(emptied(failed));
+            // still so after Discard, and a refusal repairs nothing
+            assert!(emptied(Status::Refused("no".into())));
+            assert!(!emptied(Status::Ok), "saved since");
+        }
+    }
+
+    #[test]
+    fn a_recording_keeps_its_keys_from_the_app_until_they_are_released() {
+        use slint::winit_030::winit::keyboard::KeyCode::{AudioVolumeUp, Enter, KeyA, KeyB, Space};
+        let mut s = state_with(kind());
+        s.open("d", "macros", 0);
+        let key = |s: &mut MacroState, code, down, repeat| {
+            s.key(PhysicalKey::Code(code), down, repeat, Instant::now())
+        };
+        assert!(!key(&mut s, Enter, true, false), "nothing records");
+        s.record(false);
+        // an update doesn't replace the editor, and nothing else edits or saves the steps
+        s.observe(&reply(1, Status::Ok, kind()));
+        s.discard();
+        assert!(s.view().recording && !s.view().dirty);
+        assert!(s.editable().is_none() && s.save_value().is_none());
+        // the Enter that pressed "Record keys", held a little long, doesn't press it again
+        assert!(key(&mut s, Enter, true, true));
+        assert!(!key(&mut s, Enter, false, false), "the app saw its press");
+        // a key no step can hold
+        assert!(key(&mut s, AudioVolumeUp, true, false));
+        assert!(key(&mut s, KeyA, true, false));
+        assert!(s.stop(""));
+        assert!(!s.stop(""), "ended already");
+        let steps = |s: &MacroState| s.editor.as_ref().unwrap().steps.clone();
+        assert_eq!(
+            steps(&s)[2..],
+            steps(&s)[..2],
+            "A goes down and up after the A there"
+        );
+        assert!(s.view().dirty && s.view().record_note.ends_with("2 steps were added."));
+        // still down: the app hears of A's next press only
+        assert!(key(&mut s, KeyA, true, true) && key(&mut s, KeyA, false, false));
+        assert!(!key(&mut s, KeyA, true, false));
+        // one more step and its release would be 28 bytes of 24
+        s.record(false);
+        assert!(key(&mut s, KeyB, true, false));
+        assert!(!s.view().recording && steps(&s).len() == 4);
+        assert!(s.view().record_note.contains("the macro is full"));
+        assert!(s.view().dirty, "the edits from before");
+        // typed straight on, Space doesn't press "Record keys" again, nor does a held Enter
+        let note = s.view().record_note;
+        let end = s.quiet.unwrap();
+        let mut at = |code, down, repeat, ms| {
+            let at = end + Duration::from_millis(ms);
+            s.key(PhysicalKey::Code(code), down, repeat, at)
+        };
+        assert!(at(Space, true, false, 900) && at(Enter, true, true, 1000));
+        assert!(at(Space, false, false, 1100) && !at(Enter, false, false, 1200));
+        assert!(at(Space, true, false, 1900) && at(Space, false, false, 3500));
+        assert!(!at(Space, true, false, 3600), "a new press, later");
+        assert_eq!(s.view().record_note, note);
+        // the user's own stop keeps nothing back
+        s.record(false);
+        s.stop("");
+        assert!(!key(&mut s, Enter, true, false));
+    }
+
+    #[test]
+    fn a_recording_ends_with_the_device_or_the_keyboard() {
+        let mut s = state_with(kind());
+        s.open("d", "macros", 0);
+        s.record(true);
+        s.observe(&reply(1, Status::Refused("no".into()), kind()));
+        s.observe(&reply(1, Status::Error("an earlier change".into()), kind()));
+        assert!(s.view().recording, "the device is there");
+        s.observe(&reply(2, Status::Disconnected, kind()));
+        assert!(!s.view().recording && !s.view().dirty);
+        assert!(s.view().record_note.contains("doesn't answer"));
+        s.record(true);
+        assert!(s.unfocused() && !s.view().recording);
+        assert!(s.view().record_note.contains("Nothing was added"));
+        assert!(!s.unfocused(), "nothing to end");
+        s.observe(&reply(3, Status::Ok, kind()));
+        assert!(s.view().record_note.contains("lost the keyboard"));
+        s.open("d", "macros", 0);
+        assert_eq!(s.view().record_note, "");
     }
 
     /// From the #141 review: a device that can't encode a step (the AK820's moves past

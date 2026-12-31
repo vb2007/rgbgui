@@ -76,8 +76,7 @@ pub fn run(device: &mut dyn Device, plan: &ScenePlan) -> Result<(), (usize, io::
 /// The scenes `rgbgui --scene` accepts (#143), for messages.
 pub const FORMS: &str = "off, white, rainbow, static:RRGGBB, two:RRGGBB,RRGGBB";
 /// What a saved scene's name may be, for messages.
-pub const NAME_RULE: &str =
-    "a saved scene's name (1–24 lower-case letters, digits or dashes, starting with a letter)";
+pub const NAME_RULE: &str = "a saved scene's name (1–24 lower-case letters from a to z, digits or dashes, starting with a letter)";
 
 /// Parses a `--scene` argument. It also reads the running instance's socket and the saved
 /// scenes, so only these exact forms pass: `off`, `white`, `rainbow`, `static:` and 6 hex
@@ -125,6 +124,10 @@ pub const MAX_SAVED: usize = 20;
 /// At most this many saved scenes in the tray menu; the rest are on the page.
 pub const TRAY_SAVED: usize = 10;
 
+/// What a saved scene's name has to be, in words (see `valid_name`).
+pub const NAME_SHAPE: &str =
+    "1–24 lower-case letters (a to z), digits or dashes, starting with a letter";
+
 /// Whether `name` may name a saved scene: 1–24 characters from `a-z`, `0-9` and `-`,
 /// starting with a letter, and not a scene of its own (`off`, `white`, `rainbow`). So a name
 /// is a safe settings key, socket word and shell argument, and never reads as a scene.
@@ -134,9 +137,7 @@ pub fn valid_name(name: &str) -> Result<(), String> {
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
     let starts = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase());
     if !(1..=24).contains(&name.len()) || !ok_chars || !starts {
-        return Err(format!(
-            "{name:?} isn't a scene name: 1–24 lower-case letters, digits or dashes, starting with a letter"
-        ));
+        return Err(format!("{name:?} isn't a scene name: {NAME_SHAPE}"));
     }
     if parse(name).is_ok() {
         return Err(format!("{name:?} is a built-in scene"));
@@ -168,9 +169,9 @@ pub fn saved_from(section: &BTreeMap<String, String>) -> (Vec<(String, Scene)>, 
     let (mut saved, mut unused) = (Vec::new(), Vec::new());
     for (name, text) in section {
         match valid_name(name).and_then(|()| parse(text).map_err(|e| format!("{name:?}: {e}"))) {
-            Ok(_) if saved.len() == MAX_SAVED => {
-                unused.push(format!("{name:?} is over the limit of {MAX_SAVED} scenes"))
-            }
+            Ok(_) if saved.len() == MAX_SAVED => unused.push(format!(
+                "{name:?} is over the limit of {MAX_SAVED} scenes: delete another one first"
+            )),
             Ok(scene) => saved.push((name.clone(), scene)),
             Err(e) => unused.push(e),
         }
@@ -238,9 +239,20 @@ pub fn store_saved(
     };
     let known = page.iter().find(|(n, _)| n == name).map(|(_, s)| *s);
     let now = section.remove(name);
-    if now.is_some_and(|text| parse(&text).map_or(true, |s| known != Some(s))) {
+    let why = match now.map(|text| parse(&text)) {
+        Some(Err(_)) => Some(format!(
+            "has a line {name:?} that RGB GUI can't use. Correct or remove it there and restart RGB GUI"
+        )),
+        Some(Ok(s)) if known != Some(s) => Some(format!(
+            "has another scene {name:?} than this page. Restart RGB GUI to see it"
+        )),
+        _ => None,
+    };
+    if let Some(why) = why {
+        // another name helps a save, not a delete
+        let or = scene.map_or("", |_| ", or use another name");
         return Err(io::Error::other(format!(
-            "Nothing was changed: {SCENES} has another scene {name:?} than this page. Restart RGB GUI to see it, or use another name."
+            "Nothing was changed: {SCENES} {why}{or}."
         )));
     }
     for (other, text) in saved_to(page).into_iter().filter(|(n, _)| n != name) {
@@ -258,22 +270,14 @@ pub fn saved_to(saved: &[(String, Scene)]) -> BTreeMap<String, String> {
     saved.iter().map(|(n, s)| (n.clone(), to_text(s))).collect()
 }
 
-/// Saves `scene` as `name` (replacing a scene of that name), keeping the list in name order.
-/// Refused for an invalid name, or a new name once `MAX_SAVED` scenes exist.
-pub fn save_named(
-    saved: &mut Vec<(String, Scene)>,
-    name: &str,
-    scene: Scene,
-) -> Result<(), String> {
+/// Whether a scene can be saved as `name` beside `saved`: not with an invalid name, or a new one
+/// once `MAX_SAVED` scenes exist.
+pub fn can_save(saved: &[(String, Scene)], name: &str) -> Result<(), String> {
     valid_name(name)?;
-    match saved.binary_search_by(|(n, _)| n.as_str().cmp(name)) {
-        Ok(i) => saved[i].1 = scene,
-        Err(_) if saved.len() >= MAX_SAVED => {
-            return Err(format!(
-                "{MAX_SAVED} scenes are saved already: delete one first"
-            ));
-        }
-        Err(i) => saved.insert(i, (name.to_string(), scene)),
+    if saved.len() >= MAX_SAVED && !saved.iter().any(|(n, _)| n == name) {
+        return Err(format!(
+            "{MAX_SAVED} scenes are saved already: delete one first"
+        ));
     }
     Ok(())
 }
@@ -471,7 +475,8 @@ mod tests {
         let names: Vec<&str> = list.iter().map(|s| s.0.as_str()).collect();
         assert_eq!(names, ["by-hand", "day", "newer"]);
         let e = save(&mut list.clone(), "later").unwrap_err().to_string();
-        assert!(e.contains("\"later\""), "{e}");
+        assert!(e.contains("a line \"later\" that RGB GUI can't use"), "{e}");
+        assert!(e.ends_with(", or use another name."), "{e}");
         for file in [&path, &bak] {
             let text = std::fs::read_to_string(file).unwrap();
             for line in stray.lines() {
@@ -487,7 +492,7 @@ mod tests {
         let mut list = load_saved();
         let told = crate::config::notices();
         assert!(
-            told.contains("\"s20\" is over the limit of 20 scenes"),
+            told.contains("\"s20\" is over the limit of 20 scenes: delete another one first"),
             "{told}"
         );
         assert!(
@@ -509,9 +514,10 @@ mod tests {
         write("day=static:00ff00\nevening=static:112233\n");
         for name in ["day", "evening"] {
             let e = save(&mut list.clone(), name).unwrap_err().to_string();
-            assert!(e.contains(name), "{e}");
+            assert!(e.contains(&format!("another scene {name:?}")), "{e}");
         }
-        assert!(store_saved(&list, "day", None).is_err(), "a delete");
+        let e = store_saved(&list, "day", None).unwrap_err().to_string();
+        assert!(e.ends_with("Restart RGB GUI to see it."), "a delete: {e}");
         let same = store_saved(&list, "day", Some(Scene::Rainbow));
         assert!(same.is_err(), "saved again as the page has it");
         for name in ["new", "newer"] {
@@ -577,20 +583,16 @@ mod tests {
     }
 
     #[test]
-    fn save_named_replaces_inserts_in_order_and_refuses_past_the_cap() {
-        let mut saved = Vec::new();
-        save_named(&mut saved, "night", Scene::Off).unwrap();
-        save_named(&mut saved, "day", Scene::Rainbow).unwrap();
-        save_named(&mut saved, "night", Scene::Static([1, 1, 1])).unwrap();
-        let names: Vec<&str> = saved.iter().map(|s| s.0.as_str()).collect();
-        assert_eq!(names, ["day", "night"]);
-        assert_eq!(saved[1].1, Scene::Static([1, 1, 1]));
-        assert!(save_named(&mut saved, "Off", Scene::Off).is_err());
-        for i in saved.len()..MAX_SAVED {
-            save_named(&mut saved, &format!("s{i:02}"), Scene::Off).unwrap();
-        }
-        assert!(save_named(&mut saved, "one-more", Scene::Off).is_err());
-        assert!(save_named(&mut saved, "day", Scene::Off).is_ok()); // replacing is fine at the cap
+    fn at_the_limit_only_a_known_name_can_be_saved() {
+        let mut saved: Vec<_> = (1..MAX_SAVED)
+            .map(|i| (format!("s{i:02}"), Scene::Off))
+            .collect();
+        assert_eq!(can_save(&saved, "one-more"), Ok(()));
+        assert!(can_save(&saved, "Off").is_err(), "not a name");
+        saved.push(("day".into(), Scene::Rainbow));
+        let e = can_save(&saved, "one-more").unwrap_err();
+        assert!(e.contains("delete one first"), "{e}");
+        assert_eq!(can_save(&saved, "day"), Ok(()));
     }
 
     #[test]

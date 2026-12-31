@@ -17,7 +17,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -331,6 +331,15 @@ impl Tools {
         self.dir.join("g733-sound.log")
     }
 
+    /// `NotConnected` while PipeWire doesn't answer: the child would only fail.
+    /// shortcut: the filter asks every 2 s for as long as PipeWire is away, wait longer each time
+    /// if that ever costs anything.
+    fn pipewire_answers(&self) -> io::Result<()> {
+        let dump = (self.run)("pw-dump", &[]);
+        dump.map(drop)
+            .map_err(|e| io::Error::new(io::ErrorKind::NotConnected, e))
+    }
+
     /// Writes the child's configuration and returns its command.
     fn command(&self, eq: &Eq) -> io::Result<Command> {
         match fs::DirBuilder::new().mode(0o700).create(&self.dir) {
@@ -445,6 +454,8 @@ struct Checker {
     filter: Filter,
     status: Arc<Mutex<Status>>,
     busy: Arc<AtomicBool>,
+    /// The last process whose node was there.
+    known: Arc<AtomicU32>,
 }
 
 impl Checker {
@@ -455,10 +466,13 @@ impl Checker {
 
     /// Whether the filter works, and a new one in its place if it doesn't:
     /// - its main thread has to take the parameters (a hung one never answers `pw-cli`);
-    /// - its node has to exist (after a PipeWire restart the old process lives on, useless);
+    /// - its node has to exist (after a PipeWire restart the old process lives on, useless, which
+    ///   isn't its fault);
     /// - its sound thread has to use some CPU while sound plays (a hung one uses none).
     fn check(&self) -> Option<Status> {
-        let pid = self.filter.pid()?;
+        let Some(pid) = self.filter.pid() else {
+            return self.filter.away().then_some(Status::NoPipeWire);
+        };
         if let Err(e) = self.send_params()
             && e.kind() == io::ErrorKind::TimedOut
         {
@@ -477,9 +491,13 @@ impl Checker {
                 return Some(Status::NoPipeWire);
             };
             if !look.found {
-                self.filter.replace(pid, "PipeWire no longer knows it");
+                match self.known.load(Ordering::Relaxed) == pid {
+                    true => self.filter.renew(pid),
+                    false => self.filter.replace(pid, "PipeWire doesn't know it"),
+                }
                 return Some(Status::Starting);
             }
+            self.known.store(pid, Ordering::Relaxed);
             let before = sound_time(pid);
             if look.running {
                 // longer than PipeWire's longest cycle (8192 samples)
@@ -513,7 +531,8 @@ impl Checker {
                 {
                     me.filter.tell();
                 }
-                let settled = !matches!(status, None | Some(Status::Starting));
+                let settled =
+                    me.filter.pid().is_some() && !matches!(status, None | Some(Status::Starting));
                 if settled || !me.filter.running() {
                     break;
                 }
@@ -543,6 +562,7 @@ impl Sound {
                 filter: Filter::default(),
                 status: Arc::new(Mutex::new(Status::Starting)),
                 busy: Arc::default(),
+                known: Arc::default(),
             },
             missing: None,
             checked: None,
@@ -559,7 +579,11 @@ impl Sound {
         *self.checker.status.lock().unwrap() = Status::Starting;
         self.checked = Some(Instant::now());
         self.checker.filter.start(
-            move || tools.command(&eq.lock().unwrap()),
+            move || {
+                // before the lock, which the page needs too: a hung PipeWire takes 2 s
+                tools.pipewire_answers()?;
+                tools.command(&eq.lock().unwrap())
+            },
             move || first_error(&fs::read_to_string(&log).ok()?),
         )?;
         self.checker.spawn(SETTLE);
@@ -596,9 +620,9 @@ pub fn page(eq: &Eq, status: Status, error: Option<&str>, missing: Option<&str>)
         Control::new("status", "Status", Kind::Readout(text)),
         Control::new("equalizer", "Equalizer", Kind::Toggle(Some(eq.on)))
             .help(
-                "Makes everything up to 10 dB quieter, so that nothing distorts. If you turned the \
-                 volume up, turn it down before you switch this off. Works while RGB GUI runs, \
-                 also in the tray.",
+                "Turns on the preset and the bass boost below. Makes everything up to 10 dB quieter, \
+                 so that nothing distorts. If you turned the volume up, turn it down before you \
+                 switch this off. Works while RGB GUI runs, also in the tray.",
             )
             .unavailable(missing),
         Control::new(
@@ -609,7 +633,7 @@ pub fn page(eq: &Eq, status: Status, error: Option<&str>, missing: Option<&str>)
                 index: Some(eq.preset),
             },
         )
-        .help("Warm softens the treble, Bright lifts it, and Voice brings speech forward.")
+        .help("Warm softens the treble, Bright lifts it, and Voice brings speech forward and lowers the bass.")
         .unavailable(missing),
         Control::new(
             "bass",
@@ -652,7 +676,8 @@ impl Device for Sound {
     }
 
     fn controls(&mut self) -> io::Result<Vec<Control>> {
-        if self.missing.is_none() {
+        // what was missing may be installed by now
+        if self.missing != Some(None) {
             self.missing = Some(self.checker.tools.missing());
         }
         if self.eq().on && self.missing == Some(None) {
@@ -695,7 +720,16 @@ impl Device for Sound {
                 Ok(())
             }
         };
-        config::save_in(config::SOUND, ID, &eq.settings())?;
+        match config::save_in(config::SOUND, ID, &eq.settings()) {
+            Ok(()) => config::dismiss_unsaved(ID),
+            // the change itself worked, or `done` says why not
+            Err(e) => config::note_unsaved(
+                ID,
+                format!(
+                    "Your latest equalizer changes work until RGB GUI closes, but aren't kept: {e}"
+                ),
+            ),
+        }
         done
     }
 
@@ -720,6 +754,9 @@ mod sandbox;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Held by the tests that save an equalizer: they share one file.
+    static FILE: Mutex<()> = Mutex::new(());
 
     fn eq(preset: usize, bass: f32) -> Eq {
         Eq {
@@ -877,7 +914,31 @@ mod tests {
     }
 
     #[test]
+    fn what_was_missing_is_asked_again_until_it_is_there() {
+        let answers = Arc::new(AtomicBool::new(false));
+        let installed = answers.clone();
+        let mut sound = Sound::new(
+            Eq::default(),
+            tools(move |_| match installed.load(Ordering::Relaxed) {
+                true => Ok("Linked with libwireplumber 0.5.21".into()),
+                false => Err(io::ErrorKind::NotFound.into()),
+            }),
+        );
+        let mut greyed = || {
+            let page = sound.controls().unwrap();
+            page[1..].iter().filter(|c| c.unavailable.is_some()).count()
+        };
+        assert_eq!(greyed(), 3);
+        answers.store(true, Ordering::Relaxed);
+        assert_eq!(greyed(), 0);
+        // once all is there, that stays: a check of the running filter finds what goes wrong later
+        answers.store(false, Ordering::Relaxed);
+        assert_eq!(greyed(), 0);
+    }
+
+    #[test]
     fn a_start_that_fails_says_so_and_off_clears_it() {
+        let _file = FILE.lock().unwrap_or_else(|e| e.into_inner());
         let version = "Linked with libwireplumber 0.5.21";
         let mut sound = Sound::new(Eq::default(), tools(move |_| Ok(version.into())));
         sound.controls().unwrap();
@@ -901,6 +962,19 @@ mod tests {
         sound.set("equalizer", &Value::Bool(false)).unwrap();
         assert_eq!(status(&mut sound), "Off: the headset plays as usual");
         assert_eq!(config::load_in(config::SOUND, ID)["equalizer"], "off");
+
+        // #831: a save that fails is told in a notice, not as the device's error
+        let told = || config::notices().contains("latest equalizer changes");
+        let file = config::file_path(config::SOUND).unwrap();
+        assert!(file.starts_with(std::env::temp_dir()), "{file:?}");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap(); // can't be read or replaced
+        sound.set("bass", &Value::Number(2.0)).unwrap();
+        assert!(told(), "{}", config::notices());
+        std::fs::remove_dir(&file).unwrap();
+        sound.set("bass", &Value::Number(3.0)).unwrap();
+        assert!(!told(), "{}", config::notices());
+        assert_eq!(config::load_in(config::SOUND, ID)["bass"], "3");
     }
 
     const FILTER: &str = r#"{"id":1,"type":"PipeWire:Interface:Node","info":{"state":"idle","props":{"node.name":"rgbgui_g733_eq"}}},{"id":2,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"rgbgui_g733_eq_out"}}}"#;
@@ -931,6 +1005,79 @@ mod tests {
         let replaced = checker.filter.pid() != pid;
         checker.filter.stop();
         (status, replaced)
+    }
+
+    /// #706: a node that was there and is gone means that PipeWire restarted.
+    #[test]
+    fn a_pipewire_restart_isnt_a_failure() {
+        let nodes = Arc::new(Mutex::new(FILTER));
+        let shown = nodes.clone();
+        let tools = tools(move |_| Ok(format!("[{}]", shown.lock().unwrap())));
+        let checker = Sound::new(eq(0, 0.0), tools).checker.clone();
+        let command = || {
+            let mut c = Command::new("sleep");
+            c.arg("60");
+            Ok(c)
+        };
+        checker.filter.start(command, || None).unwrap();
+        let running = |old| {
+            while checker.filter.pid().is_none_or(|p| Some(p) == old) {
+                assert_eq!(checker.filter.error(), None);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            checker.filter.pid()
+        };
+        let mut pid = running(None);
+        for _ in 0..TRIES {
+            *nodes.lock().unwrap() = FILTER;
+            assert_eq!(checker.check(), Some(Status::Waiting));
+            *nodes.lock().unwrap() = HEADSET;
+            assert_eq!(checker.check(), Some(Status::Starting));
+            pid = running(pid);
+        }
+        checker.filter.stop();
+    }
+
+    #[test]
+    fn a_start_waits_for_pipewire_and_the_page_doesnt() {
+        let _file = FILE.lock().unwrap_or_else(|e| e.into_inner());
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !done() {
+                assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        // pw-dump hangs until the gate is dropped
+        let (gate, closed) = std::sync::mpsc::channel::<()>();
+        let (closed, asked) = (Mutex::new(closed), Arc::new(AtomicBool::new(false)));
+        let asks = asked.clone();
+        let mut sound = Sound::new(
+            eq(0, 0.0),
+            tools(move |_| {
+                asks.store(true, Ordering::Relaxed);
+                let _ = closed.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                Err(io::ErrorKind::TimedOut.into())
+            }),
+        );
+        sound.missing = Some(None); // the versions aren't asked for
+        sound.controls().unwrap();
+        until("asked", &|| asked.load(Ordering::Relaxed));
+        let start = Instant::now();
+        sound.controls().unwrap();
+        sound.set("bass", &Value::Number(1.0)).unwrap();
+        // half of what pw-dump takes; a slow disk's save fits
+        assert!(start.elapsed() < Duration::from_secs(5), "the page waited");
+        drop(gate);
+        // off and on meanwhile
+        sound.set("equalizer", &Value::Bool(false)).unwrap();
+        sound.set("equalizer", &Value::Bool(true)).unwrap();
+        let sound = &sound;
+        until("the page says so", &|| {
+            let filter = &sound.checker.filter;
+            let said = Kind::Readout("PipeWire doesn't answer; trying again".into());
+            filter.running() && filter.away() && sound.page()[0].kind == said
+        });
     }
 
     #[test]

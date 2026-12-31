@@ -43,6 +43,8 @@ These rules apply to every agent and every task, with no exceptions.
    If the work needs several PRs, or a live check stays open after the merge, give each PR its own sub-issue (section 1).
    The `linked-issue` check fails without one, and `main` accepts only PRs that pass it and CI.
    Assign it to `vb2007` and give it at least one label, usually the issue's label. Add more labels if they fit.
+   If users won't notice the change (CI, tests, agent instructions, version bumps), add `internal` too: it keeps the PR out of the release notes.
+   The issue still needs its template's label, because `internal` alone fails the `linked-issue` check.
    Don't merge it yourself.
 
 ### 1. Create the issue from a template
@@ -150,6 +152,14 @@ gh pr view --json closingIssuesReferences   # check that the issue is linked
 ```
 
 `.github/pull_request_template.md` has the same `Closes #` line.
+
+### 5. Release from a branch
+
+The Release workflow runs on `main`, or on a branch named `release-*`, such as `release-1.3`.
+Use such a branch when a version waits for its last tests and `main` has to move on.
+Changes reach it through PRs too, with the release branch as their base.
+GitHub runs the branch's own `release.yml`.
+After the release, a PR brings the branch back into `main`.
 
 ## Build and Run
 

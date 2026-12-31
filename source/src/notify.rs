@@ -8,7 +8,11 @@
 use crate::model::{Control, Kind};
 use crate::worker::{DeviceState, Status};
 use std::collections::HashMap;
+use std::io::ErrorKind;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
+use zbus::blocking::{Connection, connection::Builder};
+use zbus::zvariant::Value;
 
 /// Percent below which a device counts as low.
 pub const LOW: u8 = 15;
@@ -51,6 +55,8 @@ pub fn battery(controls: &[Control]) -> Option<Battery> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notification {
+    /// A name from the freedesktop icon naming specification.
+    pub icon: &'static str,
     pub summary: String,
     pub body: String,
 }
@@ -87,6 +93,7 @@ impl BatteryWatch {
                     // per cycle (low, then charging) where it used to get one; rare, and fine.
                     if w.notified {
                         out.push(Notification {
+                            icon: "battery",
                             summary: format!("{}: charging", d.name),
                             body: match b.percent {
                                 Some(p) => format!("Charging from {p} %."),
@@ -102,6 +109,7 @@ impl BatteryWatch {
                     if !w.notified && now.duration_since(since) >= HOLD {
                         w.notified = true;
                         out.push(Notification {
+                            icon: "battery-low",
                             summary: format!("{}: battery low", d.name),
                             body: format!("{p} % left. Charge it soon."),
                         });
@@ -138,11 +146,33 @@ pub fn show(n: &Notification) {
 /// How long to wait for the notification daemon before giving up.
 const TIMEOUT: Duration = Duration::from_secs(3);
 
+/// The connection every notification goes out on, kept until the app ends: GNOME takes back what
+/// an app shows once its sender leaves the bus (#979).
+static BUS: Mutex<Option<Connection>> = Mutex::new(None);
+
 fn show_dbus(n: &Notification) -> zbus::Result<()> {
-    let conn = zbus::blocking::connection::Builder::session()?
-        .method_timeout(TIMEOUT)
-        .build()?;
-    let hints: HashMap<&str, zbus::zvariant::Value> = HashMap::new();
+    show_on(&BUS, Builder::session, n)
+}
+
+fn show_on(
+    kept: &Mutex<Option<Connection>>,
+    bus: impl Fn() -> zbus::Result<Builder<'static>>,
+    n: &Notification,
+) -> zbus::Result<()> {
+    let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(conn) = &*kept {
+        match notify(conn, n) {
+            // the bus is gone; a restarted one needs a new connection
+            Err(zbus::Error::InputOutput(e)) if e.kind() != ErrorKind::TimedOut => {}
+            sent => return sent,
+        }
+    }
+    notify(kept.insert(bus()?.method_timeout(TIMEOUT).build()?), n)
+}
+
+fn notify(conn: &Connection, n: &Notification) -> zbus::Result<()> {
+    // whose it is: its icon and settings, and what a click opens on GNOME
+    let hints = HashMap::from([("desktop-entry", Value::from("io.github.vb2007.rgbgui"))]);
     conn.call_method(
         Some("org.freedesktop.Notifications"),
         "/org/freedesktop/Notifications",
@@ -151,7 +181,7 @@ fn show_dbus(n: &Notification) -> zbus::Result<()> {
         &(
             "RGB GUI",
             0u32,
-            "battery-low",
+            n.icon,
             &n.summary,
             &n.body,
             Vec::<&str>::new(),
@@ -166,6 +196,8 @@ fn show_dbus(n: &Notification) -> zbus::Result<()> {
 mod tests {
     use super::*;
     use crate::model::{Control, DeviceKind};
+    use crate::resume::tests::Bus;
+    use std::sync::mpsc;
 
     fn device(id: &str, readout: Option<&str>) -> DeviceState {
         DeviceState {
@@ -173,6 +205,7 @@ mod tests {
             name: format!("Device {id}"),
             kind: DeviceKind::Headset,
             status: Status::Ok,
+            unsent: false,
             unsaved: None,
             controls: readout
                 .map(|t| vec![Control::new("battery", "Battery", Kind::Readout(t.into()))])
@@ -351,6 +384,7 @@ mod tests {
         assert_eq!(
             at(120, "11% (estimate, 3600 mV), charging"),
             [Notification {
+                icon: "battery",
                 summary: "Device a: charging".into(),
                 body: "Charging from 11 %.".into()
             }]
@@ -383,6 +417,7 @@ mod tests {
         ] {
             let stale = DeviceState {
                 status,
+                unsent: false,
                 ..low.clone()
             };
             let n = w.check(&[stale], start + Duration::from_secs(s));
@@ -406,6 +441,7 @@ mod tests {
         assert_eq!(
             n,
             [Notification {
+                icon: "battery-low",
                 summary: "Device a: battery low".into(),
                 body: "10 % left. Charge it soon.".into()
             }]
@@ -418,6 +454,76 @@ mod tests {
         assert_eq!(n[0].summary, "Device b: battery low");
     }
 
+    /// Tells the sender and the desktop entry of each notification.
+    struct Desktop(mpsc::Sender<(String, String)>);
+
+    #[zbus::interface(name = "org.freedesktop.Notifications")]
+    impl Desktop {
+        #[allow(clippy::too_many_arguments)] // the specification's
+        fn notify(
+            &self,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            _app: &str,
+            _replaces: u32,
+            _icon: &str,
+            _summary: &str,
+            _body: &str,
+            _actions: Vec<String>,
+            hints: HashMap<String, zbus::zvariant::OwnedValue>,
+            _expires: i32,
+        ) -> u32 {
+            let entry = hints["desktop-entry"].downcast_ref::<&str>().unwrap();
+            let sender = header.sender().unwrap().to_string();
+            self.0.send((sender, entry.into())).unwrap();
+            1
+        }
+    }
+
+    /// #979: GNOME takes a notification back once its sender leaves the bus.
+    #[test]
+    fn the_sender_stays_on_the_bus_and_a_new_bus_gets_a_new_one() {
+        let (tx, rx) = mpsc::channel();
+        let desktop = |bus: &Bus| {
+            let c = bus.connect();
+            c.object_server()
+                .at("/org/freedesktop/Notifications", Desktop(tx.clone()))
+                .unwrap();
+            c.request_name("org.freedesktop.Notifications").unwrap();
+            c
+        };
+        let kept = Mutex::new(None);
+        let n = Notification {
+            icon: "battery-low",
+            summary: "Device a: battery low".into(),
+            body: "10 % left. Charge it soon.".into(),
+        };
+        let show = |bus: &Bus| {
+            let address = bus.address.clone();
+            show_on(&kept, || Builder::address(address.as_str()), &n)
+        };
+        let Some(bus) = Bus::start("notify") else {
+            eprintln!("skipped: needs dbus-daemon, and an account for this user");
+            return;
+        };
+        let c = desktop(&bus);
+        show(&bus).unwrap();
+        let (sender, entry) = rx.recv().unwrap();
+        assert_eq!(entry, "io.github.vb2007.rgbgui");
+        show(&bus).unwrap();
+        assert_eq!(rx.recv().unwrap().0, sender, "the same connection");
+        let dbus = zbus::blocking::fdo::DBusProxy::new(&c).unwrap();
+        let there = |s: &str| dbus.name_has_owner(s.try_into().unwrap()).unwrap();
+        assert!(there(&sender), "it hasn't left");
+        drop(dbus);
+        drop(bus);
+        let bus = Bus::start("notify-2").unwrap();
+        assert!(show(&bus).is_err(), "nobody shows notifications there yet");
+        let _c = desktop(&bus);
+        show(&bus).unwrap();
+        rx.recv().unwrap();
+        assert!(rx.try_recv().is_err(), "once each");
+    }
+
     /// Shows one real notification through the same path as the app. Opt-in, so a blanket
     /// `--ignored` run doesn't pop one up:
     /// `RGBGUI_LIVE_WRITE=notify::tests::live_notification cargo test notify::tests::live_notification -- --ignored --exact`
@@ -428,6 +534,7 @@ mod tests {
             return;
         }
         let n = Notification {
+            icon: "battery-low",
             summary: "RGB GUI: battery low".into(),
             body: "A test notification (#83). 12 % left. Charge it soon.".into(),
         };

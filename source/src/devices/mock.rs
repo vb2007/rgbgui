@@ -73,9 +73,14 @@ struct Mock {
     /// When the last picture upload went out: like the AK820, the screen takes no other for a
     /// while (`COOLDOWN`), and its control reads as disabled meanwhile.
     uploaded: Option<std::time::Instant>,
+    /// An animation upload in progress: when it began and its frames. It runs in idle time,
+    /// `ANIMATION_FRAME` a frame.
+    animation: Option<(std::time::Instant, usize)>,
     /// Changed since "Save to device", see `Device::unsaved`.
     unsaved: bool,
 }
+
+const ANIMATION_FRAME: std::time::Duration = std::time::Duration::from_secs(1);
 
 const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -88,7 +93,16 @@ impl Mock {
             state,
             denied: false,
             uploaded: None,
+            animation: None,
             unsaved: false,
+        }
+    }
+
+    fn animation_note(&mut self, text: String) {
+        for c in &mut self.state {
+            if let Kind::Animation { note, .. } = &mut c.kind {
+                *note = text.clone();
+            }
         }
     }
 
@@ -131,9 +145,21 @@ impl Device for Mock {
         let mut controls: Vec<Control> = self.state.iter().filter(shown).cloned().collect();
         for c in controls
             .iter_mut()
-            .filter(|c| matches!(c.kind, Kind::Picture { .. }))
+            .filter(|c| matches!(c.kind, Kind::Picture { .. } | Kind::Animation { .. }))
         {
             c.enabled = !cooling;
+        }
+        for c in &mut controls {
+            if let Kind::Animation { progress, .. } = &mut c.kind {
+                *progress = self.animation.map(|(start, frames)| {
+                    let all = ANIMATION_FRAME * frames as u32;
+                    (
+                        start.elapsed().min(all).as_millis() as usize,
+                        all.as_millis() as usize,
+                        frames,
+                    )
+                });
+            }
         }
         Ok(controls)
     }
@@ -185,6 +211,20 @@ impl Device for Mock {
             ));
         }
         apply(&mut self.state, control, value)?;
+        if control == "animation" {
+            let note = match value {
+                Value::Animation(frames, _) => {
+                    self.animation = Some((std::time::Instant::now(), frames.len()));
+                    String::new()
+                }
+                _ if self.animation.take().is_some() => {
+                    "Upload stopped. The animation on the keyboard is incomplete. Upload again to replace it.".into()
+                }
+                _ => return Ok(()),
+            };
+            self.animation_note(note);
+            return Ok(());
+        }
         // as on the G502, whose lighting doesn't count, and the AK820's key colours
         self.unsaved = match (self.id, control, value) {
             (_, "save", _) => false,
@@ -192,6 +232,10 @@ impl Device for Mock {
             ("mock:keyboard", _, Value::LedColor(..)) => true,
             _ => self.unsaved,
         };
+        let status = if self.unsaved { UNSAVED } else { SAVED };
+        for c in self.state.iter_mut().filter(|c| c.id == "status") {
+            c.kind = Kind::Readout(status.into());
+        }
         // Count presses in a readout, so tests can see that no press was lost.
         if *value == Value::Trigger {
             // as slow as a real save to flash, so later commands queue up behind it
@@ -203,6 +247,20 @@ impl Device for Mock {
             }
         }
         Ok(())
+    }
+
+    fn background(&mut self, _: std::time::Duration, stop: &dyn Fn() -> bool) -> io::Result<bool> {
+        let Some((start, frames)) = self.animation else {
+            return Ok(false);
+        };
+        if !stop() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if start.elapsed() >= ANIMATION_FRAME * frames as u32 {
+            self.animation = None;
+            self.animation_note(format!("Sent {frames} frames in the last upload."));
+        }
+        Ok(true)
     }
 
     fn unsaved(&self) -> Option<String> {
@@ -231,7 +289,7 @@ impl Device for Mock {
             ]),
             ("mock:keyboard", Scene::Rainbow) => ScenePlan::close(
                 vec![set("mode", Value::Index(2))],
-                "a wave in the keyboard's own colours",
+                "as a wave in the keyboard's own colours",
             ),
             ("mock:keyboard", Scene::TwoColour(a, _)) => ScenePlan::close(
                 vec![set("mode", Value::Index(1)), set("color", Value::Color(a))],
@@ -242,7 +300,7 @@ impl Device for Mock {
             }
             ("mock:mouse", Scene::Off) => ScenePlan::close(
                 vec![set("color", Value::Color([0, 0, 0]))],
-                "no off switch: the logo is set to black",
+                "the mouse has no off switch: the logo is set to black",
             ),
             ("mock:mouse", _) => {
                 ScenePlan::unsupported("the logo has a single colour and no effects")
@@ -415,6 +473,24 @@ fn keyboard() -> Vec<Control> {
         Control::new("layer1", "Layer 1", keymap()).group("Keymap"),
         Control::new("dks", "DKS actions", key_grid()).group("Keymap"),
         Control::new("macros", "Macros", macros()).group("Keymap"),
+        // above the screen, whose path field the e2e test focuses while this one asks (#435)
+        Control::new(
+            "animation",
+            "Animation",
+            Kind::Animation {
+                width: 128,
+                height: 128,
+                max_frames: 25,
+                frame_time: ANIMATION_FRAME,
+                progress: None,
+                note: String::new(),
+            },
+        )
+        .group("Screen")
+        .confirm(
+            "It replaces the animation on the keyboard, which can't be read back. \
+             Keep the cable plugged in until the upload is done.",
+        ),
         Control::new(
             "screen",
             "Screen picture",
@@ -428,6 +504,10 @@ fn keyboard() -> Vec<Control> {
     ]
 }
 
+/// The mouse's Status line, as on the G502.
+const SAVED: &str = "Saved";
+const UNSAVED: &str = "Unsaved changes";
+
 fn mouse() -> Vec<Control> {
     let names = ["Left", "Right", "Middle", "Back", "Forward", "DPI shift"];
     let actions = [
@@ -440,10 +520,18 @@ fn mouse() -> Vec<Control> {
         "DPI down",
         "Disabled",
     ];
-    let buttons = names
+    // one wide key per button, as the G502's
+    let keys = names
         .iter()
         .enumerate()
-        .map(|(i, n)| (n.to_string(), i.min(7)))
+        .map(|(i, n)| Key {
+            label: n.to_string(),
+            x: 0.0,
+            y: i as f32,
+            w: 4.0,
+            h: 1.0,
+            led_index: 0,
+        })
         .collect();
     vec![
         Control::new("dpi", "DPI", slider(1600.0, 100.0, 25600.0, 50.0, "dpi")).group("Sensor"),
@@ -457,13 +545,16 @@ fn mouse() -> Vec<Control> {
         Control::new(
             "buttons",
             "Buttons",
-            Kind::ButtonMap {
-                buttons,
-                actions: actions.iter().map(|s| s.to_string()).collect(),
+            Kind::KeyMap {
+                keys,
+                actions: (0..names.len()).map(|i| Some(Action::Named(i))).collect(),
+                options: actions.map(String::from).to_vec(),
+                max_keys: 9,
             },
         )
         .group("Buttons"),
         Control::new("battery", "Battery", Kind::Readout("85 %".into())).group("Info"),
+        Control::new("status", "Status", Kind::Readout(SAVED.into())).group("Info"),
         // last, so the e2e focus walks above it keep their Tab order
         Control::new("save", "Save to mouse", Kind::Action),
     ]
@@ -538,8 +629,9 @@ fn keymap() -> Kind {
     let mut actions = vec![Some(Action::Named(0)); keys.len()];
     actions[0] = Some(Action::Named(2));
     *actions.last_mut().unwrap() = None;
+    // the last one isn't listed, as what the AK820 always refuses on a layer (#1059)
     let options = [
-        "Default", "Disabled", "Macro 1", "Macro 2", "Vol +", "Vol -",
+        "Default", "Disabled", "Macro 1", "Macro 2", "Vol +", "Vol -", "",
     ];
     Kind::KeyMap {
         keys,
@@ -580,6 +672,8 @@ fn macros() -> Kind {
         buttons: 5,
         max_bytes: 64,
         max_total: 96,
+        keeps_unread: false,
+        keeps_bound: false,
         size: MacroSize(mock_macro_size),
     }
 }
@@ -696,16 +790,20 @@ mod tests {
                 unit: String::new(),
                 options: vec![],
             },
-            Kind::ButtonMap {
-                buttons: vec![],
-                actions: vec![],
-            },
             keymap(),
             macros(),
             Kind::Picture {
                 width: 0,
                 height: 0,
                 slots: vec![],
+            },
+            Kind::Animation {
+                width: 0,
+                height: 0,
+                max_frames: 0,
+                frame_time: ANIMATION_FRAME,
+                progress: None,
+                note: String::new(),
             },
             key_grid(),
         ] {

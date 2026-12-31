@@ -52,11 +52,9 @@ pub fn fit(src: &[u8], sw: usize, sh: usize, w: usize, h: usize) -> Vec<Rgb> {
     out
 }
 
-/// The picture at `path` (a leading "~/" is the home folder) as `w` × `h` pixels (see
-/// `fit`), turned upright by its EXIF orientation, or a message saying why not. Only a
-/// regular file, and within the limits above: a pipe or a device would never end.
-pub fn load(path: &str, w: usize, h: usize) -> Result<Vec<Rgb>, String> {
-    let path = path.trim();
+/// The file at `path` (a leading "~/" is the home folder), if it's a regular file within
+/// `MAX_FILE`: a pipe or a device would never end.
+pub fn regular_file(path: &str) -> Result<PathBuf, String> {
     let file = match path.strip_prefix("~/") {
         Some(rest) => {
             std::env::var_os("HOME").map_or(PathBuf::from(path), |h| PathBuf::from(h).join(rest))
@@ -70,7 +68,21 @@ pub fn load(path: &str, w: usize, h: usize) -> Result<Vec<Rgb>, String> {
     if meta.len() > MAX_FILE {
         return Err(format!("{path} is larger than {} MB.", MAX_FILE >> 20));
     }
-    let no = |e: image::ImageError| format!("Couldn't read {path} as a PNG or JPEG picture ({e}).");
+    Ok(file)
+}
+
+/// The picture at `path` (a leading "~/" is the home folder) as `w` × `h` pixels (see
+/// `fit`), turned upright by its EXIF orientation, or a message saying why not. Of a GIF, its
+/// first frame.
+pub fn load(path: &str, w: usize, h: usize) -> Result<Vec<Rgb>, String> {
+    let path = path.trim();
+    let file = regular_file(path)?;
+    let no = |e: image::ImageError| {
+        format!(
+            "Couldn't read {path}: it isn't a PNG, JPEG or GIF, is damaged, or is larger than \
+             {MAX_SIDE} × {MAX_SIDE} pixels ({e})."
+        )
+    };
     let mut reader = ImageReader::open(&file)
         .map_err(|e| format!("Couldn't open {path}: {e}."))?
         .with_guessed_format()
@@ -122,12 +134,16 @@ pub struct PictureState {
     /// (device, control, slot) → the picture sent there this session, as (pixels, w, h):
     /// plain data, since this state is shared with the worker's callback.
     sent: HashMap<(String, String, usize), Pixels>,
+    /// (device, control, slot) → the warning about an upload there that broke off, until one goes
+    /// through: the device can't say that a picture is incomplete.
+    broken: HashMap<(String, String, usize), String>,
     /// (device, control) → the slot chosen for uploads. Kept here, not in the widget, which
     /// is rebuilt with its device's rows (after a refused write, say).
     chosen: HashMap<(String, String), usize>,
     /// Loads started so far: a load's result counts only if it's still the latest.
     loads: u64,
-    /// When a write last left a screen disabled: it may be cooling down for a while after.
+    /// When a write last left a screen disabled, or an animation upload last ran: it may be
+    /// cooling down for a while after.
     disabled: Option<std::time::Instant>,
     /// A cooldown poll (a Refresh a second later) is scheduled; see glue's reply closure.
     pub polling: bool,
@@ -202,8 +218,9 @@ impl PictureState {
         })
     }
 
-    /// Whether a write left a screen disabled in the last 30 s, so it's likely cooling down and
-    /// worth asking again soon. Any write: the AK820's key colours start its cooldown too (#499).
+    /// Whether a write left a screen disabled in the last 30 s, or an animation upload ran then,
+    /// so it's likely cooling down and worth asking again soon. Any write: the AK820's key
+    /// colours start its cooldown too (#499).
     pub fn cooling(&self) -> bool {
         self.disabled
             .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(30))
@@ -224,8 +241,25 @@ impl PictureState {
     }
 
     /// Settles an upload once its device's reply has come: on success the slot's preview is
-    /// recorded; on a refusal the banner says why and the picture stays staged.
+    /// recorded; on a refusal the banner says why and the picture stays staged. An upload that
+    /// broke off may have overwritten a part of the slot.
     pub fn observe(&mut self, update: &Update) {
+        // an animation goes out in idle time, so its end answers no write. Only that: an update
+        // of any other kind could come from the poll itself and keep it going for ever
+        let states = match update {
+            Update::Devices(all) => &all[..],
+            Update::Device(d) | Update::Pushed(d) => std::slice::from_ref(d),
+            Update::Scene { .. } => &[],
+        };
+        let runs = |c: &Control| {
+            let Kind::Animation { progress, .. } = &c.kind else {
+                return false;
+            };
+            progress.is_some()
+        };
+        if states.iter().flat_map(|d| &d.controls).any(runs) {
+            self.disabled = Some(std::time::Instant::now());
+        }
         let Update::Device(d) = update else { return };
         let screen = |c: &Control| matches!(c.kind, Kind::Picture { .. }) && !c.enabled;
         if d.controls.iter().any(screen) {
@@ -239,12 +273,30 @@ impl PictureState {
             return;
         }
         s.uploading = None;
-        if d.status == Status::Ok {
-            s.done = Some(slot);
-            if let Some((pixels, w, h)) = &s.picture {
-                let key = (s.device.clone(), s.control.clone(), slot);
-                self.sent.insert(key, (pixels.clone(), *w, *h));
+        let key = (s.device.clone(), s.control.clone(), slot);
+        match d.status {
+            Status::Ok => {
+                s.done = Some(slot);
+                self.broken.remove(&key);
+                if let Some((pixels, w, h)) = &s.picture {
+                    self.sent.insert(key, (pixels.clone(), *w, *h));
+                    self.generation += 1;
+                }
+            }
+            _ if d.unsent => {} // the slot holds what it did
+            Status::Refused(_) | Status::PermissionDenied(_) => {} // nothing was written
+            Status::Error(_) | Status::Disconnected => {
+                self.sent.remove(&key);
                 self.generation += 1;
+                let name = d.controls.iter().find_map(|c| match &c.kind {
+                    Kind::Picture { slots, .. } if c.id == s.control => slots.get(slot),
+                    _ => None,
+                });
+                let told = format!(
+                    "The upload to {} broke off, so that picture may be incomplete. Upload again to replace it.",
+                    name.map_or("the screen", String::as_str)
+                );
+                self.broken.insert(key, told);
             }
         }
     }
@@ -253,6 +305,10 @@ impl PictureState {
         let Some(s) = &self.staged else {
             return PictureEdit::default();
         };
+        let chosen = self.chosen(&s.device, &s.control);
+        let broken = (self.broken)
+            .get(&(s.device.clone(), s.control.clone(), chosen))
+            .filter(|_| s.error.is_empty() && s.uploading.is_none());
         PictureEdit {
             device: s.device.as_str().into(),
             control: s.control.as_str().into(),
@@ -264,7 +320,7 @@ impl PictureState {
                 .unwrap_or_default(),
             loaded: s.picture.is_some(),
             loading: s.loading.is_some(),
-            error: s.error.as_str().into(),
+            error: broken.unwrap_or(&s.error).as_str().into(),
             uploading: s.uploading.is_some(),
             slot: s
                 .uploading
@@ -396,6 +452,7 @@ mod tests {
             name: "D".into(),
             kind: DeviceKind::Keyboard,
             status,
+            unsent: false,
             unsaved: None,
             controls: vec![Control::new(
                 "screen",
@@ -424,6 +481,42 @@ mod tests {
         d.controls[0].enabled = false;
         s.observe(&after);
         assert!(s.cooling());
+    }
+
+    /// An animation goes out in idle time, for longer than the poll lasts after the write that
+    /// started it. The screen cools down after its last page.
+    #[test]
+    fn a_running_animation_keeps_the_cooldown_poll_for_its_end() {
+        let pushed = |progress| {
+            let Update::Device(mut d) = reply(1, Status::Ok) else {
+                unreachable!()
+            };
+            d.controls[0].enabled = false;
+            let kind = Kind::Animation {
+                width: 2,
+                height: 1,
+                max_frames: 25,
+                frame_time: std::time::Duration::from_secs(12),
+                progress,
+                note: String::new(),
+            };
+            d.controls
+                .push(Control::new("animation", "Animation", kind));
+            Update::Pushed(d)
+        };
+        // nothing uploads: disabled for another reason, which no poll changes
+        let mut s = PictureState::default();
+        s.observe(&pushed(None));
+        assert!(!s.cooling(), "a push alone keeps the poll going");
+        // the upload's start is over 30 s ago, its last page isn't
+        s.disabled = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(31));
+        assert!(!s.cooling());
+        s.observe(&pushed(Some((585, 586, 2))));
+        s.observe(&pushed(None));
+        assert!(
+            s.cooling(),
+            "only the 30 s refresh would find the screen free"
+        );
     }
 
     #[test]
@@ -458,12 +551,13 @@ mod tests {
         );
         s.observe(&reply(4, Status::Ok)); // older
         assert!(s.view().uploading);
-        s.observe(&reply(5, Status::Error("cooling down".into())));
+        s.observe(&reply(5, Status::Refused("cooling down".into())));
         let v = s.view();
         assert!(
             !v.uploading && !v.done && v.loaded,
             "a refusal keeps the picture"
         );
+        assert_eq!(v.error, "");
         assert_eq!(s.sent("d", "screen", 1).size().width, 0);
         assert_eq!(s.chosen("d", "screen"), 1, "and the slot");
 
@@ -472,5 +566,43 @@ mod tests {
         let v = s.view();
         assert!(v.done && v.slot == 1);
         assert_eq!(s.sent("d", "screen", 1).size().width, 2);
+
+        // unplugged before it: the read fails too, but the slot holds what it did (#1177)
+        s.sending(7);
+        let mut lost = reply(7, Status::Disconnected);
+        if let Update::Device(d) = &mut lost {
+            d.unsent = true;
+        }
+        s.observe(&lost);
+        assert!(!s.view().uploading && s.view().error.is_empty());
+        assert_eq!(s.sent("d", "screen", 1).size().width, 2);
+
+        // one that breaks off may have overwritten a part of it (#796)
+        s.sending(7);
+        s.observe(&reply(7, Status::Disconnected));
+        let v = s.view();
+        assert!(!v.uploading && !v.done && v.loaded);
+        let told = "The upload to Picture 2 broke off";
+        assert!(v.error.starts_with(told), "{}", v.error);
+        assert_eq!(s.sent("d", "screen", 1).size().width, 0);
+        // the warning belongs to its slot, until an upload there has gone through (#847)
+        let n = s.begin_load("d", "screen", "q.png").unwrap();
+        s.loaded(n, Ok(vec![[1, 2, 3], [4, 5, 6]]), 2, 1);
+        assert!(s.view().error.starts_with(told), "after a load");
+        s.choose("d", "screen", 0);
+        assert_eq!(s.view().error, "", "another slot");
+        s.sending(8);
+        s.observe(&reply(8, Status::Ok));
+        assert_eq!(s.view().error, "");
+        s.choose("d", "screen", 1);
+        assert!(s.view().error.starts_with(told), "after another slot's");
+        s.sending(9);
+        assert_eq!(s.view().error, "", "while it's sent again");
+        s.observe(&reply(9, Status::Refused("cooling down".into())));
+        assert!(s.view().error.starts_with(told), "after a refusal");
+        s.sending(10);
+        s.observe(&reply(10, Status::Ok));
+        assert_eq!(s.view().error, "");
+        assert!(s.view().done);
     }
 }

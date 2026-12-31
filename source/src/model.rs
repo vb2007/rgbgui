@@ -75,11 +75,6 @@ pub enum Kind {
         max_leds: usize,
         colors: Vec<Option<Rgb>>,
     },
-    /// `buttons[i] = (name, index into actions)`.
-    ButtonMap {
-        buttons: Vec<(String, usize)>,
-        actions: Vec<String>,
-    },
     /// What each key or button does: a keyboard layer, or a mouse's buttons in a simple
     /// layout. Indexed by position in `keys`; `led_index` is ignored here.
     KeyMap {
@@ -105,8 +100,13 @@ pub enum Kind {
         max_bytes: usize,
         /// Encoded bytes all macros together may use. Unread slots count as 0 here, so a
         /// driver with a shared pool subtracts their bytes from this itself. 0: no slot can be
-        /// read, so none can be changed.
+        /// read, so none can be changed. `usize::MAX`: no limit but `max_bytes`.
         max_total: usize,
+        /// The driver never replaces a slot it couldn't read, so the page takes no steps for it.
+        keeps_unread: bool,
+        /// The driver refuses to empty a macro that a key or button runs, and says which one, so
+        /// the page doesn't ask first.
+        keeps_bound: bool,
         /// The driver's encoder size, for a live "N of M bytes" while editing.
         size: MacroSize,
     },
@@ -117,6 +117,19 @@ pub enum Kind {
         height: u16,
         /// One name per stored slot ("Picture 1").
         slots: Vec<String>,
+    },
+    /// A screen's one animation. Like `Picture` it can't be read back. An upload runs for
+    /// minutes in the background; `Value::Trigger` cancels it.
+    Animation {
+        width: u16,
+        height: u16,
+        /// Most frames one upload may have, and about how long each takes.
+        max_frames: usize,
+        frame_time: Duration,
+        /// While an upload runs: how much is sent, of how much, and how many frames that is.
+        progress: Option<(usize, usize, usize)>,
+        /// How the last upload ended; empty before the first.
+        note: String,
     },
     /// A grid of choices per key, such as a DKS trigger map (rows: actions, columns: stages).
     /// Indexed by position in `keys`; `led_index` is ignored here.
@@ -239,8 +252,9 @@ pub struct Control {
     pub enabled: bool,
     /// Why a disabled control is off, in lowercase like an error message. The UI shows each
     /// reason once, at the top of the group; screen readers also hear it in the name of each
-    /// color, choice, slider, toggle and action. A key map shows it in the line under its keys
-    /// instead; readouts and the other large editors only get the note at the top of the group.
+    /// color, choice, slider, toggle and action. A key map and a key grid show it in the line under
+    /// their keys instead, and for values per key only a screen reader hears it, at each key;
+    /// readouts and the other large editors only get the note at the top of the group.
     pub unavailable: Option<String>,
     /// What the control does or costs, in sentences: shown in full under its row.
     pub help: Option<String>,
@@ -324,7 +338,7 @@ impl Control {
                 } else {
                     (*v >= 0.0 && v.fract() == 0.0 && (*v as usize) < options.len()).then_some(*v)
                 }
-                .ok_or_else(|| invalid(format!("{value:?} is not valid for control {}", self.id)))?
+                .ok_or_else(|| invalid(bad_value(&self.label)))?
             }
             (Kind::Toggle(b), Value::Bool(v)) => *b = Some(*v),
             (Kind::Action, Value::Trigger) => {}
@@ -343,11 +357,6 @@ impl Control {
             ) if *n <= *max_leds => {
                 *led_count = *n;
                 colors.resize(*n, None); // new LEDs are unknown
-            }
-            (Kind::ButtonMap { buttons, actions }, Value::Binding(b, a))
-                if *b < buttons.len() && *a < actions.len() =>
-            {
-                buttons[*b].1 = *a
             }
             (
                 Kind::KeyMap {
@@ -376,6 +385,8 @@ impl Control {
                     buttons,
                     max_bytes,
                     max_total,
+                    keeps_unread,
+                    keeps_bound: _,
                     size,
                 },
                 Value::Macro(i, new),
@@ -385,7 +396,10 @@ impl Control {
                         Some(format!("usage {usage:#x} isn't a key or consumer key"))
                     }
                     Step::Button { button, .. } if *button == 0 || button > buttons => {
-                        Some(format!("button {button} isn't 1..={buttons}"))
+                        Some(format!(
+                            "the app can only store mouse buttons 1 to {buttons}; change or \
+                             delete the step with button {button}"
+                        ))
                     }
                     s if !steps.contains(&s.kind()) => {
                         Some(format!("{:?} steps aren't supported", s.kind()))
@@ -423,6 +437,8 @@ impl Control {
                                 "the app can't read any macro on this device, so it changes none"
                                     .to_string(),
                             )
+                        } else if *keeps_unread && macros[*i].steps.is_none() {
+                            Some("it holds a macro the app can't show, so it stays".to_string())
                         } else if bytes > *max_bytes {
                             Some(format!("{bytes} bytes, the limit is {max_bytes}"))
                         } else if total > *max_total {
@@ -456,6 +472,27 @@ impl Control {
                 Value::Picture(slot, pixels),
             ) if *slot < slots.len() && pixels.len() == *width as usize * *height as usize => {}
             (
+                Kind::Animation {
+                    width,
+                    height,
+                    max_frames,
+                    ..
+                },
+                Value::Animation(frames, delay),
+            ) => {
+                let size = usize::from(*width) * usize::from(*height);
+                if !(2..=*max_frames).contains(&frames.len())
+                    || *delay == 0
+                    || frames.iter().any(|f| f.len() != size)
+                {
+                    return Err(invalid(format!(
+                        "control {} takes 2 to {max_frames} frames of {width} × {height}",
+                        self.id
+                    )));
+                }
+            }
+            (Kind::Animation { .. }, Value::Trigger) => {}
+            (
                 Kind::KeyGrid {
                     keys,
                     rows,
@@ -477,10 +514,7 @@ impl Control {
                 values[*i] = Some(cells.clone())
             }
             _ => {
-                return Err(invalid(format!(
-                    "{value:?} is not valid for control {}",
-                    self.id
-                )));
+                return Err(invalid(bad_value(&self.label)));
             }
         }
         Ok(())
@@ -500,14 +534,14 @@ pub enum Value {
     /// (led_index, value) for `PerKeyValue`.
     KeyValue(usize, f32),
     LedCount(usize),
-    /// (button index, action index)
-    Binding(usize, usize),
     /// (key index in `KeyMap::keys`, action)
     Action(usize, Action),
     /// Replaces one macro slot.
     Macro(usize, Macro),
     /// (slot, width × height pixels, row-major `y * width + x`, already scaled) for `Picture`.
     Picture(usize, Vec<Rgb>),
+    /// (frames, each like `Picture`'s pixels; ms from one to the next) for `Animation`.
+    Animation(Vec<Vec<Rgb>>, u8),
     /// (key index in `KeyGrid::keys`, `rows × cols` option indices, row-major)
     KeyGrid(usize, Vec<u8>),
 }
@@ -680,6 +714,11 @@ pub fn apply(controls: &mut [Control], id: &str, value: &Value) -> io::Result<()
         .find(|c| c.id == id)
         .ok_or_else(|| invalid(format!("no control {id}")))?
         .apply(value)
+}
+
+/// Without the value: a macro's has every key in it, a picture's every pixel (#572).
+fn bad_value(label: &str) -> String {
+    format!("{label} can't take this value")
 }
 
 fn invalid(msg: String) -> io::Error {
@@ -967,6 +1006,36 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_doesnt_repeat_the_value() {
+        let macros = Kind::Macros {
+            macros: vec![],
+            steps: vec![StepKind::Key],
+            buttons: 5,
+            max_bytes: 64,
+            max_total: 0,
+            keeps_unread: false,
+            keeps_bound: false,
+            size: MacroSize(|s| s.len()),
+        };
+        let mut controls = vec![Control::new("macros", "Macros", macros), slider()];
+        let typed = Macro {
+            name: "Macro 1".into(),
+            repeat: None,
+            steps: Some(vec![Step::Key {
+                usage: 0x0007_0004,
+                down: true,
+            }]),
+            bound: false,
+        };
+        // a slot that isn't there any more
+        let e = apply(&mut controls, "macros", &Value::Macro(0, typed)).unwrap_err();
+        assert_eq!(e.to_string(), "Macros can't take this value");
+        let picture = Value::Picture(0, vec![[1, 2, 3]; 128 * 128]);
+        let e = apply(&mut controls, "dpi", &picture).unwrap_err();
+        assert!(e.to_string().len() < 100);
+    }
+
+    #[test]
     fn per_key_value_snaps_or_takes_option_index() {
         let kind = |options: &[&str]| Kind::PerKeyValue {
             keys: vec![],
@@ -1090,6 +1159,8 @@ mod tests {
                 buttons: 3,
                 max_bytes: 16,
                 max_total: 20,
+                keeps_unread: false,
+                keeps_bound: false,
                 size: MacroSize(size),
             },
         )

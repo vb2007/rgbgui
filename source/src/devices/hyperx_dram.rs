@@ -1,4 +1,4 @@
-//! Kingston HyperX Fury / Predator and FURY Beast DDR4 RGB (legacy 0x27 protocol) driver (#8).
+//! Kingston HyperX Fury and FURY Beast DDR4 RGB (legacy 0x27 protocol) driver (#8).
 //!
 //! All DIMMs share one controller address, 0x27, on the chipset SMBus. Every access is an
 //! SMBus write-byte-data `(0x27, register, value)`, wrapped in a frame:
@@ -6,7 +6,8 @@
 //! Register numbers here are command bytes sent to 0x27, never bus addresses.
 //!
 //! Safety: `encode` only emits registers on the allowlist (`writable`), and the driver refuses
-//! to send anything else. Readback isn't known to work, so the state lives on the host.
+//! to send anything else. Nothing can be read back: a read returns the register's own number
+//! (2026-12-21, #8), so the state lives on the host.
 
 use crate::model::{Control, Device, DeviceKind, Kind, Scene, ScenePlan, Value, apply, refusal};
 use crate::transport::i2c::{self, Adapter, I2c};
@@ -45,10 +46,11 @@ pub struct Led {
     pub brightness: u8,
 }
 
-/// Global effects. Times are in the controller's 16-bit units, probably milliseconds.
+/// Global effects. Times are 16-bit milliseconds: blinking with 2000 was 2 s dark, 2 s lit
+/// (2026-12-30, #71). Rainbow runs slower than its number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect {
-    /// Wiki only (E3←01); no implementation has sent it yet.
+    /// E3←01, from the wiki; both DIMMs went dark (2026-12-21, #8).
     Off,
     Static {
         color: Rgb,
@@ -89,6 +91,16 @@ pub enum Effect {
         brightness: u8,
         timer: u16,
     },
+    /// Blink in the next rainbow colour each time, lit and dark for `timer` each (#71 live).
+    RandomBlink {
+        brightness: u8,
+        timer: u16,
+    },
+    /// Bounce that takes a new colour at each end (#71 live).
+    RandomBounce {
+        brightness: u8,
+        timer: u16,
+    },
     Cycle {
         brightness: u8,
         on: u16,
@@ -113,13 +125,16 @@ impl Effect {
     pub const RAINBOW_TIMER: (u16, u16) = (2000, 100);
 }
 
-/// Per-LED modes, written to Mode Control 3 (E5).
+/// Per-LED modes, written to Mode Control 3 (E5). Breathing stays dark on the DIMMs (#71), and
+/// Heartbeat was never sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Independent {
     Static = 0x21,
-    ChaseLeft = 0x22,
-    ChaseRight = 0x23,
+    /// The LED colours move down the DIMM, towards LED 5 (#71 live).
+    ChaseDown = 0x22,
+    /// The same, up towards LED 1.
+    ChaseUp = 0x23,
     Breathing = 0x24,
     Blink = 0x25,
     Heartbeat = 0x26,
@@ -157,6 +172,21 @@ fn frame(payload: Vec<Write>) -> Vec<Write> {
 fn time(reg: u8, t: u16) -> [Write; 2] {
     let [msb, lsb] = t.to_be_bytes();
     [(reg, msb), (reg + 1, lsb)]
+}
+
+/// Every timer pair at `t`, with no delay: the shape the effects of #71 were seen in. Which pair
+/// drives which of them is unknown, so all get the same time.
+fn all_timers(t: u16) -> Vec<Write> {
+    [
+        time(REG_TIMER, t),
+        time(REG_ON, t),
+        time(REG_CHANGE, t),
+        time(REG_FADE_IN, t),
+        time(REG_FADE_OUT, t),
+        time(REG_OFF, t),
+        time(REG_DELAY, 0),
+    ]
+    .concat()
 }
 
 fn colour(c: Rgb, brightness: u8) -> [Write; 4] {
@@ -240,6 +270,16 @@ pub fn encode(effect: Effect) -> Vec<Write> {
             m.extend(time(REG_TIMER, timer));
             c.push((REG_EFFECT_BRIGHTNESS, brightness.min(MAX_BRIGHTNESS)));
         }
+        RandomBlink { brightness, timer } => {
+            m.push((REG_MODE1, 0x06));
+            m.extend(all_timers(timer));
+            c.push((REG_EFFECT_BRIGHTNESS, brightness.min(MAX_BRIGHTNESS)));
+        }
+        RandomBounce { brightness, timer } => {
+            m.push((REG_MODE1, 0x02));
+            m.extend(all_timers(timer));
+            c.push((REG_EFFECT_BRIGHTNESS, brightness.min(MAX_BRIGHTNESS)));
+        }
         // DD on the E3 modes is in the wiki ("speed, brightness") but no implementation sends it.
         Cycle {
             brightness,
@@ -281,9 +321,8 @@ pub fn encode_factory() -> Vec<Write> {
 
 /// The framed writes for a per-LED mode (FURY CTRL's "Five Color"): the E5 mode frame, then
 /// the LED frame. `blocks` pairs a block (SPD slot index 0–3) with its five LEDs; out-of-range
-/// blocks are skipped. `Static` and `Blink` (see `encode_per_led_blink`) were seen on the DIMMs;
-/// the other modes are documented in the wiki only, untested.
-// shortcut: E5 0x22–0x24 and 0x26 take the per-LED colours only; which timers drive them is unknown, add them once measured on the DIMMs.
+/// blocks are skipped. The moving modes also need their timers: `encode_per_led_blink`,
+/// `encode_per_led_chase`.
 pub fn encode_independent(mode: Independent, blocks: &[(u8, [Led; 5])]) -> Vec<Write> {
     let mut p = Vec::new();
     for &(block, leds) in blocks {
@@ -306,15 +345,13 @@ pub fn encode_independent(mode: Independent, blocks: &[(u8, [Led; 5])]) -> Vec<W
 
 /// Per-LED Blink (E5←25), in the shape seen blinking on both DIMMs in #44: the mode frame with
 /// every timer pair, the LED frame, then DD. The pairs other than on (D3/D4) and off (DB/DC)
-/// keep the live step's values. Which timers drive E5←25 is unverified, so `on` and `off` may
-/// do nothing (#71).
+/// keep the live step's values. `on` and `off` drive it, seen at 2 s and at 0.5 s (#69).
 pub fn encode_per_led_blink(
     on: u16,
     off: u16,
     brightness: u8,
     blocks: &[(u8, [Led; 5])],
 ) -> Vec<Write> {
-    let mut w = encode_independent(Independent::Blink, blocks);
     let timers = [
         time(REG_TIMER, 0x01F4),
         time(REG_ON, on),
@@ -325,7 +362,29 @@ pub fn encode_per_led_blink(
         time(REG_DELAY, 0),
     ]
     .concat();
-    // The mode frame is E1←01, E5←25, E1←02, E1←03: the timers go after the mode.
+    encode_per_led_timed(Independent::Blink, timers, brightness, blocks)
+}
+
+/// Per-LED chase, `ChaseDown` or `ChaseUp`, one LED per `timer`, in the shape seen moving on both
+/// DIMMs in #71.
+pub fn encode_per_led_chase(
+    mode: Independent,
+    timer: u16,
+    brightness: u8,
+    blocks: &[(u8, [Led; 5])],
+) -> Vec<Write> {
+    encode_per_led_timed(mode, all_timers(timer), brightness, blocks)
+}
+
+/// A moving per-LED mode: the mode frame with its `timers`, the LED frame, then DD.
+fn encode_per_led_timed(
+    mode: Independent,
+    timers: Vec<Write>,
+    brightness: u8,
+    blocks: &[(u8, [Led; 5])],
+) -> Vec<Write> {
+    let mut w = encode_independent(mode, blocks);
+    // The mode frame is E1←01, E5←mode, E1←02, E1←03: the timers go after the mode.
     w.splice(2..2, timers);
     w.extend(frame(vec![(
         REG_EFFECT_BRIGHTNESS,
@@ -488,55 +547,63 @@ pub fn echoes(bus: &dyn Bus) -> io::Result<bool> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dimm {
     pub part: String,
-    /// OpenRGB's flag: manufacturer-specific byte 6 (SPD byte 359) is 1 on Fury, else Predator.
-    pub fury: bool,
 }
 
-/// A Kingston DDR4 module with a HyperX/FURY part number, or `None`.
+/// A Kingston DDR4 module with a HyperX/FURY part number and OpenRGB's flag for Fury
+/// (manufacturer-specific byte 6, SPD byte 359, is 1), or `None`: Predator was never tried here.
+/// Fury sticks without lights look the same in the SPD; only [`echoes`] tells them apart (#625).
 pub fn identify(spd: &[u8]) -> Option<Dimm> {
     if spd.len() < 384 || spd[2] != 0x0C || spd[320..322] != [0x01, 0x98] {
         return None;
     }
     let part = String::from_utf8_lossy(&spd[329..349]).trim().to_string();
-    ["KF", "KHX", "HX"]
-        .iter()
-        .any(|p| part.starts_with(p))
-        .then(|| Dimm {
-            part,
-            fury: spd[359] == 0x01,
-        })
+    let named = ["KF", "KHX", "HX"].iter().any(|p| part.starts_with(p));
+    (named && spd[359] == 0x01).then_some(Dimm { part })
 }
 
 // ---- Device: one per adapter, covering every HyperX DIMM on it (they share 0x27). ----
 
-// Breathing is left out: on these DIMMs it stays dark, even with every timer set (#44). Both
+// Breathing is left out: on these DIMMs it stays dark, even with every timer set (#44, #71). Both
 // DIMMs run the animated colour effects and take a new colour and DD inside them: from dark to
 // red to blue in Blink, Heartbeat, Comet and Bounce, live on 2026-12-22 (#69). The far DIMM's
 // dark run in #8 (DD←64 ignored after an animated mode frame) didn't come back; #64 tracks it.
-const MODES: [&str; 11] = [
+const MODES: [&str; 15] = [
     "Static",
     "Blink",
+    "Blink (random colours)",
     "Heartbeat",
     "Comet",
     "Comet (random colours)",
     "Bounce",
+    "Bounce (random colours)",
     "Cycle",
     "Rainbow",
     "Per-LED",
     "Per-LED blink",
+    "Per-LED chase down",
+    "Per-LED chase up",
     "Off",
 ];
 const STATIC: usize = 0;
 const BLINK: usize = 1;
-const HEARTBEAT: usize = 2;
-const COMET: usize = 3;
-const RANDOM_COMET: usize = 4;
-const BOUNCE: usize = 5;
-const CYCLE: usize = 6;
-const RAINBOW: usize = 7;
-const PER_LED: usize = 8;
-const PER_LED_BLINK: usize = 9;
-const OFF: usize = 10;
+const RANDOM_BLINK: usize = 2;
+const HEARTBEAT: usize = 3;
+const COMET: usize = 4;
+const RANDOM_COMET: usize = 5;
+const BOUNCE: usize = 6;
+const RANDOM_BOUNCE: usize = 7;
+const CYCLE: usize = 8;
+const RAINBOW: usize = 9;
+const PER_LED: usize = 10;
+const PER_LED_BLINK: usize = 11;
+const CHASE_DOWN: usize = 12;
+const CHASE_UP: usize = 13;
+const OFF: usize = 14;
+
+/// Whether `mode` shows the strips' LED colours.
+fn per_led(mode: usize) -> bool {
+    matches!(mode, PER_LED | PER_LED_BLINK | CHASE_DOWN | CHASE_UP)
+}
 
 /// Finds HyperX DIMMs through sysfs only: the adapter by name and PCI id, the DIMMs by their SPD
 /// files. Opens nothing.
@@ -566,6 +633,8 @@ pub struct HyperxDram {
     /// Colour blocks of the detected DIMMs: their SPD slot index.
     blocks: Vec<u8>,
     state: Vec<Control>,
+    /// Nothing answered like the controller at the last read: these sticks have no lights.
+    unlit: bool,
     bus: Option<Box<dyn Bus>>,
     /// The 0xEC echo was seen on this handle, so writes may go out.
     verified: bool,
@@ -643,6 +712,7 @@ impl HyperxDram {
             adapter,
             blocks: blocks.to_vec(),
             state,
+            unlit: false,
             bus: None,
             verified: false,
         }
@@ -684,7 +754,9 @@ fn params(mode: usize) -> &'static [&'static str] {
         BLINK => &["color", "brightness", "on_time", "off_time"],
         HEARTBEAT => &["color", "brightness", "on_time", "off_time", "delay"],
         COMET | BOUNCE => &["color", "brightness", "timer"],
-        RANDOM_COMET => &["brightness", "timer"],
+        RANDOM_COMET | RANDOM_BLINK | RANDOM_BOUNCE | CHASE_DOWN | CHASE_UP => {
+            &["brightness", "timer"]
+        }
         CYCLE => &["brightness", "on_time", "change"],
         RAINBOW => &["brightness", "timer"],
         PER_LED => &["brightness"],
@@ -695,7 +767,7 @@ fn params(mode: usize) -> &'static [&'static str] {
 
 /// The default of a timing control in `mode`, used while it is unknown: the documented slow end,
 /// except Rainbow, where the user found it far too slow (#44) and picked the fast end, and
-/// Comet (random colours), only ever seen at 0x01F4 (#44).
+/// the modes seen at one time only, which get that one (#44, #71).
 fn default_ms(mode: usize, id: &str) -> f32 {
     let ms = match (mode, id) {
         (BLINK | PER_LED_BLINK, "on_time") => Effect::BLINK_ON,
@@ -703,7 +775,9 @@ fn default_ms(mode: usize, id: &str) -> f32 {
         (HEARTBEAT, "on_time" | "off_time") => Effect::HEARTBEAT_ON_OFF.0,
         (HEARTBEAT, "delay") => Effect::HEARTBEAT_DELAY,
         (COMET, "timer") => Effect::COMET_TIMER.0,
-        (RANDOM_COMET, "timer") => 0x01F4,
+        (RANDOM_COMET | RANDOM_BOUNCE, "timer") => 0x01F4,
+        (RANDOM_BLINK, "timer") => 0x07D0,
+        (CHASE_DOWN | CHASE_UP, "timer") => 0x03E8,
         (BOUNCE, "timer") => Effect::BOUNCE_TIMER.0,
         (CYCLE, "on_time" | "change") => Effect::CYCLE_ON_CHANGE.0,
         (RAINBOW, "timer") => Effect::RAINBOW_TIMER.1,
@@ -790,6 +864,14 @@ fn plan(state: &[Control], blocks: &[u8]) -> Option<Vec<Write>> {
             brightness,
             timer: t("timer"),
         },
+        RANDOM_BLINK => Effect::RandomBlink {
+            brightness,
+            timer: t("timer"),
+        },
+        RANDOM_BOUNCE => Effect::RandomBounce {
+            brightness,
+            timer: t("timer"),
+        },
         CYCLE => Effect::Cycle {
             brightness,
             on: t("on_time"),
@@ -799,8 +881,7 @@ fn plan(state: &[Control], blocks: &[u8]) -> Option<Vec<Write>> {
             brightness,
             timer: t("timer"),
         },
-        PER_LED | PER_LED_BLINK => {
-            // shortcut: per-LED Static and Blink only; E5 0x22–0x24 and 0x26 stay hidden until checked by eye.
+        _ if per_led(mode) => {
             let mut unknown_leds = Vec::new();
             let leds: Vec<(u8, [Led; 5])> = blocks
                 .iter()
@@ -823,10 +904,14 @@ fn plan(state: &[Control], blocks: &[u8]) -> Option<Vec<Write>> {
                     Some((b, leds))
                 })
                 .collect();
-            let w = if mode == PER_LED {
-                encode_independent(Independent::Static, &leds)
-            } else {
-                encode_per_led_blink(t("on_time"), t("off_time"), brightness, &leds)
+            let chase = |m| encode_per_led_chase(m, t("timer"), brightness, &leds);
+            let w = match mode {
+                CHASE_DOWN => chase(Independent::ChaseDown),
+                CHASE_UP => chase(Independent::ChaseUp),
+                PER_LED_BLINK => {
+                    encode_per_led_blink(t("on_time"), t("off_time"), brightness, &leds)
+                }
+                _ => encode_independent(Independent::Static, &leds),
             };
             return Some(without(&w, |r| unknown(r) || unknown_leds.contains(&r)));
         }
@@ -872,10 +957,9 @@ fn update(
     // per-LED modes, a colour in Rainbow) is kept for later with nothing to send: a scene sets
     // these before it switches the mode, so the mode write carries them.
     if let Some(mode) = index(&next, "mode") {
-        let per_led = matches!(mode, PER_LED | PER_LED_BLINK);
         let used = control == "mode"
             || params(mode).contains(&control)
-            || (control.starts_with("slot") && per_led);
+            || (control.starts_with("slot") && per_led(mode));
         if !used {
             return Ok((next, None));
         }
@@ -922,7 +1006,7 @@ fn scene_plan(scene: &Scene, blocks: &[u8], current: Option<usize>) -> ScenePlan
             )
         }
     };
-    if *scene != Scene::Off && matches!(current, Some(PER_LED | PER_LED_BLINK)) {
+    if *scene != Scene::Off && current.is_some_and(per_led) {
         plan.changes.insert(0, mode(OFF));
     }
     // each sent change is a double send, about 100 ms on the bus (live, 2026-12-22); strip
@@ -1037,6 +1121,9 @@ fn forget_written(state: &mut [Control], blocks: &[u8], writes: &[Write]) {
 
 impl Device for HyperxDram {
     fn scene(&self, scene: &Scene) -> ScenePlan {
+        if self.unlit {
+            return ScenePlan::unsupported("no lights found on these sticks");
+        }
         scene_plan(scene, &self.blocks, index(&self.state, "mode"))
     }
     fn id(&self) -> String {
@@ -1049,16 +1136,34 @@ impl Device for HyperxDram {
         DeviceKind::Ram
     }
 
-    /// The state the app last wrote: the controller can't be read back (dossier §8).
+    /// The state the app last wrote: the controller can't be read back (dossier §8). Without an
+    /// answer from it there is nothing to control; every read asks again until it answers.
     fn controls(&mut self) -> io::Result<Vec<Control>> {
         self.open()?;
+        if !self.verified {
+            let answer = echoes(self.open()?);
+            self.verified = matches!(answer, Ok(true));
+            if !self.verified {
+                // an open bus would count as a start of the sticks, and one missed answer
+                // would then use up their restore (#287)
+                self.bus = None;
+            }
+            self.unlit = match answer {
+                Err(e) if e.raw_os_error() != Some(libc::ENXIO) => return Err(e),
+                _ => !self.verified,
+            };
+        }
+        if self.unlit {
+            let none = Kind::Readout("None found on these sticks".into());
+            return Ok(vec![Control::new("lights", "Lights", none)]);
+        }
         let mode = index(&self.state, "mode");
         Ok(self
             .state
             .iter()
             .filter(|c| match (mode, &*c.id) {
                 (_, "mode" | "reset") => true,
-                (Some(PER_LED | PER_LED_BLINK), id) if id.starts_with("slot") => true,
+                (Some(m), id) if per_led(m) && id.starts_with("slot") => true,
                 (Some(m), id) => params(m).contains(&id),
                 (None, _) => false,
             })
@@ -1073,6 +1178,7 @@ impl Device for HyperxDram {
             state,
             bus,
             verified,
+            ..
         } = self;
         change(state, blocks, control, value, |writes| {
             if bus.is_none() {
@@ -1456,6 +1562,14 @@ mod tests {
                 brightness: 1,
                 timer: 1,
             },
+            Effect::RandomBlink {
+                brightness: 1,
+                timer: 1,
+            },
+            Effect::RandomBounce {
+                brightness: 1,
+                timer: 1,
+            },
         ];
         let leds = [Led {
             color: c,
@@ -1463,7 +1577,7 @@ mod tests {
         }; 5];
         let blocks: Vec<_> = (0..4).map(|b| (b, leds)).collect();
         for w in all.into_iter().map(encode).chain([
-            encode_independent(Independent::ChaseLeft, &blocks),
+            encode_per_led_chase(Independent::ChaseDown, 1, 1, &blocks),
             encode_per_led_blink(1, 1, 1, &blocks),
             encode_factory(),
         ]) {
@@ -1648,6 +1762,88 @@ mod tests {
         );
     }
 
+    /// One pass of each effect, copied from the log of #71's live sitting, where both DIMMs
+    /// showed it. Choosing the mode in the app sends exactly that, twice.
+    #[test]
+    fn the_effects_of_71_go_out_as_they_were_seen_on_the_dimms() {
+        let seen = [
+            (
+                "Per-LED chase down",
+                "E1=01 E5=22 D1=03 D2=E8 D3=03 D4=E8 D5=03 D6=E8 D7=03 D8=E8 D9=03 DA=E8 \
+                 DB=03 DC=E8 EA=00 EB=00 E1=02 E1=03 \
+                 E1=01 41=FF 42=00 43=00 51=64 44=00 45=00 46=00 54=64 47=00 48=00 49=00 \
+                 57=64 4A=00 4B=00 4C=00 5A=64 4D=00 4E=00 4F=00 5D=64 A1=FF A2=00 A3=00 \
+                 B1=64 A4=00 A5=00 A6=00 B4=64 A7=00 A8=00 A9=00 B7=64 AA=00 AB=00 AC=00 \
+                 BA=64 AD=00 AE=00 AF=00 BD=64 E1=02 E1=03 \
+                 E1=01 DD=64 E1=02 E1=03",
+            ),
+            (
+                "Per-LED chase up",
+                "E1=01 E5=23 D1=03 D2=E8 D3=03 D4=E8 D5=03 D6=E8 D7=03 D8=E8 D9=03 DA=E8 \
+                 DB=03 DC=E8 EA=00 EB=00 E1=02 E1=03 \
+                 E1=01 41=FF 42=00 43=00 51=64 44=00 45=00 46=00 54=64 47=00 48=00 49=00 \
+                 57=64 4A=00 4B=00 4C=00 5A=64 4D=00 4E=00 4F=00 5D=64 A1=FF A2=00 A3=00 \
+                 B1=64 A4=00 A5=00 A6=00 B4=64 A7=00 A8=00 A9=00 B7=64 AA=00 AB=00 AC=00 \
+                 BA=64 AD=00 AE=00 AF=00 BD=64 E1=02 E1=03 \
+                 E1=01 DD=64 E1=02 E1=03",
+            ),
+            (
+                "Blink (random colours)",
+                "E1=01 E3=06 D1=07 D2=D0 D3=07 D4=D0 D5=07 D6=D0 D7=07 D8=D0 D9=07 DA=D0 \
+                 DB=07 DC=D0 EA=00 EB=00 E1=02 E1=03 \
+                 E1=01 DD=64 E1=02 E1=03",
+            ),
+            (
+                "Bounce (random colours)",
+                "E1=01 E3=02 D1=01 D2=F4 D3=01 D4=F4 D5=01 D6=F4 D7=01 D8=F4 D9=01 DA=F4 \
+                 DB=01 DC=F4 EA=00 EB=00 E1=02 E1=03 \
+                 E1=01 DD=64 E1=02 E1=03",
+            ),
+        ];
+        let hex = |s| u8::from_str_radix(s, 16).unwrap();
+        for (name, log) in seen {
+            let pass: Vec<Write> = log
+                .split_whitespace()
+                .map(|w| w.split_once('=').unwrap())
+                .map(|(r, v)| (hex(r), hex(v)))
+                .collect();
+            let bus = FakeBus::default();
+            let mut d = dram_on(&bus);
+            d.set("brightness", &Value::Number(100.0)).unwrap();
+            for slot in ["slot1", "slot3"] {
+                for led in 0..5 {
+                    let c = if led == 0 { [0xFF, 0, 0] } else { [0; 3] };
+                    d.set(slot, &Value::LedColor(led, c)).unwrap();
+                }
+            }
+            let mode = MODES.iter().position(|m| *m == name).unwrap();
+            d.set("mode", &Value::Index(mode)).unwrap();
+            let sent = bus.log.lock().unwrap().clone();
+            assert_eq!(sent, [pass.clone(), pass].concat(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_chase_shows_the_strips_and_follows_a_new_colour_and_speed() {
+        let bus = FakeBus::default();
+        let mut d = dram_on(&bus);
+        d.set("mode", &Value::Index(CHASE_UP)).unwrap();
+        let shown = d.controls().unwrap();
+        let ids: Vec<&str> = shown.iter().map(|c| &*c.id).collect();
+        assert_eq!(
+            ids,
+            ["mode", "brightness", "timer", "slot1", "slot3", "reset"]
+        );
+        d.set("slot3", &Value::LedColor(0, RED)).unwrap();
+        assert!(bus.log.lock().unwrap().contains(&(0xA1, 0xFF)));
+        d.set("timer", &Value::Number(500.0)).unwrap();
+        let log = bus.log.lock().unwrap().clone();
+        let last = |r| log.iter().rfind(|w| w.0 == r).unwrap().1;
+        for pair in [0xD1, 0xD3, 0xD5, 0xD7, 0xD9, 0xDB] {
+            assert_eq!([last(pair), last(pair + 1)], [0x01, 0xF4], "{pair:#04x}");
+        }
+    }
+
     #[test]
     fn per_led_blink_writes_its_timers_and_only_known_leds() {
         let mut s = state();
@@ -1710,17 +1906,21 @@ mod tests {
         (sent, slept, r)
     }
 
-    /// A bus that records writes, echoes reads (like the DIMMs) unless `mute`, and fails the
-    /// write numbered `fail_at`.
+    /// A bus that records writes, echoes reads (like the DIMMs) unless `mute`, fails reads with
+    /// the OS error `read_error`, and fails the write numbered `fail_at`.
     #[derive(Clone, Default)]
     struct FakeBus {
         log: std::sync::Arc<std::sync::Mutex<Vec<Write>>>,
         mute: bool,
+        read_error: Option<i32>,
         fail_at: Option<usize>,
     }
 
     impl Bus for FakeBus {
         fn read_byte_data(&self, reg: u8) -> io::Result<u8> {
+            if let Some(e) = self.read_error {
+                return Err(io::Error::from_raw_os_error(e));
+            }
             Ok(if self.mute { 0 } else { reg })
         }
         fn write_byte_data(&self, reg: u8, value: u8) -> io::Result<()> {
@@ -1742,6 +1942,47 @@ mod tests {
         let mut d = HyperxDram::new(adapter, &[1, 3]);
         d.bus = Some(Box::new(bus.clone()));
         d
+    }
+
+    /// #625: FURY sticks without lights have the same SPD.
+    #[test]
+    fn sticks_without_lights_offer_nothing_until_a_controller_answers() {
+        let ids = |d: &mut HyperxDram| -> Vec<String> {
+            let c = d.controls().unwrap();
+            c.into_iter().map(|c| c.id.to_string()).collect()
+        };
+        let nobody = FakeBus {
+            read_error: Some(libc::ENXIO),
+            ..FakeBus::default()
+        };
+        let other = FakeBus {
+            mute: true,
+            ..FakeBus::default()
+        };
+        for bus in [nobody, other] {
+            let mut d = dram_on(&bus);
+            assert_eq!(ids(&mut d), ["lights"]);
+            assert!(d.bus.is_none(), "the sticks' start is still to come");
+            let plan = d.scene(&Scene::Off);
+            assert!(
+                matches!(plan.fit, crate::model::Fit::Unsupported(_)) && plan.changes.is_empty()
+            );
+            assert!(d.set("mode", &Value::Index(STATIC)).is_err());
+            assert!(bus.log.lock().unwrap().is_empty(), "nothing written");
+            // one missed answer hides nothing for good
+            d.bus = Some(Box::new(FakeBus::default()));
+            assert_eq!(ids(&mut d), ["mode", "reset"]);
+            assert!(!d.scene(&Scene::Off).changes.is_empty());
+        }
+        // a busy bus says nothing about the sticks
+        let mut d = dram_on(&FakeBus {
+            read_error: Some(libc::EAGAIN),
+            ..FakeBus::default()
+        });
+        let e = d.controls().unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EAGAIN));
+        assert!(d.bus.is_none());
+        assert!(!d.scene(&Scene::Off).changes.is_empty());
     }
 
     #[test]
@@ -1806,7 +2047,7 @@ mod tests {
             Scene::Rainbow,
             Scene::TwoColour([255, 0, 0], [0, 0, 255]),
         ] {
-            for current in [None, Some(STATIC), Some(PER_LED), Some(PER_LED_BLINK)] {
+            for current in std::iter::once(None).chain((0..MODES.len()).map(Some)) {
                 let plan = scene_plan(&sc, &[1, 3], current);
                 assert!(!plan.cost.is_zero(), "{sc:?}");
                 // below the board's cheapest scene (0.5 s), so the RAM goes first (#198)
@@ -1818,7 +2059,7 @@ mod tests {
                 crate::scene::check_plan(&state(), &plan).unwrap_or_else(|e| panic!("{sc:?}: {e}"));
                 assert_eq!(plan.changes.last().unwrap().0, "mode", "{sc:?}: mode last");
                 let off_first = plan.changes[0] == ("mode".to_string(), Value::Index(OFF));
-                let per_led = matches!(current, Some(PER_LED | PER_LED_BLINK));
+                let per_led = current.is_some_and(|m| MODES[m].starts_with("Per-LED"));
                 assert_eq!(
                     off_first,
                     per_led || sc == Scene::Off,
@@ -1869,7 +2110,7 @@ mod tests {
             [b.clone(), b, two_colour_look()].concat()
         );
         // From a per-LED mode: Off first, then nothing until the mode write.
-        for start in [PER_LED, PER_LED_BLINK] {
+        for start in [PER_LED, PER_LED_BLINK, CHASE_DOWN, CHASE_UP] {
             let off = encode(Effect::Off);
             assert_eq!(
                 two_colour_scene_from(start),
@@ -2191,12 +2432,8 @@ mod tests {
             identify(&spd()),
             Some(Dimm {
                 part: "KF3600C18D4/16GX".into(),
-                fury: true
             })
         );
-        let mut predator = spd();
-        predator[359] = 0;
-        assert!(!identify(&predator).unwrap().fury);
     }
 
     #[test]
@@ -2207,7 +2444,9 @@ mod tests {
         other_vendor[321] = 0x2C;
         let mut other_part = spd();
         other_part[329..331].copy_from_slice(b"CM");
-        for s in [ddr5, other_vendor, other_part, vec![0; 100]] {
+        let mut predator = spd();
+        predator[359] = 0;
+        for s in [ddr5, other_vendor, other_part, predator, vec![0; 100]] {
             assert_eq!(identify(&s), None);
         }
     }

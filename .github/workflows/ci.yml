@@ -10,9 +10,17 @@ on:
 permissions:
   contents: read
 
+# A newer commit of the same branch ends the older run. Not in a release, which calls this workflow
+# and has the event workflow_dispatch.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
 jobs:
   ci:
     runs-on: ubuntu-latest
+    # A test that hangs would hold a release for six hours. The longest run took 15 minutes.
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: source

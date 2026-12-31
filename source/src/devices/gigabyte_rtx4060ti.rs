@@ -1,6 +1,6 @@
 //! Gigabyte GeForce RTX 4060 Ti Gaming OC 16G (PCI subsystem 1458:4112).
 //!
-//! RGB Fusion GPU controller at I2C 0x71 on "NVIDIA i2c adapter 1 at 1:00.0".
+//! RGB Fusion GPU controller at I2C 0x71 on the card's "NVIDIA i2c adapter 1".
 //! Framing follows Gigabyte Control Center's own captures on this card
 //! (OpenRGB issue #4047): every command is one 4-byte plain I2C write;
 //! identify is an 8-byte write followed by a 4-byte read.
@@ -17,7 +17,8 @@ use std::time::Duration;
 
 pub const PCI_DEVICE: (u16, u16) = (0x10de, 0x2805);
 pub const SUBSYSTEM: (u16, u16) = (0x1458, 0x4112);
-pub const ADAPTER_NAME: &str = "NVIDIA i2c adapter 1 at 1:00.0";
+/// The card's PCI address follows, for example `1:00.0`; it depends on the PC and the slot.
+const ADAPTER_PREFIX: &str = "NVIDIA i2c adapter 1 at ";
 pub const ADDRESS: u8 = 0x71;
 
 pub const IDENTIFY: [u8; 8] = [0xAB, 0, 0, 0, 0, 0, 0, 0];
@@ -139,14 +140,14 @@ fn find_adapter() -> io::Result<Option<Adapter>> {
     let mut found: Vec<_> = i2c::adapters().into_iter().filter(is_our_adapter).collect();
     if found.len() > 1 {
         return Err(io::Error::other(
-            "more than one matching adapter, refusing to guess",
+            "this PC has more than one of this graphics card, so RGB GUI controls none of them",
         ));
     }
     Ok(found.pop())
 }
 
 fn is_our_adapter(a: &Adapter) -> bool {
-    a.name == ADAPTER_NAME
+    a.name.starts_with(ADAPTER_PREFIX)
         && a.pci.is_some_and(|p| {
             (p.vendor, p.device) == PCI_DEVICE
                 && (p.subsystem_vendor, p.subsystem_device) == SUBSYSTEM
@@ -175,7 +176,7 @@ fn open_i2c(adapter: &Adapter) -> io::Result<Box<dyn Bus>> {
     match find_adapter()? {
         Some(now) if now.dev == adapter.dev => Ok(Box::new(I2c::open(&now, ADDRESS)?)),
         _ => Err(io::Error::other(
-            "the GPU's adapter changed since detection",
+            "the graphics card has moved since RGB GUI started; restart RGB GUI",
         )),
     }
 }
@@ -185,12 +186,17 @@ pub fn identify(bus: &dyn Bus) -> io::Result<Identity> {
     bus.write(&IDENTIFY)?;
     let mut reply = [0; 4];
     bus.read(&mut reply)?;
-    let id = parse_identify(reply).map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let id = parse_identify(reply).map_err(|_| {
+        io::Error::other(format!(
+            "the card's light controller gave an unexpected answer ({reply:02x?})"
+        ))
+    })?;
     if id != REFERENCE {
-        // shortcut: exact match until the first live identify passes; then match GCC
-        // (byte 0 AB, byte 3 in {03, 06, 0F}, firmware 1.0 only).
+        // An exact match on purpose. This card gave this reply (2026-12-22, #7), and the commands
+        // were only ever tried on it. GCC takes more: byte 3 in {03, 06, 0F}, firmware 1.0 only.
         return Err(io::Error::other(format!(
-            "unrecognised controller firmware {id:?}, not writing"
+            "RGB GUI doesn't know the firmware of this card's light controller ({:02x?}), so it changes nothing",
+            id.0
         )));
     }
     Ok(id)
@@ -201,7 +207,7 @@ struct Gpu {
     open: Open,
     bus: Option<Box<dyn Bus>>,
     firmware: Option<Identity>,
-    /// What we last wrote; the device can't report it.
+    /// What we last wrote in full; the device can't report it.
     state: Vec<Control>,
     /// The last change failed, so the card may show only part of it: Save would keep that for
     /// good (#336). Cleared by a change that was written in full.
@@ -209,10 +215,19 @@ struct Gpu {
     /// How long the PC had slept when a change was last written in full. A sleep since then may
     /// have brought back the card's saved lighting, which Save would store again (#431).
     slept: Option<Duration>,
+    /// Whether the last look sent is the saved one; None before the first change or save.
+    saved: Option<bool>,
+    /// The last look written in full, as its frames; empty before the first.
+    sent: Vec<[u8; 4]>,
+    /// The look in the card's memory, as `sent` had it at the last Save. Empty when unknown: also
+    /// after a failed change, which may have left a colour that equal frames don't send again.
+    stored: Vec<[u8; 4]>,
     /// `resume::asleep`, except in tests.
     asleep: fn() -> Duration,
 }
 
+/// The group of the save button, so that the reason why it's off stands right above it.
+const CARD: &str = "Card";
 const SAVE_OFF: &str = "saving is off, because the last change may be only partly on the card. Change the lighting again first";
 const SAVE_OFF_SLEPT: &str = "saving is off, because the card may have lost the last change while the PC slept. Change the lighting again first";
 
@@ -224,9 +239,6 @@ const DEFAULTS: [(&str, Value); 3] = [
     ("speed", Value::Number(6.0)),
     ("brightness", Value::Number(BRIGHTNESS_MAX as f32)),
 ];
-
-/// The controls whose values live on the card.
-const DEVICE_STATE: [&str; 4] = ["mode", "color", "speed", "brightness"];
 
 fn initial_state() -> Vec<Control> {
     let slider = |max: f32| Kind::Slider {
@@ -244,14 +256,23 @@ fn initial_state() -> Vec<Control> {
                 options: MODES.iter().map(|m| m.to_string()).collect(),
                 index: None,
             },
+        )
+        .help(
+            "The card can't report its lighting: \"\u{2014}\" means not known. Your first change also \
+             sets Static and full brightness, unless you choose those yourself. If the logo stays \
+             dark, choose a colour.",
         ),
         Control::new("color", "Colour", Kind::Color(None)),
         Control::new("speed", "Speed", slider(SPEED_MAX as f32)),
         Control::new("brightness", "Brightness", slider(BRIGHTNESS_MAX as f32)),
         Control::new("raw_color", "Raw colour", Kind::Toggle(Some(false))).help(
-            "Sends the colour exactly as chosen. Off, it's dimmed as Gigabyte Control Center does.",
+            "Off, colours are dimmed to 60\u{a0}% or less, as in Gigabyte Control Center. On, they're \
+             sent exactly as chosen, so they're brighter.",
         ),
-        Control::new("save", "Save to card", Kind::Action),
+        Control::new("save", "Save to card", Kind::Action)
+            .group(CARD)
+            .help("Keeps the lighting through a power-off. Changes you don't save are gone after one, and \
+                 the card shows what was saved last."),
     ]
 }
 
@@ -265,6 +286,9 @@ impl Gpu {
             state: initial_state(),
             change_failed: false,
             slept: None,
+            saved: None,
+            sent: vec![],
+            stored: vec![],
             asleep: resume::asleep,
         }
     }
@@ -290,21 +314,11 @@ impl Gpu {
         let bus = self.bus()?;
         let result = frames.iter().try_for_each(|f| bus.write(f));
         if result.is_err() {
-            // A partial sequence leaves the card in an unknown state.
+            // The page keeps the last look written in full, and every change sends a whole one.
             self.bus = None;
-            self.state = initial_state_keeping_host(&self.state);
         }
         result
     }
-}
-
-/// A fresh state that keeps host-only settings.
-fn initial_state_keeping_host(old: &[Control]) -> Vec<Control> {
-    let mut s = initial_state();
-    for c in s.iter_mut().filter(|c| !DEVICE_STATE.contains(&&*c.id)) {
-        c.kind = kind(old, &c.id).clone();
-    }
-    s
 }
 
 fn kind<'a>(state: &'a [Control], id: &str) -> &'a Kind {
@@ -374,6 +388,16 @@ fn commands(state: &[Control]) -> io::Result<Vec<[u8; 4]>> {
     Ok(cmds)
 }
 
+/// `frames` for comparing two looks: without the speed that Static and Cycle send but don't use.
+fn look(frames: &[[u8; 4]]) -> Vec<[u8; 4]> {
+    let unused = [Mode::Static as u8, Mode::ColorCycle as u8];
+    let speedless = |&f: &[u8; 4]| match f {
+        [0x88, mode, _, bright] if unused.contains(&mode) => [0x88, mode, 0, bright],
+        _ => f,
+    };
+    frames.iter().map(speedless).collect()
+}
+
 fn fill_defaults(state: &mut [Control]) {
     for (id, v) in &DEFAULTS {
         let c = state
@@ -403,22 +427,27 @@ impl Device for Gpu {
             (_, Some(OFF)) => matches!(&*c.id, "mode" | "save"),
             ("color" | "raw_color", Some(m)) => MODE_VALUES[m].uses_color(),
             // Cycle ignores speed on this card: 0 and 9 looked the same in the #26 sitting.
-            ("speed", Some(0 | 4)) | ("brightness", Some(1)) => false,
+            // Unknown: the first change makes it Static, and the slider would vanish while in use.
+            ("speed", None | Some(0 | 4)) | ("brightness", Some(1)) => false,
             _ => true,
         };
         let fw = self
             .firmware
             .map_or("Unknown until first change".into(), firmware);
         let mut list: Vec<_> = self.state.iter().filter(shown).cloned().collect();
-        let save = list.iter_mut().find(|c| c.id == "save");
-        if let Some(save) = save {
-            *save = save.clone().unavailable(self.save_off());
+        if let Some(at) = list.iter().position(|c| c.id == "save") {
+            let off = self.save_off();
+            list[at] = list[at].clone().unavailable(off);
+            // above the button, so that it's in sight with it (#914)
+            let status = match self.saved.filter(|_| off.is_none()) {
+                None => "Not known",
+                Some(false) => "Not saved",
+                Some(true) => "Saved",
+            };
+            let status = Control::new("status", "Status", Kind::Readout(status.into()));
+            list.insert(at, status.group(CARD));
         }
-        list.push(Control::new(
-            "firmware",
-            "Controller firmware",
-            Kind::Readout(fw),
-        ));
+        list.push(Control::new("firmware", "Controller firmware", Kind::Readout(fw)).group(CARD));
         Ok(list)
     }
 
@@ -433,7 +462,16 @@ impl Device for Gpu {
             // a press can already be queued when the change before it fails
             return match self.save_off() {
                 Some(why) => Err(refusal(io::ErrorKind::Other, why)),
-                None => self.write_all(&[SAVE]),
+                None => {
+                    self.stored.clear();
+                    self.write_all(&[SAVE])?;
+                    // after a sleep just before the write, the card stored what it woke up with
+                    if self.save_off().is_none() {
+                        self.stored.clone_from(&self.sent);
+                    }
+                    self.saved = Some(true);
+                    Ok(())
+                }
             };
         }
         // Raw colour is host-only: resend only when it changes what the card shows.
@@ -444,13 +482,22 @@ impl Device for Gpu {
             // before the first frame: a sleep between two of them counts too
             let slept = (self.asleep)();
             self.bus()?; // a failure here sent no frame, so Save stays as it was
+            self.saved = Some(false);
+            let stored = std::mem::take(&mut self.stored);
             let written = self.write_all(&frames);
             self.change_failed = written.is_err();
             written?;
             self.slept = Some(slept);
+            self.saved = Some(look(&frames) == look(&stored));
+            self.stored = stored;
+            self.sent = frames;
             if mode_of(&next) == Some(OFF) {
-                // Off is Static + black: that is now the card's colour.
-                apply_value(&mut next, "color", &Value::Color([0, 0, 0])).map_err(after_write)?;
+                // Off is Static + black: the card's colour now, but one the user chose is kept
+                // for the next effect, which sends it again.
+                if is_unknown(kind(&next, "color")) {
+                    let black = Value::Color([0, 0, 0]);
+                    apply_value(&mut next, "color", &black).map_err(after_write)?;
+                }
             } else {
                 fill_defaults(&mut next);
             }
@@ -476,11 +523,11 @@ fn scene_plan(scene: &Scene) -> ScenePlan {
         Scene::Static(c) => ScenePlan::exact(vec![bright, mode(0), color(c)]),
         Scene::Rainbow => ScenePlan::close(
             vec![bright, mode(4)],
-            "the card's own colour cycle, where red shows only briefly",
+            "as the card's own colour cycle, where red shows only briefly",
         ),
         Scene::TwoColour(a, _) => ScenePlan::close(
             vec![mode(1), color(a)],
-            "one zone and no two-colour effect: the logo pulses in the first colour",
+            "the card has one zone and no two-colour effect: the logo pulses in the first colour",
         ),
     }
 }
@@ -490,6 +537,8 @@ mod tests {
     use super::*;
     use crate::model::apply as set;
     use crate::transport::i2c::PciId;
+
+    const ADAPTER_NAME: &str = "NVIDIA i2c adapter 1 at 1:00.0";
 
     fn adapter(name: &str, sub: (u16, u16)) -> Adapter {
         Adapter {
@@ -701,22 +750,27 @@ mod tests {
     }
 
     #[test]
-    fn partial_write_failure_forgets_device_state_and_reopens() {
+    fn a_failed_write_keeps_the_last_whole_look_and_reopens() {
         let mut g = gpu();
         g.set("raw_color", &Value::Bool(true)).unwrap();
         g.set("color", &Value::Color([9, 9, 9])).unwrap();
         take_log();
+        let before = g.state.clone();
         FAKE.with_borrow_mut(|f| f.fail_at = Some(1)); // the 88 frame
         assert!(g.set("brightness", &Value::Number(10.0)).is_err());
-        assert!(DEVICE_STATE.iter().all(|id| is_unknown(kind(&g.state, id))));
-        assert_eq!(kind(&g.state, "raw_color"), &Kind::Toggle(Some(true)));
+        assert_eq!(g.state, before);
         assert!(g.bus.is_none());
-        g.set("mode", &Value::Index(4)).unwrap();
-        assert_eq!(
-            take_log()[1],
-            IDENTIFY.to_vec(),
-            "re-identified after reopening"
-        );
+        take_log();
+        g.set("brightness", &Value::Number(10.0)).unwrap();
+        let retried = take_log();
+        assert_eq!(retried[0], IDENTIFY.to_vec(), "after reopening");
+        let mut look = before;
+        apply_value(&mut look, "brightness", &Value::Number(10.0)).unwrap();
+        assert_eq!(retried[1..], commands(&look).unwrap());
+        // a failed Save changes no lighting
+        FAKE.with_borrow_mut(|f| f.fail_at = Some(0));
+        assert!(g.set("save", &Value::Trigger).is_err());
+        assert_eq!(g.state, look);
     }
 
     #[test]
@@ -764,7 +818,6 @@ mod tests {
             take_log();
             assert_eq!(save(&mut g).unavailable.as_deref(), Some(SAVE_OFF));
             // nor does what never reaches the card turn it on again
-            g.set("raw_color", &Value::Bool(frame == 0)).unwrap();
             g.set("speed", &Value::Number(99.0)).unwrap_err();
             let refused = g.set("save", &Value::Trigger).unwrap_err();
             assert_eq!(refused.to_string(), SAVE_OFF);
@@ -780,6 +833,85 @@ mod tests {
         g.set("save", &Value::Trigger).unwrap_err();
         g.set("save", &Value::Trigger).unwrap();
         assert_eq!(take_log(), [IDENTIFY.to_vec(), SAVE.to_vec()]);
+    }
+
+    #[test]
+    fn a_line_above_save_says_whether_the_look_is_saved() {
+        let status = |g: &mut Gpu| {
+            let list = g.controls().unwrap();
+            let save = list.iter().position(|c| c.id == "save").unwrap();
+            assert_eq!(list[save - 1].id, "status", "in sight with the button");
+            match &list[save - 1].kind {
+                Kind::Readout(s) => s.clone(),
+                k => panic!("{k:?}"),
+            }
+        };
+        let mut g = gpu();
+        assert_eq!(status(&mut g), "Not known", "the card can't be read");
+        g.set("color", &Value::Color([0xFF, 0, 0])).unwrap();
+        assert_eq!(status(&mut g), "Not saved");
+        g.set("save", &Value::Trigger).unwrap();
+        assert_eq!(status(&mut g), "Saved");
+        take_log();
+        FAKE.with_borrow_mut(|f| f.fail_at = Some(1));
+        g.set("mode", &Value::Index(1)).unwrap_err();
+        assert_eq!(status(&mut g), "Not known", "the change may be half there");
+        g.set("mode", &Value::Index(1)).unwrap();
+        assert_eq!(status(&mut g), "Not saved");
+    }
+
+    #[test]
+    fn the_saved_look_chosen_again_is_saved() {
+        const RAINBOW: Value = Value::Index(4);
+        const BREATHING: Value = Value::Index(1);
+        let status = |g: &mut Gpu| {
+            let list = g.controls().unwrap();
+            let status = list.into_iter().find(|c| c.id == "status").unwrap();
+            match status.kind {
+                Kind::Readout(s) => s,
+                k => panic!("{k:?}"),
+            }
+        };
+        let after = |g: &mut Gpu, control: &str, value: Value| {
+            g.set(control, &value).unwrap();
+            status(g)
+        };
+        let mut g = gpu();
+        // a Save before any change stores a look the app doesn't know
+        assert_eq!(after(&mut g, "save", Value::Trigger), "Saved");
+        assert_eq!(after(&mut g, "mode", Value::Index(0)), "Not saved");
+        assert_eq!(after(&mut g, "mode", RAINBOW), "Not saved");
+        assert_eq!(after(&mut g, "save", Value::Trigger), "Saved");
+        assert_eq!(after(&mut g, "mode", RAINBOW), "Saved");
+        assert_eq!(after(&mut g, "mode", Value::Index(OFF)), "Not saved");
+        assert_eq!(after(&mut g, "mode", RAINBOW), "Saved");
+        // a change that failed on the way may have left something else on the card
+        take_log();
+        FAKE.with_borrow_mut(|f| f.fail_at = Some(1));
+        g.set("mode", &BREATHING).unwrap_err();
+        assert_eq!(after(&mut g, "mode", RAINBOW), "Not saved");
+        assert_eq!(after(&mut g, "save", Value::Trigger), "Saved");
+        // nor is the card's memory known after a Save that failed
+        take_log();
+        FAKE.with_borrow_mut(|f| f.fail_at = Some(0));
+        g.set("save", &Value::Trigger).unwrap_err();
+        assert_eq!(after(&mut g, "mode", RAINBOW), "Not saved");
+        // a speed set for Flash is none of Cycle's or Static's, but Flash keeps it
+        const FLASH: Value = Value::Index(2);
+        g.set("color", &Value::Color([0xFF, 0, 0])).unwrap();
+        for (look, speed) in [(RAINBOW, 3), (Value::Index(0), 4)] {
+            g.set("mode", &look).unwrap();
+            assert_eq!(after(&mut g, "save", Value::Trigger), "Saved");
+            assert_eq!(after(&mut g, "mode", FLASH), "Not saved");
+            g.set("speed", &Value::Number(speed.into())).unwrap();
+            assert_eq!(after(&mut g, "mode", look.clone()), "Saved");
+            take_log();
+            assert_eq!(after(&mut g, "mode", FLASH), "Not saved");
+            assert!(take_log().contains(&vec![0x88, Mode::Flashing as u8, speed, 0x63]));
+            // where the speed is used it counts
+            assert_eq!(after(&mut g, "save", Value::Trigger), "Saved");
+            assert_eq!(after(&mut g, "speed", Value::Number(5.0)), "Not saved");
+        }
     }
 
     #[test]
@@ -809,6 +941,26 @@ mod tests {
         assert_eq!(take_log().last(), Some(&SAVE.to_vec()));
     }
 
+    /// #1095: the PC slept between Save's check and its write.
+    #[test]
+    fn a_sleep_inside_a_save_leaves_the_saved_look_unknown() {
+        thread_local!(static READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+        let mut g = gpu();
+        let red = Value::Color([0xFF, 0, 0]);
+        g.set("color", &red).unwrap();
+        g.slept = Some(Duration::ZERO);
+        g.asleep = || {
+            READS.set(READS.get() + 1);
+            Duration::from_secs(if READS.get() == 1 { 0 } else { 60 })
+        };
+        g.set("save", &Value::Trigger).unwrap();
+        g.set("color", &red).unwrap();
+        assert_eq!(g.saved, Some(false), "not known to be the saved one");
+        g.set("save", &Value::Trigger).unwrap();
+        g.set("color", &red).unwrap();
+        assert_eq!(g.saved, Some(true));
+    }
+
     #[test]
     fn id_uses_adapter_name_not_bus_number() {
         assert_eq!(
@@ -818,14 +970,19 @@ mod tests {
     }
 
     #[test]
-    fn adapter_match_needs_exact_name_and_subsystem() {
+    fn adapter_match_needs_adapter_1_and_the_subsystem_at_any_address() {
         assert!(is_our_adapter(&adapter(ADAPTER_NAME, SUBSYSTEM)));
         assert!(!is_our_adapter(&adapter(
             "NVIDIA i2c adapter 3 at 1:00.0",
             SUBSYSTEM
         )));
         assert!(!is_our_adapter(&adapter(
-            "NVIDIA i2c adapter 1 at 2:00.0",
+            "NVIDIA i2c adapter 11 at 1:00.0",
+            SUBSYSTEM
+        )));
+        // the address depends on the PC and the slot
+        assert!(is_our_adapter(&adapter(
+            "NVIDIA i2c adapter 1 at 7:00.0",
             SUBSYSTEM
         )));
         assert!(!is_our_adapter(&adapter(ADAPTER_NAME, (0x1458, 0x4111))));
@@ -897,12 +1054,22 @@ mod tests {
     }
 
     #[test]
-    fn off_sends_black_and_a_later_colour_mode_stays_black_until_set() {
+    fn the_colour_comes_back_after_off() {
         let mut g = gpu();
         g.set("color", &Value::Color([0xFF, 0, 0])).unwrap();
         g.set("mode", &Value::Index(OFF)).unwrap();
         let shown: Vec<_> = g.controls().unwrap().into_iter().map(|c| c.id).collect();
-        assert_eq!(shown, ["mode", "save", "firmware"]);
+        assert_eq!(shown, ["mode", "status", "save", "firmware"]);
+        assert_eq!(take_log().last().unwrap(), &vec![0x40, 0x00, 0x00, 0x00]);
+        assert_eq!(kind(&g.state, "color"), &Kind::Color(Some([0xFF, 0, 0])));
+        g.set("mode", &Value::Index(0)).unwrap();
+        assert_eq!(take_log().last().unwrap(), &vec![0x40, 0x99, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn without_a_known_colour_off_leaves_black() {
+        let mut g = gpu();
+        g.set("mode", &Value::Index(OFF)).unwrap();
         assert_eq!(kind(&g.state, "color"), &Kind::Color(Some([0, 0, 0])));
         take_log();
         g.set("mode", &Value::Index(0)).unwrap();
@@ -919,35 +1086,36 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let mut g = gpu();
-        let all = [
+        let without_speed = [
             "mode",
             "color",
-            "speed",
             "brightness",
             "raw_color",
+            "status",
             "save",
             "firmware",
         ];
-        assert_eq!(ids(&mut g), all);
+        assert_eq!(ids(&mut g), without_speed, "the effect is unknown");
         set(&mut g.state, "mode", &Value::Index(0)).unwrap();
+        assert_eq!(ids(&mut g), without_speed);
+        set(&mut g.state, "mode", &Value::Index(1)).unwrap();
         assert_eq!(
             ids(&mut g),
             [
                 "mode",
                 "color",
-                "brightness",
+                "speed",
                 "raw_color",
+                "status",
                 "save",
                 "firmware"
             ]
         );
-        set(&mut g.state, "mode", &Value::Index(1)).unwrap();
+        set(&mut g.state, "mode", &Value::Index(4)).unwrap();
         assert_eq!(
             ids(&mut g),
-            ["mode", "color", "speed", "raw_color", "save", "firmware"]
+            ["mode", "brightness", "status", "save", "firmware"]
         );
-        set(&mut g.state, "mode", &Value::Index(4)).unwrap();
-        assert_eq!(ids(&mut g), ["mode", "brightness", "save", "firmware"]);
         assert_eq!(MODE_VALUES[4], Mode::ColorCycle);
         let fw = g.controls().unwrap().pop().unwrap().kind;
         assert_eq!(fw, Kind::Readout("Unknown until first change".into()));

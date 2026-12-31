@@ -1,24 +1,32 @@
 //! Connects the Slint UI to the I/O worker: converts the device model into the UI's
 //! structs and turns UI callbacks into worker commands.
 
+use crate::animation::{self, AnimationState};
 use crate::grid::GridState;
 use crate::keymap;
 use crate::macros::{self, MacroState};
 use crate::picture::{self, PictureState};
+use crate::record;
 use crate::{
-    AppWindow, Backend, Binding, Control, ControlKind, Device, DeviceState, Key, SavedScene,
-    SceneRow, Tray,
+    AppWindow, Backend, Control, ControlKind, Device, DeviceState, Key, SavedScene, SceneRow, Tray,
 };
+use i_slint_core::item_tree::{ItemRc, ItemTreeRc, ParentItemTraversalMode};
+use i_slint_core::items::TextInput;
+use i_slint_core::lengths::{LogicalRect, LogicalSize};
 use rgbgui::config;
 use rgbgui::model::Fit;
 use rgbgui::model::{self, Kind, Rgb, Scene, Value};
 use rgbgui::scene::SceneResult;
+use rgbgui::tray_host;
 use rgbgui::worker::{self, Command, Status, Update};
-use slint::winit_030::{WinitWindowAccessor, winit::window::UserAttentionType};
+use slint::winit_030::winit::keyboard::{KeyCode, PhysicalKey};
+use slint::winit_030::winit::{self, event::WindowEvent};
+use slint::winit_030::{EventResult, WinitWindowAccessor, winit::window::UserAttentionType};
 use slint::{
     Color, ComponentHandle, Model, ModelExt, ModelRc, SharedString, Timer, TimerMode, VecModel,
 };
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
@@ -37,6 +45,8 @@ pub struct Connection {
     worker: Arc<Mutex<Option<worker::Worker>>>,
     /// What the tray shows; Arc/Mutex because the worker's reply closure updates it.
     tray: Arc<Mutex<TrayState>>,
+    #[cfg(test)]
+    macros: Arc<Mutex<MacroState>>,
 }
 
 type AtExit = (
@@ -110,12 +120,29 @@ impl Connection {
         self._refresh.stop();
     }
 
+    /// A key event as the window hands it to `record_key`: tests have no real window.
+    #[cfg(test)]
+    pub(crate) fn key(&self, ui: &AppWindow, key: KeyCode, down: bool, repeat: bool) -> bool {
+        let key = PhysicalKey::Code(key);
+        record_key(&ui.as_weak(), &self.macros, key, down, repeat)
+    }
+
     /// Sends a command through the Link, numbered like every other command, so its replies
     /// settle what was sent before it. Returns whether it was queued: not once `finish` has
     /// closed the channel. Callable from any thread (#143's socket requests).
     pub fn sender(&self) -> impl Fn(Command) -> bool + Send + Sync + 'static {
         let link = self.link.clone();
         move |c| link.lock().unwrap().send(c).is_some()
+    }
+
+    /// Whether the tray's icon can be seen now, for `insist`: call it in the event loop.
+    pub fn icon_there(&self) -> impl Fn() -> bool + Clone + Send + Sync + 'static {
+        let state = self.tray.clone();
+        move || {
+            let tray = state.lock().unwrap().tray.clone();
+            tray.and_then(|t| t.upgrade())
+                .is_some_and(|t| t.get_shown() && tray_host::ready(tray_host::TIMEOUT))
+        }
     }
 
     /// Makes the worker drop what is still queued, from any thread: for a signal, whose sender
@@ -132,6 +159,12 @@ impl Connection {
         let _ = AT_EXIT.set((self.link.clone(), self.worker.clone(), closer));
         // SAFETY: a plain function, which doesn't unwind.
         unsafe { libc::atexit(on_exit) };
+        // When the display goes away, Slint 1.19 frees its connection while its clipboard thread
+        // still uses it, and that crash would cut off `finish` (#978). A reference that is never
+        // given back keeps the connection until the process ends. The testing backend has none.
+        let _ = slint::winit_030::invoke_from_active_event_loop(|event_loop| {
+            std::mem::forget(event_loop.owned_display_handle());
+        });
     }
 
     /// Closes the command channel and lets the worker drain it. After `limit`, the worker
@@ -171,58 +204,306 @@ fn quick_scene(i: i32) -> Option<Scene> {
     QUICK_SCENES.get(i).map(|q| q.1)
 }
 
-/// How long the tray-host check may take.
-const TRAY_HOST_TIMEOUT: Duration = Duration::from_secs(1);
-
-/// Whether a tray host is there: the StatusNotifierItem watcher answers on the session bus
-/// within `TRAY_HOST_TIMEOUT` and says a host is registered (a watcher can be up before any
-/// host, an exec-once race on Hyprland, and then no icon shows). Asked again when the window
-/// closes (#231), since a host can go away while the app runs. Slint registers the tray on the UI thread with blocking D-Bus calls
-/// and no timeout, so a watcher that's running but frozen (a hung waybar) would hang startup
-/// before the first frame, with the instance lock held. No watcher at all fails fast.
-// shortcut: a watcher that freezes between this check and Slint's registration still hangs
-// startup; closing that needs Slint to register off the UI thread or with a timeout.
-pub(crate) fn tray_host_ready() -> bool {
-    let answer = || -> zbus::Result<bool> {
-        let bus = zbus::blocking::connection::Builder::session()?
-            .method_timeout(TRAY_HOST_TIMEOUT)
-            .build()?;
-        let reply = bus.call_method(
-            Some("org.kde.StatusNotifierWatcher"),
-            "/StatusNotifierWatcher",
-            Some("org.freedesktop.DBus.Properties"),
-            "Get",
-            &(
-                "org.kde.StatusNotifierWatcher",
-                "IsStatusNotifierHostRegistered",
-            ),
-        )?;
-        let value: zbus::zvariant::OwnedValue = reply.body().deserialize()?;
-        Ok(bool::try_from(value)?)
-    };
-    answer().unwrap_or(false)
-}
-
 /// Brings the window forward from minimized, hidden or another workspace: un-minimize, show,
 /// then ask the compositor for focus (on Wayland only that works: xdg-activation focuses the
-/// window or marks it urgent; Hyprland: misc:focus_on_activate). A window shown from hidden
+/// window or, as on Hyprland, only marks it urgent). A window shown from hidden
 /// has no platform window until the loop has run, so the focus request then waits a moment.
 /// For a second launch (#107) and the tray.
 pub fn bring_forward(ui: &AppWindow) -> Result<(), slint::PlatformError> {
     // asked for while closing waits on device writes: stay (see `on_close`)
     ui.global::<Backend>().set_finishing(false);
     ui.global::<Backend>().set_unsaved("".into());
-    ui.window().set_minimized(false);
+    present(ui)
+}
+
+fn present(ui: &AppWindow) -> Result<(), slint::PlatformError> {
+    let window = ui.window();
+    window.set_minimized(false);
+    ui.global::<Backend>().set_out_of_sight(false);
+    // on Wayland a hidden window is made anew, and Slint 1.19 then leaves out its limits, that
+    // it was maximized, and a size the app didn't set itself (#984)
+    let usual = SIZE
+        .get()
+        .filter(|_| window.is_maximized() || window.is_fullscreen() || MAXIMIZE.get());
+    let size = usual.unwrap_or_else(|| window.size().to_logical(window.scale_factor()));
+    let maximize = usual.is_some() && (window.is_maximized() || MAXIMIZE.get());
+    // X11 keeps the window, but it's the same if the window manager forgot this (#1037)
+    let hidden = window.with_winit_window(|_| ()).is_none() && size.width > 0.0
+        || usual.is_some()
+            && !window.is_visible()
+            && window.with_winit_window(|w| w.is_maximized()) == Some(false);
+    if hidden && usual.is_some() {
+        close_popups(ui); // before the size changes, see `before_resize`
+    }
+    // a place still waiting is the right one: Slint has moved the page since
+    let mut was = PLACE.take().map(|(p, _)| p).or_else(|| place(ui));
+    if let Some(p) = was.as_mut().filter(|_| maximize) {
+        p.whole = [false; 2]; // only a step: what's out of sight in it stays there
+    }
+    // two redraws: on X11 the resize comes only inside the first
+    PLACE.set(was.map(|p| (p, 2)));
+    if hidden {
+        // on Wayland hiding makes Slint 1.19.1 forget which layouts a text belongs to, and a text
+        // that changes later keeps its old room (#1050). A new scale has them all measured again.
+        // Not needed once Slint has its commit 984bee0a9 (#15414 there).
+        let scale_factor = window.scale_factor();
+        for scale_factor in [scale_factor * 2.0, scale_factor] {
+            window
+                .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor });
+        }
+        window.set_size(size);
+        MAXIMIZE.set(maximize);
+    }
     ui.show()?;
+    // showing a visible window again makes Slint 1.19 forget a pending redraw: it froze on X11 (#540)
+    ui.window().request_redraw();
     if focus(ui).is_none() {
         let weak = ui.as_weak();
         Timer::single_shot(Duration::from_millis(50), move || {
             if let Some(ui) = weak.upgrade() {
+                ui.window().with_winit_window(|w| {
+                    let (width, height) = (ui.get_least_width(), ui.get_least_height());
+                    let least = slint::LogicalSize::new(width, height)
+                        .to_physical(ui.window().scale_factor());
+                    w.set_min_inner_size(Some(winit::dpi::PhysicalSize::new(
+                        least.width,
+                        least.height,
+                    )));
+                });
                 focus(&ui);
             }
         });
     }
     Ok(())
+}
+
+thread_local! {
+    /// The window's last size while it was neither maximized nor full screen, to go back to
+    /// (#1006). None on Hyprland, which calls every window maximized: there it must not be asked
+    /// for.
+    pub static SIZE: Cell<Option<slint::LogicalSize>> = const { Cell::new(None) };
+    /// The window made anew was maximized. It is again only once the desktop has placed it: GNOME
+    /// would else go back to a place under its top bar.
+    static MAXIMIZE: Cell<bool> = const { Cell::new(false) };
+    /// The page's place before a resize, and at how many redraws to go back to it.
+    pub static PLACE: Cell<Option<(Place, u8)>> = const { Cell::new(None) };
+    /// Frames `insist` still waits for, and its timer: a second click starts both again.
+    static FRAMES: Cell<u8> = const { Cell::new(0) };
+    static INSIST: Timer = Timer::default();
+}
+
+/// For the tray, whose click no toolkit hands on as the user's wish to the compositor: many then
+/// only mark a window that asks for the focus. They do show one that was hidden, so a window
+/// that has neither the focus after a moment nor is in sight is hidden and shown (#986). In
+/// sight it stays: a tiling compositor would give it another place. Only with the tray's icon
+/// there: without it, hiding the window ends the app. A second launch (#1016) asks `may_hide`.
+pub fn insist(ui: &AppWindow, may_hide: impl Fn() -> bool + 'static) {
+    // Wayland tells only by asking for no frames that a window is out of sight. The first redraw
+    // comes in any case, each further one once the compositor has shown the one before. Some
+    // (niri) ask unseen windows for one a second, so one alone proves nothing.
+    FRAMES.set(3);
+    ui.window().with_winit_window(|w| w.request_redraw());
+    let weak = ui.as_weak();
+    let decide = move || {
+        let unseen = FRAMES.take() > 0;
+        if let Some(ui) = weak.upgrade()
+            && ui.window().is_visible()
+            // (only on Wayland winit can't tell whether a window is visible; the window test has
+            // no winit window)
+            && ui.window().with_winit_window(|w| {
+                !w.has_focus() && (unseen || w.is_visible().is_some())
+            }) != Some(false)
+            && may_hide()
+        {
+            show_again(&ui);
+        }
+    };
+    INSIST.with(|t| t.start(TimerMode::SingleShot, Duration::from_millis(300), decide));
+}
+
+/// Not `bring_forward`, which takes an open question back: this only moves the window.
+pub fn show_again(ui: &AppWindow) {
+    hide(ui);
+    let _ = present(ui);
+}
+
+/// Hides the window so that the next show brings it to the current workspace, as it was.
+fn hide(ui: &AppWindow) {
+    note_maximized(ui);
+    let _ = ui.hide();
+    if let Err(e) = withdraw(ui) {
+        eprintln!("rgbgui: the window may stay on its workspace: {e}");
+    }
+}
+
+/// Before the window is hidden: marco and openbox then forget that it was maximized (#1037).
+/// Slint only looks when the size changes, which it doesn't always on Xfce.
+fn note_maximized(ui: &AppWindow) {
+    let maximized = ui.window().with_winit_window(|w| w.is_maximized());
+    // (one that is still to be maximized stays so)
+    MAXIMIZE.set(SIZE.get().is_some() && (MAXIMIZE.get() || maximized == Some(true)));
+}
+
+/// On X11, tells the window manager that the window was hidden. Some (marco, openbox) unmap the
+/// windows of other workspaces themselves, so hiding one there causes no event, and they take the
+/// next show as a request for attention only. ICCCM 4.1.4 asks for this message; winit 0.30 sends
+/// none (#1037).
+fn withdraw(ui: &AppWindow) -> Result<(), Box<dyn std::error::Error>> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{ConnectionExt, EventMask, UNMAP_NOTIFY_EVENT, UnmapNotifyEvent};
+    let id = |w: &winit::window::Window| match w.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(h) => u32::try_from(h.window).ok(),
+        RawWindowHandle::Xcb(h) => Some(h.window.get()),
+        _ => None,
+    };
+    let Some(window) = ui.window().with_winit_window(id).flatten() else {
+        return Ok(()); // Wayland
+    };
+    let (x11, screen) = x11rb::connect(None)?;
+    let root = x11.setup().roots[screen].root;
+    let event = UnmapNotifyEvent {
+        response_type: UNMAP_NOTIFY_EVENT,
+        sequence: 0,
+        event: root,
+        window,
+        from_configure: false,
+    };
+    let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+    // waits for the answer: the show that follows goes over winit's own connection
+    x11.send_event(false, root, mask, event)?.check()?;
+    Ok(())
+}
+
+/// Where the page stands.
+#[derive(Clone, Copy)]
+pub struct Place {
+    page: [f32; 2],
+    /// Whether a resize may move the page for the focused control, sideways and down: it was
+    /// wholly in sight, or for down only cut off at a side (#1082).
+    whole: [bool; 2],
+}
+
+/// `None` without a control that has the focus.
+pub fn place(ui: &AppWindow) -> Option<Place> {
+    let window = slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window());
+    window.focus_item.borrow().upgrade()?;
+    let backend = ui.global::<Backend>();
+    Some(Place {
+        page: [backend.get_page_x(), backend.get_page_y()],
+        whole: out_of_sight(ui).map_or([false; 2], |(way, own, pane)| {
+            [way == [0.0; 2], way[1] == 0.0 && own.intersects(&pane)]
+        }),
+    })
+}
+
+/// How far the focused control has to move to be wholly in sight, right and down, where it stands
+/// and the pane it's in. One that has no room comes to the pane's top or left edge; sideways only
+/// if its start isn't in sight, as the page would cut off the start of every line (#1082).
+fn out_of_sight(ui: &AppWindow) -> Option<([f32; 2], LogicalRect, LogicalRect)> {
+    const STOP: ParentItemTraversalMode = ParentItemTraversalMode::StopAtPopups;
+    const RING: f32 = 2.0; // the sliders' FocusRing stands out by it
+    let in_window = |i: &ItemRc| {
+        let geometry = i.geometry();
+        LogicalRect::new(i.map_to_window(geometry.origin), geometry.size)
+    };
+    let window = slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window());
+    let opener = opener_of_field(ui);
+    let popup = opener.is_some();
+    let item = opener.or_else(|| window.focus_item.borrow().upgrade())?;
+    // Slint 1.19 has the focus on an item in the control's top left corner: without a width in a
+    // button, without any size in a slider
+    let at = item.geometry().size;
+    let mut own = if at.is_empty() && !popup {
+        let ring = if at.height > 0.0 { 0.0 } else { RING };
+        in_window(&item.parent_item(STOP)?).inflate(ring, ring)
+    } else {
+        in_window(&item)
+    };
+    let size = ui.window().size().to_logical(ui.window().scale_factor());
+    let mut pane = LogicalRect::from_size(LogicalSize::new(size.width, size.height));
+    // the outermost that clips is the page's or the list's pane; one in it, as a text field's, goes
+    // with the page and only cuts the control
+    let mut clip = None;
+    let mut next = item.parent_item(STOP);
+    while let Some(parent) = next {
+        if parent.borrow().as_ref().clips_children()
+            && let Some(inner) = clip.replace(in_window(&parent))
+        {
+            own = own.intersection(&inner).unwrap_or(own);
+        }
+        next = parent.parent_item(STOP);
+    }
+    if let Some(clip) = clip {
+        // in a window too low for any of the page, its place in the page's pane counts
+        pane = pane.intersection(&clip).unwrap_or(clip);
+    }
+    let way = |start: f32, end: f32, from: f32, to: f32| {
+        if end - start > to - from || start < from - 0.5 {
+            from - start
+        } else if end > to + 0.5 {
+            to - end
+        } else {
+            0.0 // half a pixel is rounding
+        }
+    };
+    let starts = own.min_x() >= pane.min_x() - 0.5 && own.min_x() < pane.max_x();
+    let x = match own.width() > pane.width() && starts {
+        true => 0.0,
+        false => way(own.min_x(), own.max_x(), pane.min_x(), pane.max_x()),
+    };
+    let y = way(own.min_y(), own.max_y(), pane.min_y(), pane.max_y());
+    Some(([x, y], own, pane))
+}
+
+/// The item that an open pop-up belongs to, while a text field in the pop-up has the focus.
+fn opener_of_field(ui: &AppWindow) -> Option<ItemRc> {
+    let window = slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window());
+    let field = window.focus_item.borrow().upgrade()?;
+    field.downcast::<TextInput>()?;
+    let popups = window.active_popups();
+    let popup = popups.last()?;
+    ItemTreeRc::ptr_eq(&popup.component, field.item_tree())
+        .then(|| popup.parent_item.upgrade())
+        .flatten()
+}
+
+/// Before Slint takes a new size (in physical pixels): closes every open pop-up and says where the
+/// page is. Slint 1.19 leaves most pop-ups where they are, so one could be out of sight and still
+/// have the keyboard (#1039). Later than here, one whose opener is then out of sight would give
+/// the focus to the device list.
+/// One with a text field stays if only the height changes: a touch screen's keyboard comes up for
+/// that field and makes the window lower (#1047). Such a pop-up has to follow its opener.
+pub fn before_resize(ui: &AppWindow, width: u32, height: u32) -> Option<Place> {
+    let was = ui.window().size();
+    if was.width != width || was.height != height && opener_of_field(ui).is_none() {
+        close_popups(ui);
+    }
+    place(ui)
+}
+
+/// Slint 1.19 scrolls to the focused control at every resize, also when a window is shown again
+/// (#1022): to one that was out of sight too, before the lines of the page wrap anew, and only to
+/// the corner of a slider or button. So the page goes back to where it was, also sideways (a tile
+/// can be narrower than the page), and then only as far as a control that was wholly in sight
+/// needs to stay so (#1052).
+pub fn keep_place(ui: &AppWindow, was: Place) {
+    let to = |page: [f32; 2]| {
+        ui.global::<Backend>().set_page_x(page[0]);
+        ui.global::<Backend>().set_page_y(page[1]);
+    };
+    to(was.page);
+    let Some((way, at, _)) = out_of_sight(ui) else {
+        return;
+    };
+    let [x, y] = [0, 1].map(|i| if was.whole[i] { way[i] } else { 0.0 });
+    if [x, y] == [0.0; 2] {
+        return;
+    }
+    to([was.page[0] + x, was.page[1] + y]);
+    if out_of_sight(ui).is_some_and(|(_, now, _)| now == at) {
+        to(was.page); // it isn't on the page
+    }
 }
 
 fn focus(ui: &AppWindow) -> Option<()> {
@@ -257,14 +538,10 @@ fn show_file_notices(ui: &AppWindow) {
         .set_file_notice(config::notices().into());
 }
 
-/// Creates the tray icon and wires it to the window and the worker. `None` when no tray host
-/// answers in time (see `tray_host_ready`) or the icon can't be made: the app then runs as
-/// usual.
+/// Creates the tray icon and wires it to the window and the worker. It shows once a tray host
+/// is there (see `tray_host`), which can be later than the app (#618). `None` when it can't be
+/// made: the app then runs as usual.
 pub fn tray(ui: &AppWindow, connection: &Connection) -> Option<Tray> {
-    if !tray_host_ready() {
-        eprintln!("rgbgui: no tray host answered within {TRAY_HOST_TIMEOUT:?}; no tray icon");
-        return None;
-    }
     let tray = Tray::new().ok()?;
     tray.set_close_to_tray(keep_running());
     let (window, icon) = (ui.as_weak(), tray.as_weak());
@@ -297,16 +574,54 @@ pub fn tray(ui: &AppWindow, connection: &Connection) -> Option<Tray> {
     let window = ui.as_weak();
     tray.on_show_window(move || {
         if let Some(ui) = window.upgrade() {
+            let shown = ui.window().is_visible();
             let _ = bring_forward(&ui);
+            if shown {
+                insist(&ui, || true);
+            }
         }
     });
-    tray.on_quit(ask_to_quit(ui, connection, false));
+    let window = ui.as_weak();
+    let ask = ask_to_quit(ui, connection, false);
+    tray.on_quit(move || {
+        let shown = window.upgrade().is_some_and(|ui| ui.window().is_visible());
+        ask();
+        if shown
+            && let Some(ui) = window.upgrade()
+            && (ui.global::<Backend>().get_finishing()
+                || !ui.global::<Backend>().get_unsaved().is_empty())
+        {
+            insist(&ui, || true);
+        }
+    });
     let mut state = connection.tray.lock().unwrap();
     state.tray = Some(tray.as_weak());
     tray.set_saved(ModelRc::new(VecModel::from(tray_names(&state.saved))));
     drop(state);
-    tray.show().ok()?;
+    if tray_host::ready(tray_host::TIMEOUT) {
+        tray.show().ok()?;
+        tray.set_shown(true);
+    } else {
+        // Slint shows an icon by itself on the event loop's first turn, and one that fails then
+        // never comes back: hidden before that, it waits for `show`
+        tray.hide().ok()?;
+        let limit = tray_host::TIMEOUT;
+        eprintln!("rgbgui: no tray host answered within {limit:?}; the icon shows once one does");
+        let icon = tray.as_weak();
+        tray_host::when_ready(move || {
+            let _ = icon.upgrade_in_event_loop(|tray| {
+                tray.set_shown(tray.show().is_ok());
+            });
+        });
+    }
     Some(tray)
+}
+
+/// Whether closing the window hides it: only while the icon is there to bring it back. Hiding
+/// the window before the icon has come (#750), or after its host went (waybar quit, #231), would
+/// end the app without a question, or leave it running invisibly; close quits as usual then.
+pub fn hides_to_tray(tray: &Tray, host_ready: impl FnOnce() -> bool) -> bool {
+    tray.get_shown() && tray.get_close_to_tray() && host_ready()
 }
 
 /// The tray's Quit: closes the window as if keep-running were off. With device writes still
@@ -318,21 +633,30 @@ pub fn ask_to_quit(
 ) -> impl Fn() + 'static {
     let (weak, l) = (ui.as_weak(), connection.link.clone());
     move || {
-        let Some(ui) = weak.upgrade() else { return };
-        let idle = l.lock().unwrap().idle();
-        if !idle {
-            let _ = bring_forward(&ui);
+        if let Some(ui) = weak.upgrade() {
+            close_to_quit(&ui, &l, drop_edits);
         }
-        ui.global::<Backend>().set_finishing(true);
-        {
-            let mut link = l.lock().unwrap();
-            link.quitting = true;
-            link.drop_edits = drop_edits;
-            link.closing = None; // a barrier from before may not cover the latest writes
-        }
-        ui.window()
-            .dispatch_event(slint::platform::WindowEvent::CloseRequested);
     }
+}
+
+/// Closes the window to quit, whatever keep-running says. Call it with the Link unlocked.
+fn close_to_quit(ui: &AppWindow, l: &Mutex<Link>, drop_edits: bool) {
+    // the question or the cover needs the keys, and this close doesn't pass the winit filter
+    ui.global::<Backend>().invoke_macro_record(false, false);
+    let idle = l.lock().unwrap().idle();
+    if !idle {
+        close_popups(ui); // before the cover takes the focus, as each gives it back to the page
+        let _ = bring_forward(ui);
+    }
+    ui.global::<Backend>().set_finishing(true);
+    {
+        let mut link = l.lock().unwrap();
+        link.quitting = true;
+        link.drop_edits = drop_edits;
+        link.closing = None; // a barrier from before may not cover the latest writes
+    }
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::CloseRequested);
 }
 
 /// Closes every open pop-up, menu and drop-down list. Slint has no public call for it; one that
@@ -341,8 +665,8 @@ pub fn close_popups(ui: &AppWindow) {
     slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window()).close_all_popups();
 }
 
-/// What quitting now would lose, one line each (#447): the drivers' unsaved edits, and the
-/// macro and the key being edited here.
+/// What quitting now would lose, one line each (#447): the drivers' unsaved edits, animation
+/// uploads still running (#319), and the macro and the key being edited here.
 fn unsaved(ui: &AppWindow, drivers: &HashMap<String, String>) -> String {
     let backend = ui.global::<Backend>();
     let devices: Vec<Device> = backend.get_devices().iter().collect();
@@ -352,8 +676,15 @@ fn unsaved(ui: &AppWindow, drivers: &HashMap<String, String>) -> String {
     };
     let edits = |d: &Device| Some(on(&d.id, drivers.get(d.id.as_str())?));
     let mut lost: Vec<String> = devices.iter().filter_map(edits).collect();
+    let cut = "the animation still uploading, which stays incomplete until you upload it again";
+    lost.extend(
+        devices
+            .iter()
+            .filter(|d| uploading(d))
+            .map(|d| on(&d.id, cut)),
+    );
     let edit = backend.get_macro_edit();
-    if edit.dirty {
+    if edit.dirty || edit.recording {
         lost.push(on(&edit.device, &format!("changes to {}", edit.name)));
     }
     let edit = backend.get_grid_edit();
@@ -361,7 +692,7 @@ fn unsaved(ui: &AppWindow, drivers: &HashMap<String, String>) -> String {
         && let Some(grid) = find(&backend.get_devices(), &edit.device, &edit.control)
     {
         let key = grid.keys.row_data(index(edit.key)).unwrap_or_default();
-        let what = format!("changes to {}, key {}", grid.label, key.label);
+        let what = format!("changes to {}, key {}", grid.label, key.name);
         lost.push(on(&edit.device, &what));
     }
     lost.join("\n")
@@ -379,8 +710,9 @@ fn unsaved(ui: &AppWindow, drivers: &HashMap<String, String>) -> String {
 /// (`bring_forward`) cancels the close. `quit` stays
 /// the only way out, so the instance is marked closing before the loop stops (#107).
 ///
-/// Before quitting it asks about edits that would be lost (`unsaved`, #447). "Close anyway", a
-/// signal and a lost display don't ask.
+/// Before quitting it asks about edits and uploads that would be lost (`unsaved`, #447). If the
+/// last of them is an upload that ends whole meanwhile, it quits without an answer (#319).
+/// "Close anyway", a signal and a lost display don't ask.
 pub fn on_close(
     ui: &AppWindow,
     connection: &Connection,
@@ -406,6 +738,8 @@ pub fn on_close(
             if let Some(ui) = weak.upgrade() {
                 ui.global::<Backend>().set_finishing(false);
                 ui.global::<Backend>().set_unsaved("".into());
+                ui.global::<Backend>().set_out_of_sight(true);
+                hide(&ui); // the answer below would do only a part of it (#1103)
             }
             return slint::CloseRequestResponse::HideWindow;
         }
@@ -440,7 +774,11 @@ pub fn on_close(
         if link.closing.is_none() || !finishing {
             link.closing = link.send(Command::Refresh);
         }
+        drop(link);
         if let Some(ui) = weak.upgrade() {
+            if !finishing {
+                close_popups(&ui); // as in close_to_quit
+            }
             ui.global::<Backend>().set_finishing(true);
         }
         slint::CloseRequestResponse::KeepWindowShown
@@ -458,6 +796,18 @@ pub fn on_close(
         l.lock().unwrap().abandon = true;
         quit();
     });
+}
+
+/// Whether an animation upload runs on the device (#319).
+fn uploading(d: &Device) -> bool {
+    let mut controls = d.controls.iter();
+    controls.any(|c| c.kind == ControlKind::Animation && c.on)
+}
+
+/// Whether the device's last upload was sent whole, by the driver's own words: "Sent 2 frames …"
+fn sent_whole(d: &Device) -> bool {
+    let mut controls = d.controls.iter();
+    controls.any(|c| c.kind == ControlKind::Animation && !c.on && c.text.starts_with("Sent "))
 }
 
 /// One line on what a scene did, for the tray tooltip and stderr: how many devices show it,
@@ -478,7 +828,7 @@ fn scene_summary(results: &[SceneResult], name: impl Fn(&str) -> String) -> Stri
         .map(|r| name(&r.device))
         .collect();
     if !close.is_empty() {
-        line += &format!(" (approximately on {})", close.join(", "));
+        line += &format!(" (details on the Scenes page for {})", close.join(", "));
     }
     let missed: Vec<String> = results
         .iter()
@@ -518,7 +868,8 @@ fn tray_status(
         s += &format!(" · {reading} being read");
     }
     if attention > 0 {
-        s += &format!(" · {attention} need attention");
+        let need = if attention == 1 { "needs" } else { "need" };
+        s += &format!(" · {attention} {need} attention");
     }
     if let Some(scene) = scene {
         s += &format!("\n{scene}");
@@ -540,26 +891,43 @@ fn scene_from(kind: i32, a: Rgb, b: Rgb) -> Option<Scene> {
     })
 }
 
+/// The scene that is picked on the Scenes page.
+fn picked_scene(ui: &AppWindow) -> Option<Scene> {
+    let b = ui.global::<Backend>();
+    let (first, second) = (rgb(b.get_scene_a()), rgb(b.get_scene_b()));
+    scene_from(b.get_scene_kind(), first, second)
+}
+
 /// A saved scene as the page shows it: kind, colours for its solid chips, and a description.
 fn saved_row(name: &str, scene: &Scene) -> SavedScene {
-    let (kind, a, b, text) = match *scene {
-        Scene::Off => (0, [0; 3], [0; 3], "Off".to_string()),
-        Scene::Static(c) => (1, c, c, format!("One colour {}", hex(color(c)))),
-        Scene::Rainbow => (2, [0; 3], [0; 3], "Rainbow".to_string()),
-        Scene::TwoColour(a, b) => (
-            3,
-            a,
-            b,
-            format!("Two colours {}, {}", hex(color(a)), hex(color(b))),
-        ),
+    let (kind, a, b) = match *scene {
+        Scene::Off => (0, [0; 3], [0; 3]),
+        Scene::Static(c) => (1, c, c),
+        Scene::Rainbow => (2, [0; 3], [0; 3]),
+        Scene::TwoColour(a, b) => (3, a, b),
     };
     SavedScene {
         name: name.into(),
         kind,
         a: color(a),
         b: color(b),
-        text: text.into(),
+        text: scene_words(scene).into(),
     }
+}
+
+/// A scene in the page's words, with its colours.
+fn scene_words(scene: &Scene) -> String {
+    match *scene {
+        Scene::Off => "Off".into(),
+        Scene::Static(c) => format!("One colour {}", hex(color(c))),
+        Scene::Rainbow => "Rainbow".into(),
+        Scene::TwoColour(a, b) => format!("Two colours {}, {}", hex(color(a)), hex(color(b))),
+    }
+}
+
+/// What the Scenes page says while the scene is under way.
+fn sent(scene: &Scene) -> SharedString {
+    format!("{}: sent to the devices…", scene_words(scene)).into()
 }
 
 /// The tray's saved entries: the first `TRAY_SAVED` names; the rest are on the page.
@@ -569,12 +937,16 @@ fn tray_names(saved: &[(String, Scene)]) -> Vec<SharedString> {
 }
 
 /// The page's one-line summary of a scene's result, announced to a screen reader.
-fn results_summary(results: &[SceneResult]) -> String {
+fn results_summary(scene: &Scene, results: &[SceneResult]) -> String {
     let shown = results
         .iter()
         .filter(|r| r.error.is_none() && !matches!(r.fit, Fit::Unsupported(_)))
         .count();
-    format!("Shown on {shown} of {}", devices(results.len()))
+    format!(
+        "{}: shown on {shown} of {}",
+        scene_words(scene),
+        devices(results.len())
+    )
 }
 
 /// One device's line in a scene's result: the dot (see `SceneRow`) and what happened, in the
@@ -583,7 +955,7 @@ fn result_row(r: &SceneResult) -> (DeviceState, String) {
     match (&r.error, &r.fit) {
         (Some(e), _) => (DeviceState::Error, format!("Failed: {e}")),
         (None, Fit::Unsupported(why)) => (DeviceState::Disconnected, format!("Not shown: {why}")),
-        (None, Fit::Close(why)) => (DeviceState::Permission, format!("Approximately: {why}")),
+        (None, Fit::Close(why)) => (DeviceState::Permission, format!("Shown, but {why}")),
         (None, Fit::Exact) => (DeviceState::Ok, "Shown".into()),
     }
 }
@@ -614,21 +986,21 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
         weak.upgrade().inspect(show_file_notices);
     });
     let send = {
-        let link = link.clone();
+        let (weak, link) = (ui.as_weak(), link.clone());
         move |scene: Scene| {
-            link.lock().unwrap().send(Command::Scene(scene));
+            // until the result comes: the last scene's would pass for this one's, and one that
+            // reads the same wouldn't be announced (#666)
+            let done = link.lock().unwrap().send(Command::Scene(scene));
+            if let (Some(_), Some(ui)) = (done, weak.upgrade()) {
+                ui.global::<Backend>().set_scene_summary(sent(&scene));
+            }
         }
     };
 
     let (weak, s) = (ui.as_weak(), send.clone());
     backend.on_apply_scene(move || {
         let Some(ui) = weak.upgrade() else { return };
-        let b = ui.global::<Backend>();
-        if let Some(scene) = scene_from(
-            b.get_scene_kind(),
-            rgb(b.get_scene_a()),
-            rgb(b.get_scene_b()),
-        ) {
+        if let Some(scene) = picked_scene(&ui) {
             s(scene);
         }
     });
@@ -651,24 +1023,31 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
     });
     let st = state.clone();
     backend.on_scene_name_check(move |name, _count| {
-        let state = st.lock().unwrap();
-        let known = state.saved.iter().any(|(n, _)| *n == name.as_str());
-        match rgbgui::scene::valid_name(&name) {
-            Err(e) => e.into(),
-            Ok(()) if !known && state.saved.len() >= rgbgui::scene::MAX_SAVED => format!(
-                "{} scenes are saved already: delete one first",
-                rgbgui::scene::MAX_SAVED
-            )
-            .into(),
-            Ok(()) => SharedString::new(),
+        let checked = rgbgui::scene::can_save(&st.lock().unwrap().saved, &name);
+        checked.err().unwrap_or_default().into()
+    });
+    backend.on_scene_name_spoken(|name, error| {
+        if name.is_empty() {
+            return rgbgui::scene::NAME_SHAPE.into();
         }
+        // without the name, or each letter typed would have the whole rule read again (#1091)
+        error
+            .replacen(&format!("{:?} isn't", name.as_str()), "This isn't", 1)
+            .into()
     });
     let st = state.clone();
-    backend.on_scene_saved_index(move |name| {
+    let weak = ui.as_weak();
+    // whether the scene saved under a name, if there is one, is the picked one
+    let saved_as_picked = move |name: &str| {
+        let picked = picked_scene(&weak.upgrade()?);
         let state = st.lock().unwrap();
-        let at = state.saved.iter().position(|(n, _)| *n == name.as_str());
-        at.map_or(-1, |i| i as i32)
-    });
+        let (_, scene) = state.saved.iter().find(|(n, _)| n == name)?;
+        Some(Some(*scene) == picked)
+    };
+    let as_picked = saved_as_picked.clone();
+    backend.on_scene_replaces(move |name| as_picked(&name) == Some(false));
+    // (in a binding, reading the picked scene makes it follow the kind and the colours)
+    backend.on_scene_is_saved(move |name, _count| saved_as_picked(&name) == Some(true));
     // Saving writes scenes.conf (and fsyncs): only on a click, never per keystroke.
     // shortcut: the write runs on the UI thread and can wait on config's SAVING lock while
     // the worker saves settings.conf; move it off the UI thread if that ever shows as a stall.
@@ -676,15 +1055,11 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
     backend.on_save_scene(move |name| {
         let Some(ui) = weak.upgrade() else { return };
         let b = ui.global::<Backend>();
-        let Some(scene) = scene_from(
-            b.get_scene_kind(),
-            rgb(b.get_scene_a()),
-            rgb(b.get_scene_b()),
-        ) else {
+        let Some(scene) = picked_scene(&ui) else {
             return;
         };
         let page = st.lock().unwrap().saved.clone();
-        let saved = rgbgui::scene::save_named(&mut page.clone(), &name, scene).and_then(|()| {
+        let saved = rgbgui::scene::can_save(&page, &name).and_then(|()| {
             rgbgui::scene::store_saved(&page, &name, Some(scene)).map_err(|e| e.to_string())
         });
         match saved {
@@ -692,6 +1067,7 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
                 st.lock().unwrap().saved = list;
                 b.set_scene_save_error(SharedString::new());
                 r();
+                b.invoke_say(format!("{name}: saved").into());
             }
             Err(e) => b.set_scene_save_error(e.into()),
         }
@@ -706,9 +1082,10 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
         match rgbgui::scene::store_saved(&page, name, None) {
             Ok(list) => {
                 st.lock().unwrap().saved = list;
-                ui.global::<Backend>()
-                    .set_scene_save_error(SharedString::new());
+                let b = ui.global::<Backend>();
+                b.set_scene_save_error(SharedString::new());
                 r();
+                b.invoke_say(format!("{name}: deleted").into());
             }
             Err(e) => ui
                 .global::<Backend>()
@@ -735,6 +1112,8 @@ pub fn connect(ui: &AppWindow) -> Connection {
     let tray_state = Arc::new(Mutex::new(TrayState::default()));
     let t = tray_state.clone();
     let pictures = Arc::new(Mutex::new(PictureState::default()));
+    let animations = Arc::new(Mutex::new(AnimationState::default()));
+    let an = animations.clone();
     let macro_state = Arc::new(Mutex::new(MacroState::default()));
     let weak = ui.as_weak();
     let grid = Arc::new(Mutex::new(GridState::default()));
@@ -745,35 +1124,64 @@ pub fn connect(ui: &AppWindow) -> Connection {
         grid.clone(),
     );
     let (tx, worker) = worker::spawn(move |mut update| {
-        {
+        let (target, refused, under_way) = {
             let mut link = l.lock().unwrap();
+            let target = link.target(&update);
+            let refused = link.refused(&update);
             link.replied(&update);
             link.keep_open_values(&mut update);
-        }
+            (target, refused, link.scene)
+        };
         ps.lock().unwrap().observe(&update);
         gs.lock().unwrap().observe(&update);
-        ms.lock().unwrap().observe(&update);
+        let started = an.lock().unwrap().observe(&update);
+        let saved = {
+            let mut macros = ms.lock().unwrap();
+            let before = macros.view();
+            macros.observe(&update);
+            macro_saved(&before, &macros.view(), &update)
+        };
         let Some(ui) = weak.upgrade() else { return };
+        // also one from the tray or `--scene`, which the page didn't send itself (#844, #915)
+        if let Some((_, scene)) = under_way {
+            ui.global::<Backend>().set_scene_summary(sent(&scene));
+        }
         show_file_notices(&ui);
         publish_picture(&ui, &ps.lock().unwrap());
+        if started {
+            ui.global::<Backend>()
+                .set_animation(an.lock().unwrap().view());
+        }
         publish_macro(&ui, ms.lock().unwrap().view());
         let model = ui.global::<Backend>().get_devices();
         let Some(devices) = model.as_any().downcast_ref::<VecModel<Device>>() else {
             return;
         };
+        let ended = restore_ended(&model, target.as_deref(), &update);
+        let done = action_done(target.as_deref(), &update);
+        let before = outcomes(&ui);
+        // the device whose change this reply refuses, and the banner it has
+        let refused_by = match &update {
+            Update::Device(d) if refused.as_ref().is_some_and(|c| !c.is_empty()) => {
+                Some(d.id.clone())
+            }
+            _ => None,
+        };
+        let banner = message_shown(&ui);
+        let running: Vec<SharedString> = devices.iter().filter(uploading).map(|d| d.id).collect();
         match update {
             Update::Devices(list) => {
                 // any list, an empty one too, ends "Looking for devices…"
                 let first = !ui.global::<Backend>().get_devices_listed();
                 ui.global::<Backend>().set_devices_listed(true);
-                sync_devices(devices, rows(list, first))
+                sync_all(&ui, devices, rows(list, first))
             }
-            Update::Device(state) => sync_one(devices, state, true),
+            Update::Device(state) => sync_one(&ui, devices, device(state), refused.as_deref()),
             // a pushed event syncs like a refresh: a failed read in it is no refused write
-            Update::Pushed(state) => sync_one(devices, state, false),
+            Update::Pushed(state) => sync_one(&ui, devices, device(state), None),
             // The rows go to the Scenes page, the summary to the tray tooltip and stderr; each
             // written device already updated above.
-            Update::Scene { results, .. } => {
+            Update::Scene { scene, results, .. } => {
                 let name = |id: &str| {
                     devices
                         .iter()
@@ -793,13 +1201,68 @@ pub fn connect(ui: &AppWindow) -> Connection {
                     })
                     .collect();
                 let b = ui.global::<Backend>();
-                b.set_scene_results(ModelRc::new(VecModel::from(rows)));
-                b.set_scene_summary(results_summary(&results).into());
+                // else a scene sent since is under way, and the page names that one
+                if under_way.is_none() {
+                    b.set_scene_results(ModelRc::new(VecModel::from(rows)));
+                    b.set_scene_summary(results_summary(&scene, &results).into());
+                }
                 let line = scene_summary(&results, name);
                 eprintln!("rgbgui: {line}");
                 t.lock().unwrap().scene = Some(line);
             }
         }
+        follow_grid(&ui, &mut gs.lock().unwrap());
+        let mut link = l.lock().unwrap();
+        mark_pending(&model, &link);
+        hold_batch_errors(devices, &link);
+        let batch = Some(std::mem::take(&mut link.applied)).filter(|s| !s.is_empty());
+        // one sentence for each reply: what the user did last says more than the lines it changed
+        let said = batch.map(SharedString::from).or(ended).or(saved);
+        // an animation's upload can end while another page is open (#1147)
+        let said = said.or_else(|| {
+            let mut ended = devices
+                .iter()
+                .filter(|d| running.contains(&d.id) && !uploading(d));
+            let kind = |c: &Control| c.kind == ControlKind::Animation;
+            let text = ended.next()?.controls.iter().find(kind)?.text;
+            (!text.is_empty()).then_some(text)
+        });
+        let said = said.or_else(|| {
+            let after = outcomes(&ui)?;
+            let done = done.filter(|(device, _)| *device == after.0.as_str());
+            new_outcomes(before?, after).or(done.map(|(_, said)| said))
+        });
+        // The banner is silent when it stays the same: the same refusal once more is said here. Not
+        // each in a batch of several, whose banner says at the end how many there were.
+        let said = said.or_else(|| {
+            let id =
+                refused_by.filter(|id| link.batches.get(id).is_none_or(|b| b.writes.len() < 2))?;
+            let (device, message) = message_shown(&ui).filter(|b| Some(b) == banner.as_ref())?;
+            (device == id.as_str() && !message.is_empty()).then_some(message)
+        });
+        if let Some(said) = said {
+            let backend = ui.global::<Backend>();
+            if backend.get_applied() == said {
+                backend.invoke_say(said); // or the same words again would stay silent
+            } else {
+                backend.set_applied(said);
+            }
+        }
+        // an open quit question: an upload that ends meanwhile can't be cut short any more
+        let backend = ui.global::<Backend>();
+        let mut quit = false;
+        if !backend.get_unsaved().is_empty() {
+            let lost = unsaved(&ui, &link.unsaved);
+            // nothing left to ask once it was sent whole; one that broke off says why on its page
+            quit = lost.is_empty()
+                && !running.is_empty()
+                && running
+                    .iter()
+                    .all(|id| devices.iter().any(|d| d.id == *id && sent_whole(&d)));
+            backend.set_unsaved(lost.into());
+        }
+        drop(link);
+        // after hold_batch_errors, whose errors count too
         let state = t.lock().unwrap();
         if let Some(tray) = state.tray.as_ref().and_then(|w| w.upgrade()) {
             let reading = devices.iter().filter(|d| d.reading).count();
@@ -807,11 +1270,6 @@ pub fn connect(ui: &AppWindow) -> Connection {
             tray.set_status(tray_status(&list, reading, state.scene.as_deref()).into());
         }
         drop(state);
-        follow_grid(&ui, &mut gs.lock().unwrap());
-        let link = l.lock().unwrap();
-        mark_pending(&model, &link);
-        hold_batch_errors(devices, &link);
-        drop(link);
         // A screen cooling down after an upload reads as disabled; ask again shortly rather
         // than at the next periodic refresh, so it's usable as soon as it is (for 30 s after
         // a write, so a screen disabled for another reason isn't polled for ever).
@@ -819,7 +1277,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
             d.controls
                 .iter()
                 .any(|c| c.kind == ControlKind::Picture && c.disabled)
-        });
+        }) && !model.iter().any(|d| uploading(&d));
         // one poll at a time: every update while cooling (a slider drag) would start another
         let mut pictures = ps.lock().unwrap();
         if cooling && pictures.cooling() && !pictures.polling {
@@ -832,7 +1290,11 @@ pub fn connect(ui: &AppWindow) -> Connection {
         }
         drop(pictures);
         // last, with no lock held: closing again runs on_close, which locks the Link
-        close_when_drained(&ui, &l);
+        if quit {
+            close_to_quit(&ui, &l, false);
+        } else {
+            close_when_drained(&ui, &l);
+        }
     });
 
     link.lock().unwrap().tx = Some(tx);
@@ -844,8 +1306,13 @@ pub fn connect(ui: &AppWindow) -> Connection {
         l.lock().unwrap().send(Command::Refresh);
     });
 
-    let l = link.clone();
+    let (l, weak) = (link.clone(), ui.as_weak());
     let send = move |device: SharedString, control: SharedString, value: Value| {
+        if let Some(ui) = weak.upgrade() {
+            let action = matches!(value, Value::Trigger).then(|| format!("{device}/{control}"));
+            let backend = ui.global::<Backend>();
+            backend.set_pressed(action.unwrap_or_default().into());
+        }
         l.lock().unwrap().set(&device, &control, value)
     };
     let s = send.clone();
@@ -857,13 +1324,31 @@ pub fn connect(ui: &AppWindow) -> Connection {
     let s = send.clone();
     backend.on_set_choice(move |d, c, i| s(d, c, Value::Index(index(i))));
     let s = send.clone();
-    backend.on_trigger(move |d, c| s(d, c, Value::Trigger));
-    let s = send.clone();
-    backend.on_set_binding(move |d, c, b, a| s(d, c, Value::Binding(index(b), index(a))));
+    let (l, weak) = (link.clone(), ui.as_weak());
+    backend.on_trigger(move |d, c| {
+        s(d, c, Value::Trigger);
+        if let Some(ui) = weak.upgrade() {
+            let backend = ui.global::<Backend>();
+            backend.set_applied("".into()); // or the same result again would stay silent
+            mark_pending(&backend.get_devices(), &l.lock().unwrap());
+        }
+    });
     scenes_page(ui, &link, &tray_state);
     backend.on_color_hex(|c| hex(c).into());
     backend.set_version(env!("CARGO_PKG_VERSION").into());
     backend.on_ink(|c| ink(rgb(c)));
+    backend.on_color_of(|text, or| {
+        parse_hex(&text).map_or(or, |[r, g, b]| Color::from_rgb_u8(r, g, b))
+    });
+    let brushes = Rc::new(RefCell::new(HashMap::new()));
+    let kept = brushes.clone();
+    backend.on_strip_brush(move |strip| {
+        let red = Color::from_rgb_u8(0xFF, 0, 0);
+        kept.borrow().get(&strip).copied().unwrap_or(red)
+    });
+    backend.on_keep_strip_brush(move |strip, c| {
+        brushes.borrow_mut().insert(strip, c);
+    });
     let usages = keymap::usages();
     backend.set_usage_names(model(usages.iter().map(|u| u.name.clone())));
     let page = |p: i32| usages.iter().filter(move |u| u.code >> 16 == p);
@@ -910,9 +1395,27 @@ pub fn connect(ui: &AppWindow) -> Connection {
         )
     });
     macro_callbacks(ui, &link, &macro_state);
+    record_callbacks(ui, &macro_state);
     backend.on_selected_count(|keys| {
         let selected = |i: &usize| keys.row_data_tracked(*i).is_some_and(|k| k.selected);
         (0..keys.row_count()).filter(selected).count() as i32
+    });
+    let weak = ui.as_weak();
+    let pause = Timer::default(); // one for all: a text put there meanwhile takes this one's place
+    backend.on_say(move |text| {
+        let Some(ui) = weak.upgrade() else { return };
+        // empty for a moment, or the same words again would stay silent
+        ui.global::<Backend>().set_applied("".into());
+        let weak = weak.clone();
+        pause.start(
+            TimerMode::SingleShot,
+            Duration::from_millis(50),
+            move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.global::<Backend>().set_applied(text.clone());
+                }
+            },
+        );
     });
     backend.on_neighbour(|keys, i, dx, dy| neighbour(&keys.iter().collect::<Vec<_>>(), i, dx, dy));
 
@@ -925,10 +1428,10 @@ pub fn connect(ui: &AppWindow) -> Connection {
         }
     };
     picture_callbacks(ui, &link, &pictures, found.clone());
+    animation_callbacks(ui, &link, &animations, found.clone());
     grid_callbacks(ui, &link, &grid, found.clone());
     // LED writes: a strip's are dropped past its count as the device will have it when they
-    // run (see `Link::led_fits`). `shown` is the count the UI shows, for strips only.
-    let shown = |c: &Control| (c.kind == ControlKind::Strip).then_some(c.value as usize);
+    // run (see `Link::led_fits`).
     let s = send.clone();
     let (l, weak) = (link.clone(), ui.as_weak());
     backend.on_set_led_count(move |d, c, n| {
@@ -942,48 +1445,42 @@ pub fn connect(ui: &AppWindow) -> Connection {
         if let Some(control) = f(&d, &c) {
             l.lock()
                 .unwrap()
-                .led(&d, &c, index(i), rgb(v), shown(&control));
+                .led(&d, &c, index(i), rgb(v), shown_leds(&control));
         }
     });
-    let (f, l) = (found.clone(), link.clone());
+    let (f, l, weak) = (found.clone(), link.clone(), ui.as_weak());
     backend.on_fill_leds(move |d, c, v| {
-        if let Some(control) = f(&d, &c) {
-            let mut link = l.lock().unwrap();
-            for led in leds(&control) {
-                link.led(&d, &c, led, rgb(v), shown(&control));
-            }
+        if let (Some(control), Some(ui)) = (f(&d, &c), weak.upgrade()) {
+            ui.global::<Backend>().set_applied("".into()); // see on_set_selected_keys
+            l.lock().unwrap().fill(&d, &control, rgb(v));
         }
     });
-    let (l, f) = (link.clone(), found.clone());
+    let (l, f, weak) = (link.clone(), found.clone(), ui.as_weak());
     backend.on_set_selected_keys(move |d, c, v| {
-        let keys = f(&d, &c)
-            .map(|c| c.keys.iter().collect())
-            .unwrap_or(Vec::<Key>::new());
-        // one batch, so a key's refusal stays on the banner past the next key's success
+        let (Some(control), Some(ui)) = (f(&d, &c), weak.upgrade()) else {
+            return;
+        };
+        let backend = ui.global::<Backend>();
+        backend.set_applied("".into()); // or the same words a second time would stay silent
         let mut link = l.lock().unwrap();
-        let first = link.sent + 1;
-        for k in keys.iter().filter(|k| k.selected) {
-            link.set(&d, &c, Value::KeyValue(index(k.led), v));
-        }
-        link.batch(&d, first);
+        link.apply(&d, &control, |key| Value::KeyValue(key, v));
+        mark_pending(&backend.get_devices(), &link);
     });
     let (l, weak) = (link.clone(), ui.as_weak());
     backend.on_apply_action(move |d, c, named, chord| {
         let Some(ui) = weak.upgrade() else { return };
-        let devices = ui.global::<Backend>().get_devices();
+        let backend = ui.global::<Backend>();
+        let devices = backend.get_devices();
         let Some(control) = find(&devices, &d, &c).filter(|c| !c.disabled) else {
             return;
         };
+        backend.set_applied("".into());
         let action = match usize::try_from(named) {
             Ok(i) => model::Action::Named(i),
             Err(_) => model::Action::Keys(chord.iter().map(|u| u as u32).collect()),
         };
         let mut link = l.lock().unwrap();
-        let first = link.sent + 1;
-        for k in control.keys.iter().filter(|k| k.selected) {
-            link.set(&d, &c, Value::Action(index(k.led), action.clone()));
-        }
-        link.batch(&d, first);
+        link.apply(&d, &control, |key| Value::Action(key, action.clone()));
         mark_pending(&devices, &link);
     });
     let f = found.clone();
@@ -1003,7 +1500,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
         let Some(control) = value else { return };
         let mut link = l.lock().unwrap();
         match from_text(&control, index(i), &text) {
-            Some(Value::LedColor(led, rgb)) => link.led(&d, &c, led, rgb, shown(&control)),
+            Some(Value::LedColor(led, rgb)) => link.led(&d, &c, led, rgb, shown_leds(&control)),
             Some(value) => link.set(&d, &c, value),
             None => return,
         }
@@ -1017,6 +1514,8 @@ pub fn connect(ui: &AppWindow) -> Connection {
         _refresh: refresh,
         worker: Arc::new(Mutex::new(Some(worker))),
         tray: tray_state,
+        #[cfg(test)]
+        macros: macro_state,
     }
 }
 
@@ -1037,11 +1536,122 @@ fn close_when_drained(ui: &AppWindow, link: &Arc<Mutex<Link>>) {
     }
 }
 
+/// The device on the page and its banner's message.
+fn message_shown(ui: &AppWindow) -> Option<(SharedString, SharedString)> {
+    let backend = ui.global::<Backend>();
+    let selected = index(backend.get_selected());
+    let d = backend.get_devices().row_data(selected)?;
+    (!backend.get_scenes_page()).then_some((d.id, d.message))
+}
+
+/// The device whose action this reply answers, and what a screen reader hears if the reply shows
+/// no other result: nothing after a refusal, which the banner says. An action's reply comes when
+/// it has ended; uploads, whose reply only says that they started, aren't of this kind.
+fn action_done(target: Option<&str>, update: &Update) -> Option<(String, SharedString)> {
+    let Update::Device(d) = update else {
+        return None;
+    };
+    let mut controls = d.controls.iter();
+    let c = controls.find(|c| Some(c.id.as_str()) == target && c.kind == Kind::Action)?;
+    (d.status == Status::Ok).then(|| (d.id.clone(), format!("{}: done", c.label).into()))
+}
+
+/// What a screen reader hears once the device has a saved macro: nothing after a refusal, which
+/// the banner says.
+fn macro_saved(
+    before: &crate::MacroEdit,
+    after: &crate::MacroEdit,
+    update: &Update,
+) -> Option<SharedString> {
+    let Update::Device(d) = update else {
+        return None;
+    };
+    let taken = before.saving && !after.saving && !after.dirty;
+    (taken && before.device == d.id.as_str()).then(|| format!("{}: saved", before.name).into())
+}
+
+/// What a screen reader hears when a restore has ended: its result, also the same one as before,
+/// and also where the row with it is out of sight, below the button at the page's end. Nothing
+/// when it was refused before it began: the banner says why, and the row still has the result of
+/// the one before. Call it before the update reaches `shown`.
+fn restore_ended(
+    shown: &ModelRc<Device>,
+    target: Option<&str>,
+    update: &Update,
+) -> Option<SharedString> {
+    let Update::Device(d) = update else {
+        return None;
+    };
+    let line = |id: &str| {
+        let c = d.controls.iter().find(|c| c.id == id)?;
+        match &c.kind {
+            Kind::Readout(text) => Some((&c.label, text)),
+            _ => None,
+        }
+    };
+    let (label, note) = line("restore_note").filter(|_| target == Some("factory_restore"))?;
+    let old = find(shown, &d.id, "restore_note");
+    if d.status != Status::Ok && old.is_some_and(|old| old.text == note.as_str()) {
+        return None;
+    }
+    let left = line("restore_left").map_or(String::new(), |(l, text)| format!(". {l}: {text}"));
+    Some(format!("{label}: {note}{left}").into())
+}
+
+/// The device on the page and its lines that a screen reader hears when they change (see
+/// `announced`).
+fn outcomes(ui: &AppWindow) -> Option<(SharedString, Vec<String>)> {
+    let backend = ui.global::<Backend>();
+    if backend.get_scenes_page() {
+        return None;
+    }
+    let devices = backend.get_devices();
+    outcome_lines(devices.row_data(index(backend.get_selected()))?)
+}
+
+/// `None` before the device's first values, which are no news. While it's gone it keeps its last
+/// lines, so one that comes back changed is (#1099).
+fn outcome_lines(d: Device) -> Option<(SharedString, Vec<String>)> {
+    if d.reading || d.controls.row_count() == 0 {
+        return None;
+    }
+    let lines = d.controls.iter().filter(|c| announced(&c.id));
+    let lines = lines.map(|c| format!("{}: {}", c.spoken, c.text)).collect();
+    Some((d.id, lines))
+}
+
+/// What to say once an update is on the page: its new or changed `outcomes`. They are spoken
+/// from here because Slint is silent about a line that is scrolled out of sight (#1091).
+fn new_outcomes(
+    before: (SharedString, Vec<String>),
+    after: (SharedString, Vec<String>),
+) -> Option<SharedString> {
+    let (device, mut lines) = after;
+    lines.retain(|l| !before.1.contains(l));
+    (device == before.0 && !lines.is_empty()).then(|| lines.join(". ").into())
+}
+
 /// Shows the macro editor's state, writing its step rows into the model already shown, so a
 /// row being edited (a number being typed) isn't rebuilt and keeps its focus.
 fn publish_macro(ui: &AppWindow, mut view: crate::MacroEdit) {
     let backend = ui.global::<Backend>();
-    view.steps = update_rows(&backend.get_macro_edit().steps, view.steps, |_, _| {});
+    let old = backend.get_macro_edit().steps;
+    if let Some(rows) = old.as_any().downcast_ref::<VecModel<crate::MacroStep>>() {
+        // Rows come and go at the end only: a new model would rebuild every row, at each key
+        // while recording, and take the focus out of the editor.
+        let count = view.steps.row_count();
+        while rows.row_count() > count {
+            rows.remove(rows.row_count() - 1);
+        }
+        for (i, step) in view.steps.iter().enumerate() {
+            match rows.row_data(i) {
+                None => rows.push(step),
+                Some(shown) if shown != step => rows.set_row_data(i, step),
+                Some(_) => {}
+            }
+        }
+        view.steps = old.clone();
+    }
     let on = backend.get_devices().iter().find(|d| d.id == view.device);
     view.device_name = on.map_or_else(|| view.device.clone(), |d| d.name);
     backend.set_macro_edit(view);
@@ -1054,9 +1664,7 @@ fn macro_callbacks(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<Ma
         let (weak, state) = (ui.as_weak(), state.clone());
         move |a: i32, b: i32| {
             let mut s = state.lock().unwrap();
-            if let Some(e) = s.editor.as_mut().filter(|e| e.saving.is_none()) {
-                f(e, a, b);
-            }
+            s.edit(|e| f(e, a, b));
             if let Some(ui) = weak.upgrade() {
                 publish_macro(&ui, s.view());
             }
@@ -1069,6 +1677,11 @@ fn macro_callbacks(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<Ma
         }
     });
     backend.on_macro_insert(insert);
+    backend.on_macro_set_kind(edit(|e, i, kind| {
+        if let Some(kind) = macros::KINDS.get(kind as usize) {
+            e.set(index(i), macros::new_step(*kind));
+        }
+    }));
     let remove = edit(|e, i, _| e.remove(index(i)));
     backend.on_macro_remove(move |i| remove(i, 0));
     backend.on_macro_move(edit(|e, i, delta| e.shift(index(i), delta)));
@@ -1077,9 +1690,7 @@ fn macro_callbacks(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<Ma
     let (weak, s) = (ui.as_weak(), state.clone());
     backend.on_macro_set_step(move |i, step| {
         let mut s = s.lock().unwrap();
-        if let Some(e) = s.editor.as_mut().filter(|e| e.saving.is_none()) {
-            e.set(index(i), macros::from_ui(&step));
-        }
+        s.edit(|e| e.set(index(i), macros::from_ui(&step)));
         if let Some(ui) = weak.upgrade() {
             publish_macro(&ui, s.view());
         }
@@ -1110,11 +1721,186 @@ fn macro_callbacks(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<Ma
             if let Some(e) = s.editor.as_mut() {
                 e.saving = Some(seq);
             }
+            if let Some(ui) = weak.upgrade() {
+                // or the same words a second time would stay silent
+                ui.global::<Backend>().set_applied("".into());
+            }
         }
         if let Some(ui) = weak.upgrade() {
             publish_macro(&ui, s.view());
         }
     });
+}
+
+/// Maximizes a window that a small or scaled screen has no room for (#987). `None` while the
+/// window doesn't know its screen. Call it once, when it's known whether the window is maximized
+/// already: later the size is the user's.
+fn fit_screen(ui: &AppWindow) -> Option<()> {
+    const TITLE_AND_PANEL: f32 = 90.0;
+    // not its size now: a tiling compositor makes it as high as the screen
+    let (width, height) = (
+        ui.get_usual_width(),
+        ui.get_usual_height() + TITLE_AND_PANEL,
+    );
+    let scale = ui.window().scale_factor().into();
+    ui.window().with_winit_window(|w| {
+        let screen = w.current_monitor()?.size().to_logical::<f32>(scale);
+        if (screen.width < width || screen.height < height) && !w.is_maximized() {
+            w.set_maximized(true);
+        }
+        Some(())
+    })?
+}
+
+/// Recording a macro (#550). The window's own events have a key's place on the keyboard, which
+/// Slint's leave out, and come before Slint reacts to them.
+fn record_callbacks(ui: &AppWindow, state: &Arc<Mutex<MacroState>>) {
+    let (weak, s) = (ui.as_weak(), state.clone());
+    ui.global::<Backend>().on_macro_record(move |on, pauses| {
+        let mut s = s.lock().unwrap();
+        if on {
+            s.record(pauses);
+        } else {
+            s.stop("");
+        }
+        if let Some(ui) = weak.upgrade() {
+            publish_macro(&ui, s.view());
+        }
+    });
+    let (weak, s) = (ui.as_weak(), state.clone());
+    let (mut fitted, mut focused) = (false, false);
+    ui.window().on_winit_window_event(move |_, event| {
+        match event {
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } => {
+                let down = event.state.is_pressed();
+                if record_key(&weak, &s, event.physical_key, down, event.repeat)
+                    || event.repeat && presses(&event.logical_key)
+                {
+                    return EventResult::PreventDefault;
+                }
+            }
+            WindowEvent::Focused(false) | WindowEvent::CloseRequested => {
+                let mut s = s.lock().unwrap();
+                if s.unfocused()
+                    && let Some(ui) = weak.upgrade()
+                {
+                    publish_macro(&ui, s.view());
+                }
+            }
+            WindowEvent::Focused(true) => {
+                focused = false;
+                if let Some(ui) = weak.upgrade() {
+                    ui.window().with_winit_window(|w| w.request_redraw());
+                }
+            }
+            // this comes before Slint sees it; the first of several has the place. A new scale comes
+            // first: at the resize after it Slint has the new scale, but the old size in pixels.
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(ui) = weak.upgrade() {
+                    let place = match event {
+                        WindowEvent::Resized(size) => before_resize(&ui, size.width, size.height),
+                        _ => {
+                            // a maximized window gets smaller by that without a new size in pixels
+                            close_popups(&ui);
+                            place(&ui)
+                        }
+                    };
+                    PLACE.set(PLACE.get().or(place.map(|p| (p, 1))));
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                if let Some(ui) = weak.upgrade() {
+                    if let Some((was, times)) = PLACE.take() {
+                        keep_place(&ui, was);
+                        if times > 1 {
+                            PLACE.set(Some((was, times - 1)));
+                            ui.window().with_winit_window(|w| w.request_redraw());
+                        }
+                    }
+                    let known = ui.window().with_winit_window(|w| {
+                        // Hyprland says that it's maximized only just after giving the focus:
+                        // surely known once it has shown a frame drawn with the focus
+                        // (and on X11 a hidden window may still get frames)
+                        let known = focused && w.has_focus() && ui.window().is_visible();
+                        focused = w.has_focus();
+                        if known && MAXIMIZE.take() {
+                            // on X11 it may have been forgotten only after `present` (#1037)
+                            if w.is_visible().is_some()
+                                && !w.is_maximized()
+                                && let Some(size) = SIZE.get()
+                            {
+                                // the page keeps its place over both steps, as in `present`
+                                let place = place(&ui).map(|p| Place {
+                                    whole: [false; 2],
+                                    ..p
+                                });
+                                PLACE.set(place.map(|p| (p, 3)));
+                                let size = size.to_physical(ui.window().scale_factor());
+                                let size = winit::dpi::PhysicalSize::new(size.width, size.height);
+                                let _ = w.request_inner_size(size);
+                                focused = false; // no size counts before that is done
+                            }
+                            w.set_maximized(true);
+                        } else if known && !w.is_maximized() && w.fullscreen().is_none() {
+                            let size = w.inner_size().to_logical(ui.window().scale_factor().into());
+                            SIZE.set(Some(slint::LogicalSize::new(size.width, size.height)));
+                        }
+                        if focused && !known || FRAMES.get() > 0 {
+                            FRAMES.set(FRAMES.get().saturating_sub(1));
+                            w.request_redraw();
+                        }
+                        known
+                    });
+                    if known == Some(true) && !fitted {
+                        fitted = fit_screen(&ui).is_some();
+                    }
+                }
+            }
+            _ => {}
+        }
+        EventResult::Propagate
+    });
+}
+
+/// Whether a key presses the button that has the focus. Held down, it does so once: Slint's Button
+/// takes every repeat as a press, and each may write to a device (#942). Kept from the whole
+/// window, as pop-ups don't pass their keys through the page. The price: a held Space types one
+/// space in a text field.
+fn presses(key: &winit::keyboard::Key) -> bool {
+    matches!(key.to_text(), Some("\r" | " "))
+}
+
+/// A key event of the window's: whether to keep it from Slint.
+fn record_key(
+    weak: &slint::Weak<AppWindow>,
+    state: &Arc<Mutex<MacroState>>,
+    key: PhysicalKey,
+    down: bool,
+    repeat: bool,
+) -> bool {
+    let at = Instant::now();
+    let mut s = state.lock().unwrap();
+    if !s.key(key, down, repeat, at) {
+        return false;
+    }
+    if !repeat && let Some(ui) = weak.upgrade() {
+        publish_macro(&ui, s.view());
+    }
+    if key == PhysicalKey::Code(KeyCode::Escape) && down && !repeat {
+        let (weak, state) = (weak.clone(), state.clone());
+        Timer::single_shot(record::STOP_HOLD, move || {
+            let mut s = state.lock().unwrap();
+            s.held_escape(at);
+            if let Some(ui) = weak.upgrade() {
+                publish_macro(&ui, s.view());
+            }
+        });
+    }
+    true
 }
 
 fn find(devices: &ModelRc<Device>, device: &str, control: &str) -> Option<Control> {
@@ -1146,19 +1932,26 @@ struct Link {
     /// (device, control) → the last value sent to a slider, a switch, a drop-down or a colour,
     /// with its number, until it has run: see `keep_open_values`.
     values: HashMap<(String, String), (u64, Value)>,
-    /// (device, control, key position) → the number of the last key-map action sent to that
-    /// key, until it has run: the key shows as pending meanwhile.
+    /// A change's number → its device and control, until it has run: see `refused`.
+    targets: BTreeMap<u64, (String, String)>,
+    /// (device, control, key) → the number of the last action or value sent to that key (its
+    /// position in a key map, its LED index otherwise), until it has run: the key shows as
+    /// pending meanwhile.
     actions: HashMap<(String, String, usize), u64>,
+    /// (device, control) → the number of the last press of an action button, until it has run.
+    triggers: HashMap<(String, String), u64>,
     /// device → the per-key batch last applied to it: its last command's number, and the
     /// first refusal among its replies, which the banner keeps (see `Batch`).
     batches: HashMap<String, Batch>,
+    /// What to say about a batch that has just run without an error (see `Batch::applied`).
+    applied: String,
     /// The highest command number a reply has answered: below `written`, writes are queued.
     answered: u64,
     /// The number of the last write sent (any command but a Refresh or a Restore).
     written: u64,
-    /// The last scene sent, until its report comes: each device it writes answers with its
-    /// number before that (#529).
-    scene: Option<u64>,
+    /// The last scene sent, with its number, until its report comes: each device it writes
+    /// answers with that number before (#529).
+    scene: Option<(u64, Scene)>,
     /// While closing: the number of the Refresh sent as a barrier. Its list means every
     /// earlier command has run, including writes to a device that never replies.
     closing: Option<u64>,
@@ -1179,8 +1972,13 @@ struct Batch {
     /// The batch's first and last command numbers: a refusal from before it isn't its own.
     first: u64,
     last: u64,
-    /// With when it came.
+    /// With when it came, or when the batch ended.
     error: Option<(DeviceState, String, Instant)>,
+    /// Its writes' command numbers, and how many of them the device took.
+    writes: Vec<u64>,
+    done: usize,
+    /// What a screen reader hears if all of it was taken: "Layer 1: applied to 3 keys".
+    applied: String,
 }
 
 impl Batch {
@@ -1200,11 +1998,14 @@ impl Link {
     fn send(&mut self, command: Command) -> Option<u64> {
         // a Restore gets no reply when no device can restore, so nothing may wait on it
         let write = !matches!(command, Command::Refresh | Command::Restore);
-        let scene = matches!(command, Command::Scene(_));
+        let scene = match command {
+            Command::Scene(scene) => Some(scene),
+            _ => None,
+        };
         self.tx.as_ref()?.send(command).ok()?;
         self.sent += 1;
-        if scene {
-            self.scene = Some(self.sent);
+        if let Some(scene) = scene {
+            self.scene = Some((self.sent, scene));
         }
         if write {
             self.written = self.sent;
@@ -1218,9 +2019,10 @@ impl Link {
             _ => None,
         };
         let action_key = match value {
-            Value::Action(i, _) | Value::KeyGrid(i, _) => Some(i),
+            Value::Action(i, _) | Value::KeyGrid(i, _) | Value::KeyValue(i, _) => Some(i),
             _ => None,
         };
+        let trigger = value == Value::Trigger;
         use Value::{Bool, Color, Index, Number};
         let open =
             matches!(value, Number(_) | Bool(_) | Index(_) | Color(_)).then(|| value.clone());
@@ -1233,6 +2035,7 @@ impl Link {
         let Some(seq) = self.send(command) else {
             return;
         };
+        self.targets.insert(seq, (device.into(), control.into()));
         if let Some(n) = count {
             let key = (device.into(), control.into());
             self.counts.entry(key).or_default().push((seq, n));
@@ -1240,10 +2043,31 @@ impl Link {
         if let Some(i) = action_key {
             self.actions.insert((device.into(), control.into(), i), seq);
         }
+        if trigger {
+            self.triggers.insert((device.into(), control.into()), seq);
+        }
         if let Some(value) = open {
             let key = (device.into(), control.into());
             self.values.insert(key, (seq, value));
         }
+    }
+
+    /// The control whose change this reply answers, where that's known: not a scene's or a
+    /// restore's writes. Writes merge only into a later one to the same control, whose number the
+    /// reply has. Call it before `replied`.
+    fn target(&self, update: &Update) -> Option<String> {
+        let Update::Device(d) = update else {
+            return None;
+        };
+        let target = self.targets.get(&d.seq).filter(|(id, _)| *id == d.id);
+        target.map(|(_, control)| control.clone())
+    }
+
+    /// The control whose change this reply refuses, or "" where that isn't known (see `target`),
+    /// as for a read that failed. `None` when it refuses nothing.
+    fn refused(&self, update: &Update) -> Option<String> {
+        let refused = matches!(update, Update::Device(d) if d.status != Status::Ok);
+        refused.then(|| self.target(update).unwrap_or_default())
     }
 
     /// An update from before the last value sent to a control still has the old one. On the
@@ -1273,13 +2097,65 @@ impl Link {
             .batches
             .remove(device)
             .filter(|b| b.last > self.answered);
-        self.batches.insert(
-            device.into(),
-            Batch {
-                first: old.as_ref().map_or(first, |b| b.first),
-                last: self.sent,
-                error: old.and_then(|b| b.error),
-            },
+        let mut batch = old.unwrap_or(Batch {
+            first,
+            ..Default::default()
+        });
+        batch.last = self.sent;
+        batch.writes.extend(first..=self.sent);
+        self.batches.insert(device.into(), batch);
+    }
+
+    /// Writes a value to every selected key, as one batch: a key's refusal stays on the banner
+    /// past the next key's success.
+    fn apply(&mut self, device: &str, control: &Control, value: impl Fn(usize) -> Value) {
+        let first = self.sent + 1;
+        for k in control.keys.iter().filter(|k| k.selected) {
+            self.set(device, &control.id, value(index(k.led)));
+        }
+        self.batch(device, first);
+        let n = self.sent + 1 - first;
+        let noun = if control.of_buttons { "button" } else { "key" };
+        let plural = if n == 1 { "" } else { "s" };
+        let text = format!("{}: applied to {n} {noun}{plural}", control.spoken);
+        self.batch_says(device, text);
+    }
+
+    /// What is said once the batch just started on `device` has run (see `Batch::applied`).
+    fn batch_says(&mut self, device: &str, text: String) {
+        let said = &mut self.batches.get_mut(device).unwrap().applied;
+        if !said.is_empty() {
+            said.push_str(". "); // the batch before, still running
+        }
+        *said += &text;
+    }
+
+    /// Writes every LED of a strip or of the keys, as one batch: one LED's error stays on the
+    /// banner past the next one's success (#825).
+    fn fill(&mut self, device: &str, control: &Control, rgb: Rgb) {
+        let first = self.sent + 1;
+        for led in leds(control) {
+            self.led(device, &control.id, led, rgb, shown_leds(control));
+        }
+        self.batch(device, first);
+        let n = self.sent + 1 - first;
+        if n == 0 {
+            return; // no LED left once the count on its way has run
+        }
+        let noun = if shown_leds(control).is_some() {
+            "LED"
+        } else {
+            "key"
+        };
+        let plural = if n == 1 { "" } else { "s" };
+        // the AK820, the one real device with such keys, has none of it until then
+        let then = match control.kind {
+            ControlKind::PerKey => "; Apply key colours sends them",
+            _ => "",
+        };
+        self.batch_says(
+            device,
+            format!("{}: filled {n} {noun}{plural}{then}", control.spoken),
         );
     }
 
@@ -1350,7 +2226,7 @@ impl Link {
         };
         self.answered = self.answered.max(seq);
         let part = matches!(update, Update::Device(_));
-        self.scene = self.scene.filter(|&n| n > seq || part && n == seq);
+        self.scene = self.scene.filter(|&(n, _)| n > seq || part && n == seq);
         // a batch's refusal holds until something after the batch has replied
         let after = |b: &Batch, seq: u64| seq > b.last;
         match update {
@@ -1363,18 +2239,39 @@ impl Link {
             Update::Scene { seq, .. } => self.batches.retain(|_, b| !after(b, *seq)),
             Update::Device(d) => {
                 if let Some(b) = self.batches.get_mut(&d.id) {
+                    let (state, message) = status(&d.status, d.kind);
                     if after(b, d.seq) {
                         self.batches.remove(&d.id);
+                    } else if state == DeviceState::Ok {
+                        b.done += usize::from(b.writes.contains(&d.seq));
                     } else if d.seq >= b.first {
-                        let (state, message) = status(&d.status);
                         // the first one, but a device error outranks a refusal
                         let first = match b.error {
-                            None => state != DeviceState::Ok,
+                            None => true,
                             Some((DeviceState::Refused, ..)) => !fine(state),
                             _ => false,
                         };
                         if first {
                             b.error = Some((state, message, Instant::now()));
+                        }
+                    }
+                }
+                // the count joins the message only now, so the time to read it starts here
+                if let Some(b) = self.batches.get_mut(&d.id).filter(|b| d.seq == b.last) {
+                    match &mut b.error {
+                        Some((_, _, at)) => *at = Instant::now(),
+                        None => {
+                            self.applied = std::mem::take(&mut b.applied);
+                            let save = |c: &model::Control| {
+                                c.enabled && c.id.split('@').next() == Some("save")
+                            };
+                            // until then the mouse has none of it
+                            if !self.applied.is_empty()
+                                && d.kind == model::DeviceKind::Mouse
+                                && d.controls.iter().any(save)
+                            {
+                                self.applied.push_str("; Save to mouse stores it");
+                            }
                         }
                     }
                 }
@@ -1391,7 +2288,9 @@ impl Link {
         }
         self.counts.retain(|_, pending| !pending.is_empty());
         self.actions.retain(|_, &mut seq| seq > ran);
+        self.triggers.retain(|_, &mut seq| seq > ran);
         self.values.retain(|_, (seq, _)| *seq > ran);
+        self.targets.retain(|&seq, _| seq > ran);
     }
 }
 
@@ -1403,7 +2302,19 @@ fn follow_grid(ui: &AppWindow, state: &mut GridState) {
     if let Some(control) = find(&backend.get_devices(), &view.device, &view.control) {
         state.follow(&control);
     }
-    backend.set_grid_edit(state.view());
+    publish_grid(ui, state);
+}
+
+/// Shows the key-grid editor's state. Cells that stay as they are keep their model: a new one
+/// at each reply would lay the page out anew, and rebuild a screen reader's tree of it (#928).
+fn publish_grid(ui: &AppWindow, state: &GridState) {
+    let backend = ui.global::<Backend>();
+    let mut view = state.view();
+    let shown = backend.get_grid_edit().cells;
+    if shown.iter().eq(view.cells.iter()) {
+        view.cells = shown;
+    }
+    backend.set_grid_edit(view);
 }
 
 /// The key-grid editor's callbacks. A disabled control (outside the AK820's Custom preset)
@@ -1419,7 +2330,7 @@ fn grid_callbacks(
         let weak = ui.as_weak();
         move |s: &GridState| {
             if let Some(ui) = weak.upgrade() {
-                ui.global::<Backend>().set_grid_edit(s.view());
+                publish_grid(&ui, s);
             }
         }
     };
@@ -1432,10 +2343,13 @@ fn grid_callbacks(
         s.pick(&d, &control, index(key));
         p(&s);
     });
-    let (s, p) = (state.clone(), publish.clone());
+    let (s, f, p) = (state.clone(), found.clone(), publish.clone());
     backend.on_grid_set(move |cell, option| {
         let mut s = s.lock().unwrap();
-        s.set(index(cell), option);
+        let view = s.view();
+        if let Some(control) = f(&view.device, &view.control) {
+            s.set(&control, index(cell), option);
+        }
         p(&s);
     });
     let (s, l, f, p, weak) = (
@@ -1490,13 +2404,52 @@ fn reported<T>(path: &str, load: impl FnOnce() -> Result<T, String>) -> Result<T
 /// Shows the staged picture and asks the UI to fetch sent previews again.
 fn publish_picture(ui: &AppWindow, state: &PictureState) {
     let backend = ui.global::<Backend>();
-    backend.set_picture(state.view());
+    let mut view = state.view();
+    // The same pixels keep their image: a new one at each reply would lay the page out anew, and
+    // rebuild a screen reader's tree of it (#1017).
+    let shown = backend.get_picture().preview;
+    let both = shown.to_rgb8().zip(view.preview.to_rgb8());
+    if both.is_some_and(|(a, b)| a.size() == b.size() && a.as_bytes() == b.as_bytes()) {
+        view.preview = shown;
+    }
+    let said = picture_news(&backend.get_picture(), &view, |slot| {
+        find(&backend.get_devices(), &view.device, &view.control)
+            .and_then(|c| c.options.row_data(slot))
+            .unwrap_or_default()
+    });
+    backend.set_picture(view);
     backend.set_picture_generation(state.generation);
+    if !said.is_empty() {
+        backend.invoke_say(said.into());
+    }
+}
+
+/// What a screen reader hears as the picture picker goes from `old` to `new`: a line on the page
+/// would be silent out of sight, and speak each time it's scrolled to (#1106).
+fn picture_news(
+    old: &crate::PictureEdit,
+    new: &crate::PictureEdit,
+    slot: impl Fn(usize) -> SharedString,
+) -> String {
+    let loaded = old.loading && !new.loading;
+    let starts = new.loading && !old.loading; // its own error gives way to the slot's warning
+    // the same one is the warning about a slot's broken picture: a load starts without its own error
+    if !new.error.is_empty() && new.error != old.error && !starts {
+        new.error.to_string()
+    } else if loaded {
+        "Picture loaded".into()
+    } else if new.uploading && !old.uploading {
+        format!("Uploading to {}…", slot(index(new.slot)))
+    } else if old.uploading && !new.uploading && new.done {
+        format!("Sent to {}.", slot(index(new.slot)))
+    } else {
+        String::new()
+    }
 }
 
 /// The picture picker's callbacks: loading scales to the control's size; an upload is one
 /// `Value::Picture`, refused by the model if the slot or size is wrong. A disabled control
-/// (a screen cooling down after an upload) takes neither.
+/// (a screen cooling down after an upload) takes no upload; a load stays on this PC (#1120).
 fn picture_callbacks(
     ui: &AppWindow,
     link: &Arc<Mutex<Link>>,
@@ -1506,9 +2459,7 @@ fn picture_callbacks(
     let backend = ui.global::<Backend>();
     let (weak, s, f) = (ui.as_weak(), state.clone(), found.clone());
     backend.on_picture_load(move |d, c, path| {
-        let Some(control) = f(&d, &c).filter(|c| !c.disabled) else {
-            return;
-        };
+        let Some(control) = f(&d, &c) else { return };
         let Some(load) = s.lock().unwrap().begin_load(&d, &c, &path) else {
             return;
         };
@@ -1557,27 +2508,97 @@ fn picture_callbacks(
     backend.on_picture_sent(move |d, c, slot, _| s.lock().unwrap().sent(&d, &c, index(slot)));
 }
 
+/// The animation picker's callbacks, like the picture picker's. Cancelling is a plain trigger.
+fn animation_callbacks(
+    ui: &AppWindow,
+    link: &Arc<Mutex<Link>>,
+    state: &Arc<Mutex<AnimationState>>,
+    found: impl Fn(&str, &str) -> Option<Control> + Clone + 'static,
+) {
+    let backend = ui.global::<Backend>();
+    let idle = move |d: &str, c: &str| found(d, c).filter(|c| !c.on);
+    let (weak, s, f) = (ui.as_weak(), state.clone(), idle.clone());
+    backend.on_animation_load(move |d, c, path| {
+        let Some(control) = f(&d, &c) else { return };
+        let Some(load) = s.lock().unwrap().begin_load(&d, &c, &path) else {
+            return;
+        };
+        if let Some(ui) = weak.upgrade() {
+            ui.global::<Backend>()
+                .set_animation(s.lock().unwrap().view());
+        }
+        let size = (control.cols as usize, control.rows as usize);
+        let (max, frame_time) = (
+            control.max as usize,
+            Duration::from_secs_f32(control.step.max(0.0)),
+        );
+        let (weak, s) = (weak.clone(), s.clone());
+        thread::spawn(move || {
+            let result = reported(&path, || animation::load(&path, size, max));
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                let mut s = s.lock().unwrap();
+                s.loaded(load, result, frame_time);
+                let view = s.view();
+                let said = match view.error.as_str() {
+                    "" => format!("Animation loaded. {}", view.facts),
+                    error => error.into(),
+                };
+                let backend = ui.global::<Backend>();
+                let ended = backend.get_animation().loading && !view.loading;
+                backend.set_animation(view);
+                if ended {
+                    backend.invoke_say(said.into());
+                }
+            });
+        });
+    });
+    let (weak, s, l) = (ui.as_weak(), state.clone(), link.clone());
+    backend.on_animation_upload(move |d, c| {
+        if idle(&d, &c).is_none_or(|c| c.disabled) {
+            return;
+        }
+        let mut s = s.lock().unwrap();
+        let Some(value) = s.upload(&d, &c) else {
+            return;
+        };
+        let mut link = l.lock().unwrap();
+        link.set(&d, &c, value);
+        s.sending(link.sent);
+        if let Some(ui) = weak.upgrade() {
+            ui.global::<Backend>().set_animation(s.view());
+        }
+    });
+}
+
 /// Shows a batch's first refusal on its device's banner (see `Batch`). Only the status
 /// and message change, so nothing is rebuilt.
 fn hold_batch_errors(devices: &VecModel<Device>, link: &Link) {
     for (row, mut d) in devices.iter().enumerate() {
-        let held = link
-            .batches
-            .get(d.id.as_str())
-            .and_then(|b| b.error.clone());
+        let held = link.batches.get(d.id.as_str()).and_then(|b| {
+            let (state, mut message, _) = b.error.clone()?;
+            // at once: a long batch runs for minutes, and "Not changed" would be untrue (#933)
+            let partial = b.done > 0;
+            // once it has run, not at each reply: a screen reader reads the banner at each change
+            if b.last <= link.answered && b.writes.len() > 1 {
+                let all = b.writes.len();
+                message += &format!(" ({} of {all} changes made)", b.done);
+            }
+            Some((state, message, partial))
+        });
         // a refusal doesn't hide what a read found meanwhile
-        if let Some((state, message, _)) = held
+        if let Some((state, message, partial)) = held
             && (state != DeviceState::Refused || fine(d.state))
-            && (d.state != state || d.message != message.as_str())
+            && (d.state != state || d.message != message.as_str() || d.partial != partial)
         {
-            (d.state, d.message) = (state, message.into());
+            (d.state, d.message, d.partial) = (state, message.into(), partial);
             devices.set_row_data(row, d);
         }
     }
 }
 
-/// Marks each key-map key whose action the worker hasn't run yet (see `Link::actions`), and
-/// gives each strip the LED count sent last, which its buttons count from (#508).
+/// Marks each key whose action or value the worker hasn't run yet (see `Link::actions`) and each
+/// button that asks first and is still at work: those can take a minute (#766). Gives each strip
+/// the LED count sent last, which its buttons count from (#508).
 fn mark_pending(devices: &ModelRc<Device>, link: &Link) {
     for d in devices.iter() {
         for (row, mut c) in d.controls.iter().enumerate() {
@@ -1591,7 +2612,17 @@ fn mark_pending(devices: &ModelRc<Device>, link: &Link) {
                 }
             }
         }
-        let per_key = |c: &Control| matches!(c.kind, ControlKind::KeyMap | ControlKind::KeyGrid);
+        for (row, mut c) in d.controls.iter().enumerate() {
+            let key = (d.id.to_string(), c.id.to_string());
+            let asks = c.kind == ControlKind::Action && !c.confirm.is_empty();
+            let running = asks && link.triggers.contains_key(&key);
+            if c.running != running {
+                c.running = running;
+                d.controls.set_row_data(row, c);
+            }
+        }
+        use ControlKind::{KeyGrid, KeyMap, PerKeyValue};
+        let per_key = |c: &Control| matches!(c.kind, KeyMap | KeyGrid | PerKeyValue);
         for c in d.controls.iter().filter(per_key) {
             for row in 0..c.keys.row_count() {
                 let mut k = c.keys.row_data(row).unwrap();
@@ -1615,6 +2646,11 @@ fn leds(c: &Control) -> Vec<usize> {
     }
 }
 
+/// The LED count the page shows for a strip; keys have none.
+fn shown_leds(c: &Control) -> Option<usize> {
+    (c.kind == ControlKind::Strip).then_some(c.value as usize)
+}
+
 /// A value from text, as accessibility (and e2e) set-value sends it: "#rrggbb" for colours,
 /// an option or action name for choices, a number for per-key values. `i` is the LED or button index.
 fn from_text(c: &Control, i: usize, text: &str) -> Option<Value> {
@@ -1627,7 +2663,6 @@ fn from_text(c: &Control, i: usize, text: &str) -> Option<Value> {
             Value::KeyValue(i, option(&c.options)? as f32)
         }
         ControlKind::PerKeyValue => Value::KeyValue(i, text.trim().parse().ok()?),
-        ControlKind::ButtonMap => Value::Binding(i, option(&c.options)?),
         ControlKind::KeyMap => {
             let options: Vec<String> = c.options.iter().map(|o| o.to_string()).collect();
             Value::Action(i, keymap::parse_action(text, &options, c.max as usize)?)
@@ -1732,33 +2767,47 @@ fn model<T: Clone + 'static>(items: impl IntoIterator<Item = T>) -> ModelRc<T> {
 
 /// Updates rows in place when the same devices come back, so open popups, scroll positions
 /// and widget state survive a refresh; replaces the list only when devices come or go.
-fn sync_devices(devices: &VecModel<Device>, new: Vec<Device>) {
+/// False when other devices came or went: every row is new then.
+fn sync_devices(devices: &VecModel<Device>, new: Vec<Device>) -> bool {
     let same =
         devices.row_count() == new.len() && devices.iter().zip(&new).all(|(a, b)| a.id == b.id);
     if !same {
         devices.set_vec(new);
-        return;
+        return false;
     }
     for (i, d) in new.into_iter().enumerate() {
-        sync_device(devices, i, d, false);
+        sync_device(devices, i, d, None);
+    }
+    true
+}
+
+pub fn sync_all(ui: &AppWindow, devices: &VecModel<Device>, new: Vec<Device>) {
+    for d in &new {
+        hand_over_focus(ui, d, None);
+    }
+    if !sync_devices(devices, new) {
+        // nothing on the new page has the focus (#1107)
+        ui.global::<Backend>().invoke_forget_focus();
     }
 }
 
-fn sync_one(devices: &VecModel<Device>, state: worker::DeviceState, after_write: bool) {
-    let new = device(state);
+pub fn sync_one(ui: &AppWindow, devices: &VecModel<Device>, new: Device, refused: Option<&str>) {
+    hand_over_focus(ui, &new, refused);
     if let Some(i) = devices.iter().position(|d| d.id == new.id) {
-        sync_device(devices, i, new, after_write);
+        sync_device(devices, i, new, refused);
     }
 }
 
 /// Whether `a` can become `b` in place, as one row: the same control, and nothing a widget
 /// would need a fresh instance for. A choice whose option list changed counts as a new control:
 /// a ComboBox keeps its index across a model change, so only a fresh one shows the device's
-/// selection. A key grid's shape is kept in place, so a change makes a new control too.
+/// selection. A key grid's shape is kept in place, so a change makes a new control too. A key map's
+/// actions may change their names, not their number: a macro is empty or not (#1059).
 fn compatible(a: &Control, b: &Control) -> bool {
     a.id == b.id
         && a.kind == b.kind
-        && a.options.iter().eq(b.options.iter())
+        && (a.options.iter().eq(b.options.iter())
+            || a.kind == ControlKind::KeyMap && a.options.row_count() == b.options.row_count())
         && a.grid_rows.iter().eq(b.grid_rows.iter())
         && a.grid_cols.iter().eq(b.grid_cols.iter())
         && a.grid_allowed
@@ -1770,10 +2819,11 @@ fn compatible(a: &Control, b: &Control) -> bool {
 /// `c`, keeping `old`'s nested models where they still hold, so repeaters don't rebuild: a
 /// rebuilt row loses keyboard focus and closes its popup. A ComboBox given a new model would
 /// also reset an unknown (-1) selection to the first option. The options, a key grid's shape
-/// and its cells, bindings and keys are kept (the last three updated in place); step kinds and
+/// and its cells and keys are kept (the last two updated in place); step kinds and
 /// slot names are kept only while unchanged, and a change gets a new model (#245, #276).
 fn merged(old: Control, mut c: Control) -> Control {
-    c.options = old.options;
+    c.options = update_rows(&old.options, c.options, |_, _| {});
+    c.running = old.running; // until mark_pending
     // A macro's step kinds feed every step row's kind drop-down: a new list made a ComboBox
     // reassign its index, which broke the row's binding, so after a move it showed the old
     // step's kind (#245).
@@ -1790,7 +2840,6 @@ fn merged(old: Control, mut c: Control) -> Control {
     (c.grid_rows, c.grid_cols, c.grid_allowed) =
         (old.grid_rows, old.grid_cols, old.grid_allowed.clone());
     c.cells = update_rows(&old.cells, c.cells, |_, _| {});
-    c.bindings = update_rows(&old.bindings, c.bindings, |_, _| {});
     // Selection and the pending mark live only in the UI; mark_pending recalculates the latter
     // after the sync.
     c.keys = update_rows(&old.keys, c.keys, |o, n| {
@@ -1800,49 +2849,111 @@ fn merged(old: Control, mut c: Control) -> Control {
     c
 }
 
+/// Whether `a` keeps its row as it becomes `b`. The control whose change was refused (`refused`,
+/// see `Link::refused`; any control for "") gets a new one, as its widget shows the refused value,
+/// and the others keep what the user is doing in them (#964). Not one that stages what it writes,
+/// for the keys selected in it: it shows no refused value, and the selection and what was picked
+/// serve the next try (#941). Nor a strip or a key picture: they paint into the model, which gets
+/// the device's colours back, and a refused "Fill all" is one refusal for each LED (#1106). Nor the
+/// macros: their editor is in macros.rs, and a new row is too short for the page's place until it
+/// has the steps (#1131).
+fn stays(a: &Control, b: &Control, refused: Option<&str>) -> bool {
+    use ControlKind::{KeyMap, Macros, PerKey, PerKeyValue, Strip};
+    let keeps = matches!(a.kind, KeyMap | PerKeyValue | Strip | PerKey | Macros);
+    let stale = refused.is_some_and(|c| c.is_empty() || a.id == c);
+    compatible(a, b) && (!stale || keeps)
+}
+
+/// Whether the controls that stay keep their order; if not, every row is built anew.
+fn in_order(old: &[Control], fresh: &[Control], refused: Option<&str>) -> bool {
+    let kept = |list: &[Control], other: &[Control]| -> Vec<SharedString> {
+        list.iter()
+            .filter(|c| other.iter().any(|o| stays(c, o, refused)))
+            .map(|c| c.id.clone())
+            .collect()
+    };
+    kept(old, fresh) == kept(fresh, old)
+}
+
 /// Turns `controls` into `fresh` in place (#272): a control that stays keeps its row, updated
 /// through `merged`, so a focused one keeps the focus when others appear or go (a choice that
 /// shows other controls); the rest are removed or inserted. False, with nothing changed, when
 /// the controls that stay changed their order: the caller then replaces the whole list.
-fn reshape(controls: &VecModel<Control>, fresh: Vec<Control>) -> bool {
-    let stays = |c: &Control, among: &[Control]| among.iter().any(|o| compatible(c, o));
+fn reshape(controls: &VecModel<Control>, fresh: Vec<Control>, refused: Option<&str>) -> bool {
     let old: Vec<Control> = controls.iter().collect();
-    let kept = |list: &[Control], other: &[Control]| -> Vec<SharedString> {
-        list.iter()
-            .filter(|c| stays(c, other))
-            .map(|c| c.id.clone())
-            .collect()
-    };
-    if kept(&old, &fresh) != kept(&fresh, &old) {
+    if !in_order(&old, &fresh, refused) {
         return false;
     }
     for i in (0..controls.row_count()).rev() {
-        if !stays(&old[i], &fresh) {
+        if !fresh.iter().any(|o| stays(&old[i], o, refused)) {
             controls.remove(i);
         }
     }
     for (i, c) in fresh.into_iter().enumerate() {
         match controls.row_data(i) {
-            Some(old) if compatible(&old, &c) => controls.set_row_data(i, merged(old, c)),
+            Some(old) if stays(&old, &c, refused) => controls.set_row_data(i, merged(old, c)),
             _ => controls.insert(i, c),
         }
     }
     true
 }
 
-/// `after_write`: this is the worker's reply to a Set, not a periodic refresh.
-fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, after_write: bool) {
+/// Before a reply that may build rows of a device's page anew (`sync_device`): the control that
+/// has the focus now gets it back in its new row (#655). Not one that the reply no longer has, or
+/// that is off now: it would take the focus from elsewhere when it comes back, so it's forgotten.
+/// Without a refusal too, or its name would wait for the next one (#1107). One whose row stays
+/// keeps the focus by itself: a request for it would wait, and take the focus whenever its row is
+/// new one day (#954).
+fn hand_over_focus(ui: &AppWindow, new: &Device, refused: Option<&str>) {
+    let backend = ui.global::<Backend>();
+    let focused = backend.get_focused();
+    let here = focused.starts_with(&format!("{}/", new.id));
+    let gone = |c: &Control| {
+        let shown = backend.get_devices().iter().find(|d| d.id == new.id);
+        let old: Vec<_> = shown.iter().flat_map(|d| d.controls.iter()).collect();
+        let fresh: Vec<_> = new.controls.iter().collect();
+        !old.iter().any(|o| stays(o, c, refused)) || !in_order(&old, &fresh, refused)
+    };
+    let mut all = new.controls.iter();
+    let control = all.find(|c| in_control(&focused, &new.id, &c.id));
+    if refused.is_none() && (!here || control.as_ref().is_some_and(|c| !gone(c))) {
+        return;
+    }
+    let control = control.filter(|c| !c.disabled);
+    if control.is_none() && here {
+        backend.set_focused("".into());
+    }
+    // A refusal just before may have asked already, also another device's (#991): its new row
+    // doesn't exist until the next frame.
+    let waits = backend.get_refocus() == focused;
+    let new_row = match control {
+        Some(c) => waits || gone(&c),
+        None => waits && !here,
+    };
+    backend.set_refocus(if new_row { focused } else { "".into() });
+    backend.set_pressed("".into()); // its new row stands where the page was kept
+}
+
+/// Whether the accessible id `focused` ("device/control" or "device/control/part") belongs to the
+/// device's `control`.
+fn in_control(focused: &str, device: &str, control: &str) -> bool {
+    let id = focused
+        .strip_prefix(device)
+        .and_then(|f| f.strip_prefix('/'));
+    id.and_then(|id| id.strip_prefix(control))
+        .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+}
+
+/// `refused`: this is the worker's reply to a change that failed (`Link::refused`), not a
+/// periodic refresh.
+fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, refused: Option<&str>) {
     let Some(old) = devices.row_data(row) else {
         return;
     };
-    // After a failed write, rebuild the rows so widgets drop the value the device refused.
-    // Not on refresh: that would close popups on a device in error every 30 s.
-    if after_write && new.state != DeviceState::Ok {
-        devices.set_row_data(row, new);
-        return;
-    }
+    // A failed write rebuilds the row, so the widget drops the value the device refused. A refresh
+    // doesn't: that would close popups on a device in error every 30 s.
     if let Some(controls) = old.controls.as_any().downcast_ref::<VecModel<Control>>()
-        && reshape(controls, new.controls.iter().collect())
+        && reshape(controls, new.controls.iter().collect(), refused)
     {
         new.controls = old.controls.clone();
     }
@@ -1881,9 +2992,17 @@ const NO_PERMISSION: &str = "If you have just installed RGB GUI, reboot, or log 
      If that doesn't help, the device rules are missing: see \"Device permissions\" in the README \
      (\"Open repository\" under About RGB GUI).";
 
+const NOT_FOUND: &str = "RGB GUI looks for it again every 30 seconds, on the same USB port. \
+     If you plugged it into another port, restart RGB GUI.";
+
+/// Of a part that nobody plugs into another port.
+const PART_NOT_FOUND: &str = "RGB GUI looks for it again every 30 seconds.";
+
+const TRY_AGAIN: &str = "If you just changed something, check it and try again.";
+
 /// The banner's state and message. Drivers write messages in lowercase ("set the key's mode
 /// to DKS first"), and the banner shows them as a sentence.
-fn status(s: &Status) -> (DeviceState, String) {
+fn status(s: &Status, kind: model::DeviceKind) -> (DeviceState, String) {
     let sentence = |m: &str| {
         let mut c = m.chars();
         c.next()
@@ -1892,6 +3011,11 @@ fn status(s: &Status) -> (DeviceState, String) {
     match s {
         Status::Ok => (DeviceState::Ok, String::new()),
         Status::Refused(m) => (DeviceState::Refused, sentence(m)),
+        // the system's own words, from a write or a read, name no next step; a driver's own
+        // advice comes after them
+        Status::Error(m) if m.contains("(os error") && m.ends_with(')') => {
+            (DeviceState::Error, format!("{}.\n{TRY_AGAIN}", sentence(m)))
+        }
         Status::Error(m) => (DeviceState::Error, sentence(m)),
         // only the system's own error: a driver's guard may refuse with the same kind
         Status::PermissionDenied(m) if m.contains("(os error") => (
@@ -1899,7 +3023,12 @@ fn status(s: &Status) -> (DeviceState, String) {
             format!("{}.\n{NO_PERMISSION}", sentence(m)),
         ),
         Status::PermissionDenied(m) => (DeviceState::Permission, sentence(m)),
-        Status::Disconnected => (DeviceState::Disconnected, String::new()),
+        Status::Disconnected => {
+            use model::DeviceKind::{Gpu, Motherboard, Ram};
+            let part = matches!(kind, Gpu | Motherboard | Ram);
+            let message = if part { PART_NOT_FOUND } else { NOT_FOUND };
+            (DeviceState::Disconnected, message.into())
+        }
     }
 }
 
@@ -1913,10 +3042,12 @@ fn rows(list: Vec<worker::DeviceState>, first: bool) -> Vec<Device> {
     list.into_iter().map(row).collect()
 }
 
-fn device(d: worker::DeviceState) -> Device {
-    let (state, message) = status(&d.status);
+fn device(mut d: worker::DeviceState) -> Device {
+    let (state, message) = status(&d.status, d.kind);
+    mark_empty_macros(&mut d.controls);
     let mut controls: Vec<Control> = d.controls.into_iter().map(control).collect();
     note_unavailable(&mut controls);
+    name_repeats(&mut controls);
     let of_buttons = d.kind == model::DeviceKind::Mouse;
     controls.iter_mut().for_each(|c| c.of_buttons = of_buttons);
     Device {
@@ -1925,18 +3056,48 @@ fn device(d: worker::DeviceState) -> Device {
         name: d.name.into(),
         state,
         message: message.into(),
+        partial: false,
         controls: model(controls),
         reading: false,
     }
 }
 
-/// Puts why a group's controls are off on its first row, each reason once: the page shows it
-/// under the heading. A key map and a key grid say it under their own keys, where there's always a
-/// line: a note that comes and goes while the layers load would move the page (#469).
+/// Says in the lists of actions which macros are empty, as the macros' own slots do (#1059). A
+/// macro is there under its name, alone or with how it plays: "Macro 4 (repeat)".
+fn mark_empty_macros(controls: &mut [model::Control]) {
+    let empty: Vec<String> = controls
+        .iter()
+        .filter_map(|c| match &c.kind {
+            Kind::Macros { macros, .. } => Some(macros),
+            _ => None,
+        })
+        .flatten()
+        .filter(|m| m.steps.as_ref().is_some_and(Vec::is_empty))
+        .map(|m| m.name.clone())
+        .collect();
+    for c in controls {
+        if let Kind::KeyMap { options, .. } = &mut c.kind {
+            for o in options {
+                if empty.iter().any(|m| m == o.split(" (").next().unwrap()) {
+                    o.push_str(" — empty");
+                }
+            }
+        }
+    }
+}
+
+/// Puts why a group's controls are off on the first one that is, each reason once: the page shows
+/// it above that row, so it never moves a switch before it that turns them on (#782). A key map
+/// and a key grid say it under their own keys, where there's always a line: a note that comes and
+/// goes while the layers load would move the page (#469). For values per key only a screen reader
+/// hears it, at each key.
 fn note_unavailable(controls: &mut [Control]) {
     for group in controls.chunk_by_mut(|a, b| a.group == b.group) {
         let mut notes: Vec<String> = Vec::new();
-        let own_line = |c: &Control| matches!(c.kind, ControlKind::KeyMap | ControlKind::KeyGrid);
+        let own_line = |c: &Control| {
+            use ControlKind::{KeyGrid, KeyMap, PerKeyValue};
+            matches!(c.kind, KeyMap | KeyGrid | PerKeyValue)
+        };
         let noted = |c: &&Control| !c.unavailable.is_empty() && !own_line(c);
         for c in group.iter().filter(noted) {
             let note = format!("Unavailable: {}", c.unavailable);
@@ -1944,13 +3105,44 @@ fn note_unavailable(controls: &mut [Control]) {
                 notes.push(note);
             }
         }
-        group[0].group_note = notes.join("\n").into();
+        if let Some(first) = group.iter_mut().find(|c| noted(&&**c)) {
+            first.group_note = notes.join("\n").into();
+        }
     }
+}
+
+/// Puts the group in front of the spoken labels of groups that share one, such as "Effect" of
+/// each zone: with Tab, nobody hears the headings between them (#642). All of such a group's
+/// labels, or a zone's "Colour" would have no zone while the others show none (#914).
+fn name_repeats(controls: &mut [Control]) {
+    let labels: Vec<_> = controls
+        .iter()
+        .map(|c| (c.group.clone(), c.label.clone()))
+        .collect();
+    let repeats = |l: &SharedString| labels.iter().filter(|(_, o)| o == l).count() > 1;
+    let shares = |g: &SharedString| labels.iter().any(|(o, l)| o == g && repeats(l));
+    for c in controls
+        .iter_mut()
+        .filter(|c| !c.group.is_empty() && shares(&c.group))
+    {
+        c.spoken = format!("{}, {}", c.group, c.label).into();
+    }
+}
+
+/// Whether a screen reader speaks the changes of the readout `id`: those that say how something
+/// ended or what went wrong. Not the values a refresh changes (temperatures, speeds, batteries),
+/// nor how a restore ended: `restore_ended` says that.
+fn announced(id: &str) -> bool {
+    matches!(
+        id,
+        "status" | "macro_note" | "fand:failsafe" | "keys_state" | "reset_unrestored"
+    ) || id.ends_with(".state")
 }
 
 fn control(c: model::Control) -> Control {
     let mut out = Control {
         id: c.id.into(),
+        spoken: c.label.clone().into(),
         label: c.label.into(),
         group: c.group.unwrap_or_default().into(),
         disabled: !c.enabled,
@@ -1993,12 +3185,13 @@ fn control(c: model::Control) -> Control {
         }
         Kind::Readout(text) => {
             out.kind = ControlKind::Readout;
+            out.copyable = text.contains("sudo ");
             out.text = text.into();
         }
         Kind::PerKey { keys, colors } => {
             out.kind = ControlKind::PerKey;
             (out.cols, out.rows) = extent(&keys);
-            out.keys = model(keys.into_iter().map(|k| Key {
+            out.keys = named(keys.into_iter().map(|k| Key {
                 color: maybe(colors.get(k.led_index).copied().flatten()),
                 ..key(k)
             }));
@@ -2017,7 +3210,7 @@ fn control(c: model::Control) -> Control {
             (out.min, out.max, out.step) = (min, max, step);
             out.unit = unit.into();
             out.options = model(options.into_iter().map(SharedString::from));
-            out.keys = model(keys.into_iter().map(|k| {
+            out.keys = named(keys.into_iter().map(|k| {
                 // NaN (or no entry) means the device can't report this key's value.
                 let value = values.get(k.led_index).copied().unwrap_or(f32::NAN);
                 Key {
@@ -2038,14 +3231,6 @@ fn control(c: model::Control) -> Control {
             out.max = max_leds as f32;
             out.colors = model(colors.into_iter().map(maybe));
         }
-        Kind::ButtonMap { buttons, actions } => {
-            out.kind = ControlKind::ButtonMap;
-            out.bindings = model(buttons.into_iter().map(|(button, action)| Binding {
-                button: button.into(),
-                action: action as i32,
-            }));
-            out.options = model(actions.into_iter().map(SharedString::from));
-        }
         Kind::KeyMap {
             keys,
             actions,
@@ -2055,7 +3240,7 @@ fn control(c: model::Control) -> Control {
             out.kind = ControlKind::KeyMap;
             (out.cols, out.rows) = extent(&keys);
             out.max = max_keys as f32;
-            out.keys = model(keys.into_iter().enumerate().map(|(i, k)| Key {
+            out.keys = named(keys.into_iter().enumerate().map(|(i, k)| Key {
                 text: keymap::action_text(actions.get(i).and_then(Option::as_ref), &options).into(),
                 // key maps are indexed by position; led_index may repeat (the knob)
                 led: i as i32,
@@ -2078,7 +3263,12 @@ fn control(c: model::Control) -> Control {
             out.step_kinds = model(steps.into_iter().map(macros::kind_index));
             out.buttons = buttons.into();
             out.max = max_bytes as f32;
-            out.max_total = max_total as f32;
+            // 0 there: not shown
+            out.max_total = if max_total == usize::MAX {
+                0.0
+            } else {
+                max_total as f32
+            };
         }
         Kind::Picture {
             width,
@@ -2088,6 +3278,24 @@ fn control(c: model::Control) -> Control {
             out.kind = ControlKind::Picture;
             out.options = model(slots.into_iter().map(SharedString::from));
             (out.cols, out.rows) = (width.into(), height.into());
+        }
+        Kind::Animation {
+            width,
+            height,
+            max_frames,
+            frame_time,
+            progress,
+            note,
+        } => {
+            out.kind = ControlKind::Animation;
+            (out.cols, out.rows) = (width.into(), height.into());
+            (out.max, out.step) = (max_frames as f32, frame_time.as_secs_f32());
+            out.on = progress.is_some();
+            out.text = note.into();
+            if let Some((sent, all, frames)) = progress {
+                out.value = sent as f32 / all.max(1) as f32;
+                out.text = animation::progress(sent, all, frame_time, frames).into();
+            }
         }
         Kind::KeyGrid {
             keys,
@@ -2100,7 +3308,7 @@ fn control(c: model::Control) -> Control {
             out.kind = ControlKind::KeyGrid;
             (out.cols, out.rows) = extent(&keys);
             let n = rows.len() * cols.len();
-            out.keys = model(keys.into_iter().enumerate().map(|(i, k)| {
+            out.keys = named(keys.into_iter().enumerate().map(|(i, k)| {
                 Key {
                     text: match values.get(i) {
                         Some(Some(_)) => "set",
@@ -2130,6 +3338,23 @@ fn control(c: model::Control) -> Control {
     out
 }
 
+/// The keys with their names: the label, with the side where two keys share one (Shift, Ctrl).
+fn named(keys: impl Iterator<Item = Key>) -> ModelRc<Key> {
+    let mut keys: Vec<Key> = keys.collect();
+    let places: Vec<_> = keys.iter().map(|k| (k.label.clone(), k.x)).collect();
+    for k in &mut keys {
+        let twins: Vec<f32> = (places.iter().filter(|p| p.0 == k.label))
+            .map(|p| p.1)
+            .collect();
+        k.name = match twins[..] {
+            [a, b] if a != b && k.x == a.min(b) => format!("Left {}", k.label).into(),
+            [a, b] if a != b => format!("Right {}", k.label).into(),
+            _ => k.label.clone(),
+        };
+    }
+    model(keys)
+}
+
 fn key(k: model::Key) -> Key {
     Key {
         label: k.label.into(),
@@ -2152,6 +3377,192 @@ fn extent(keys: &[model::Key]) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ids stand in the drivers' own code: one that is renamed there fails here.
+    #[test]
+    fn outcomes_are_announced_and_values_are_not() {
+        let fans = include_str!("devices/fans.rs");
+        let g733 = include_str!("devices/g733.rs");
+        let sound = include_str!("devices/g733_sound.rs");
+        let g502 = include_str!("devices/g502.rs");
+        let steam = include_str!("devices/steam_controller.rs");
+        let card = include_str!("devices/gigabyte_rtx4060ti.rs");
+        let ak820 = include_str!("devices/ajazz_ak820_max.rs");
+        for (driver, id, spoken) in [
+            (fans, "{FAN}{id}.state", true),
+            (fans, "fand:failsafe", true),
+            (g733, "status", true),
+            (sound, "status", true),
+            (g502, "status", true),
+            (g502, "macro_note", true),
+            (card, "status", true),
+            (ak820, "keys_state", true),
+            (ak820, "reset_unrestored", true),
+            (ak820, "restore_note", false), // see `restore_ended`
+            (ak820, "restore_left", false),
+            (ak820, "reset_backup", false),
+            (ak820, "screen_state", false), // the upload's own lines are spoken
+            (ak820, "keymap_state", false), // counts while the keymap loads
+            (fans, "{FAN}{id}.duty", false),
+            (fans, "{FAN}{id}.custom", false),
+            (g733, "battery", false),
+            (g502, "battery", false),
+            (steam, "battery", false),
+        ] {
+            let code: String = driver.split_whitespace().collect();
+            let made = [
+                format!("Control::new(\"{id}\","),
+                format!("Control::new(&format!(\"{id}\"),"),
+                format!("letid=format!(\"{id}\");"),
+                format!("readout(\"{id}\","),
+            ];
+            assert!(made.iter().any(|m| code.contains(m)), "{id}: renamed?");
+            assert_eq!(announced(id), spoken, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_macro_is_said_to_be_saved_once_the_device_has_it() {
+        let shown = |saving, dirty| crate::MacroEdit {
+            device: "d".into(),
+            name: "Macro 2".into(),
+            saving,
+            dirty,
+            ..Default::default()
+        };
+        let reply = |id: &str, kind| {
+            Update::Device(worker::DeviceState {
+                id: id.into(),
+                name: "D".into(),
+                kind,
+                status: worker::Status::Ok,
+                unsent: false,
+                unsaved: None,
+                controls: vec![],
+                seq: 1,
+                version: 0,
+            })
+        };
+        use model::DeviceKind::{Keyboard, Mouse};
+        let (sent, done) = (shown(true, true), shown(false, false));
+        let said = |before, after, update| macro_saved(before, after, &update);
+        let saved = said(&sent, &done, reply("d", Keyboard));
+        assert_eq!(saved.as_deref(), Some("Macro 2: saved"));
+        // still on its way; refused, where the banner speaks; nothing was sent
+        assert_eq!(said(&sent, &sent, reply("d", Keyboard)), None);
+        let refused = shown(false, true);
+        assert_eq!(said(&sent, &refused, reply("d", Keyboard)), None);
+        assert_eq!(said(&done, &done, reply("d", Keyboard)), None);
+        // the mouse has it at once, and its Status line says nothing about it (#1104)
+        let saved = said(&sent, &done, reply("d", Mouse));
+        assert_eq!(saved.as_deref(), Some("Macro 2: saved"));
+        assert_eq!(said(&sent, &done, reply("other", Keyboard)), None);
+    }
+
+    #[test]
+    fn a_status_that_changed_while_the_device_was_gone_is_said() {
+        let state = |state, reading, text: &str| Device {
+            id: "d".into(),
+            state,
+            reading,
+            controls: super::model([control(model::Control::new(
+                "status",
+                "Status",
+                Kind::Readout(text.into()),
+            ))]),
+            ..Default::default()
+        };
+        let said = |before, after| {
+            new_outcomes(outcome_lines(before)?, outcome_lines(after)?).map(String::from)
+        };
+        use DeviceState::{Disconnected, Ok};
+        let gone = |reading| state(Disconnected, reading, "Unsaved changes");
+        let lights = "Unsaved changes; the lights may not show them until you save";
+        assert_eq!(
+            said(gone(false), state(Ok, false, lights)),
+            Some(format!("Status: {lights}"))
+        );
+        assert_eq!(said(gone(false), state(Ok, false, "Unsaved changes")), None);
+        assert_eq!(said(gone(true), state(Ok, false, lights)), None, "first");
+    }
+
+    #[test]
+    fn each_restore_that_ends_is_said() {
+        let reply = |id: &str, status, rows: &[(&str, &str, &str)]| worker::DeviceState {
+            id: id.into(),
+            name: "D".into(),
+            kind: model::DeviceKind::Keyboard,
+            status,
+            unsent: false,
+            unsaved: None,
+            controls: (rows.iter())
+                .map(|&(id, label, text)| {
+                    model::Control::new(id, label, Kind::Readout(text.into()))
+                })
+                .collect(),
+            seq: 1,
+            version: 0,
+        };
+        let ok = || Status::Ok;
+        let same = [("restore_note", "Restore", "Changes restored: 0")];
+        let left = ("restore_left", "Not restored", "macro 4");
+        let shown = super::model([
+            device(reply("d", ok(), &same)),
+            device(reply("new", ok(), &[])),
+        ]);
+        let said = |target, state| {
+            let said = restore_ended(&shown, target, &Update::Device(state));
+            said.map(String::from)
+        };
+        let restore = Some("factory_restore");
+        let line = Some("Restore: Changes restored: 0".to_string());
+        assert_eq!(said(restore, reply("new", ok(), &same)), line, "the first");
+        assert_eq!(
+            said(restore, reply("d", ok(), &same)),
+            line,
+            "the same again"
+        );
+        assert_eq!(
+            said(restore, reply("d", ok(), &[same[0], left])).unwrap(),
+            "Restore: Changes restored: 0. Not restored: macro 4"
+        );
+        // refused before it began, with the old result and with none; stopped on the way
+        let error = || Status::Error("no answer".into());
+        assert_eq!(said(restore, reply("d", error(), &same)), None);
+        assert_eq!(said(restore, reply("d", error(), &[])), None);
+        let stopped = [("restore_note", "Restore", "Stopped; changes restored: 3")];
+        assert!(said(restore, reply("d", error(), &stopped)).is_some());
+        let ak820 = include_str!("devices/ajazz_ak820_max.rs");
+        assert!(ak820.contains("\"factory_restore\""), "renamed?");
+        // the reply to another control, or to none that's known
+        assert_eq!(said(Some("effect"), reply("d", ok(), &same)), None);
+        assert_eq!(said(None, reply("d", ok(), &same)), None);
+    }
+
+    #[test]
+    fn an_action_that_ended_is_said_unless_it_was_refused() {
+        let reply = |status| worker::DeviceState {
+            id: "d".into(),
+            name: "D".into(),
+            kind: model::DeviceKind::Ram,
+            status,
+            unsent: false,
+            unsaved: None,
+            controls: vec![
+                model::Control::new("reset", "Reset", Kind::Action),
+                model::Control::new("on", "On", Kind::Toggle(None)),
+            ],
+            seq: 1,
+            version: 0,
+        };
+        let said = |target, status| action_done(target, &Update::Device(reply(status)));
+        let done = Some(("d".to_string(), "Reset: done".into()));
+        assert_eq!(said(Some("reset"), Status::Ok), done);
+        assert_eq!(said(Some("on"), Status::Ok), None, "no action");
+        assert_eq!(said(None, Status::Ok), None, "a refresh");
+        assert_eq!(said(Some("reset"), Status::Refused("no".into())), None);
+        assert_eq!(said(Some("reset"), Status::Disconnected), None);
+    }
 
     #[test]
     fn action_captions_drop_the_note_in_brackets() {
@@ -2189,7 +3600,7 @@ mod tests {
         );
         assert_eq!(
             result_row(&r(Fit::Close("zones".into()), None)),
-            (DeviceState::Permission, "Approximately: zones".into())
+            (DeviceState::Permission, "Shown, but zones".into())
         );
         assert_eq!(
             result_row(&r(Fit::Unsupported("no plan".into()), None)),
@@ -2214,8 +3625,15 @@ mod tests {
             r(Fit::Unsupported("no plan".into()), None),
             r(Fit::Exact, Some("gone")),
         ];
-        assert_eq!(results_summary(&all), "Shown on 2 of 4 devices");
-        assert_eq!(results_summary(&all[..1]), "Shown on 1 of 1 device");
+        let two = Scene::TwoColour([16, 32, 48], [64, 80, 96]);
+        assert_eq!(
+            results_summary(&two, &all),
+            "Two colours #102030, #405060: shown on 2 of 4 devices"
+        );
+        assert_eq!(
+            results_summary(&Scene::Off, &all[..1]),
+            "Off: shown on 1 of 1 device"
+        );
     }
 
     #[test]
@@ -2268,6 +3686,7 @@ mod tests {
             _refresh: Timer::default(),
             worker: Default::default(),
             tray: Default::default(),
+            macros: Default::default(),
         };
         let send = connection.sender();
         assert!(send(Command::Scene(Scene::Off)), "queued");
@@ -2291,13 +3710,13 @@ mod tests {
             r("kb", Fit::Exact, None),
             r("hs", Fit::Close("cycles together".into()), None),
             r("ram", Fit::Unsupported("no scene support yet".into()), None),
-            r("mouse", Fit::Exact, Some("led0_effect failed: gone")),
+            r("mouse", Fit::Exact, Some("disconnected")),
         ];
         let name = |id: &str| id.to_uppercase();
         assert_eq!(
             scene_summary(&results, name),
-            "Last scene: shown on 2 of 4 devices (approximately on HS). \
-             Not shown: RAM (no scene support yet); MOUSE (led0_effect failed: gone)"
+            "Last scene: shown on 2 of 4 devices (details on the Scenes page for HS). \
+             Not shown: RAM (no scene support yet); MOUSE (disconnected)"
         );
         assert_eq!(
             scene_summary(&[r("kb", Fit::Exact, None)], name),
@@ -2317,6 +3736,10 @@ mod tests {
         assert_eq!(
             tray_status(&all, 0, None),
             "RGB GUI · 4 devices · 2 need attention"
+        );
+        assert_eq!(
+            tray_status(&all[..2], 0, None),
+            "RGB GUI · 2 devices · 1 needs attention"
         );
         assert_eq!(
             tray_status(&all, 1, None),
@@ -2357,6 +3780,20 @@ mod tests {
     }
 
     #[test]
+    fn two_keys_with_one_label_are_named_by_their_side() {
+        let key = |label: &str, x| Key {
+            label: label.into(),
+            x,
+            ..Default::default()
+        };
+        let keys = [("Shift", 12.0), ("Z", 2.0), ("Shift", 0.0), ("Fn", 1.0)];
+        let named = named(keys.iter().map(|&(label, x)| key(label, x)));
+        let names: Vec<_> = named.iter().map(|k| k.name).collect();
+        assert_eq!(names, ["Right Shift", "Z", "Left Shift", "Fn"]);
+        assert_eq!(named.row_data(0).unwrap().label, "Shift", "the cap");
+    }
+
+    #[test]
     fn sync_keeps_the_controls_model_when_the_same_controls_return() {
         let dev = |v: f32| Device {
             id: "mock:a".into(),
@@ -2382,25 +3819,37 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_write_replaces_the_controls_model() {
+    fn a_failed_write_makes_new_rows() {
         let dev = |state| Device {
             id: "mock:a".into(),
             state,
             controls: model([control(model::Control::new(
                 "t",
                 "T",
-                Kind::Toggle(Some(false)),
+                Kind::Choice {
+                    options: vec!["a".into()],
+                    index: Some(0),
+                },
             ))]),
             ..Default::default()
         };
         let devices = VecModel::from(vec![dev(DeviceState::Ok)]);
-        let before = devices.row_data(0).unwrap().controls;
+        // a row that stays keeps its option list, a new one brings its own
+        let options = || {
+            let d = devices.row_data(0).unwrap();
+            d.controls.row_data(0).unwrap().options
+        };
+        let before = options();
         sync_devices(&devices, vec![dev(DeviceState::Error)]);
-        let refreshed = devices.row_data(0).unwrap();
-        assert!(before == refreshed.controls, "a refresh rebuilt the rows");
-        assert_eq!(refreshed.state, DeviceState::Error);
-        sync_device(&devices, 0, dev(DeviceState::Error), true);
-        assert!(before != devices.row_data(0).unwrap().controls);
+        assert!(before == options(), "a refresh rebuilt the rows");
+        assert_eq!(devices.row_data(0).unwrap().state, DeviceState::Error);
+        sync_device(&devices, 0, dev(DeviceState::Error), Some("other"));
+        assert!(before == options(), "another control was refused");
+        for refused in ["t", ""] {
+            let before = options();
+            sync_device(&devices, 0, dev(DeviceState::Error), Some(refused));
+            assert!(before != options(), "{refused:?}");
+        }
     }
 
     #[test]
@@ -2510,12 +3959,12 @@ mod tests {
         let ids = |m: &VecModel<Control>| m.iter().map(|c| c.id.to_string()).collect::<Vec<_>>();
         let rows = VecModel::from(vec![c("mode"), c("color"), c("speed")]);
         // Colour goes, then Speed goes and Colour comes back
-        assert!(reshape(&rows, vec![c("mode"), c("speed")]));
+        assert!(reshape(&rows, vec![c("mode"), c("speed")], None));
         assert_eq!(ids(&rows), ["mode", "speed"]);
-        assert!(reshape(&rows, vec![c("mode"), c("color")]));
+        assert!(reshape(&rows, vec![c("mode"), c("color")], None));
         assert_eq!(ids(&rows), ["mode", "color"]);
         // the ones that stay swapped places: left for a full rebuild, untouched
-        assert!(!reshape(&rows, vec![c("color"), c("mode")]));
+        assert!(!reshape(&rows, vec![c("color"), c("mode")], None));
         assert_eq!(ids(&rows), ["mode", "color"]);
         // a choice whose options changed is a new row, not an update
         let choice = |opts: &[&str]| {
@@ -2530,16 +3979,34 @@ mod tests {
             ))
         };
         let rows = VecModel::from(vec![choice(&["a", "b"])]);
-        assert!(reshape(&rows, vec![choice(&["a", "b", "c"])]));
+        assert!(reshape(&rows, vec![choice(&["a", "b", "c"])], None));
         assert_eq!(rows.row_data(0).unwrap().options.row_count(), 3);
         // a staying row is kept, not rebuilt: its nested model is the same one after another
         // control was inserted before it
         let kept = rows.row_data(0).unwrap().options;
-        assert!(reshape(&rows, vec![c("speed"), choice(&["a", "b", "c"])]));
+        assert!(reshape(
+            &rows,
+            vec![c("speed"), choice(&["a", "b", "c"])],
+            None
+        ));
         assert!(
             rows.row_data(1).unwrap().options == kept,
             "the staying row kept its model"
         );
+    }
+
+    /// #942: with the numpad's Enter; what is held to move or to delete goes on.
+    #[test]
+    fn only_enter_and_space_press_once_when_held() {
+        use winit::keyboard::{Key, NamedKey::*};
+        for key in [Enter, Space] {
+            assert!(presses(&Key::Named(key)), "{key:?}");
+        }
+        assert!(presses(&Key::Character(" ".into())));
+        for key in [ArrowDown, ArrowRight, Backspace, Delete, PageDown, Tab] {
+            assert!(!presses(&Key::Named(key)), "{key:?}");
+        }
+        assert!(!presses(&Key::Character("a".into())));
     }
 
     #[test]
@@ -2549,6 +4016,7 @@ mod tests {
             name: id.into(),
             kind: model::DeviceKind::Other,
             status: worker::Status::Ok,
+            unsent: false,
             unsaved: None,
             controls: Vec::new(),
             seq: 0,
@@ -2568,6 +4036,7 @@ mod tests {
             name: "D".into(),
             kind: model::DeviceKind::Other,
             status,
+            unsent: false,
             unsaved: None,
             controls: Vec::new(),
             seq: 0,
@@ -2579,14 +4048,50 @@ mod tests {
                 ..device(state(worker::Status::Ok))
             };
             let devices = VecModel::from(vec![listed]);
-            sync_device(&devices, 0, device(state(read.clone())), true);
+            sync_device(&devices, 0, device(state(read.clone())), Some(""));
             assert!(!devices.row_data(0).unwrap().reading, "{read:?}");
         }
     }
 
+    /// Groups that share a label are spoken with every label, the others as they are.
+    #[test]
+    fn repeated_labels_are_spoken_with_their_group() {
+        let c = |label: &str, group: &str| {
+            model::Control::new(&format!("{group}{label}"), label, Kind::Action).group(group)
+        };
+        let shown = device(worker::DeviceState {
+            controls: vec![
+                c("Curve", "GPU fan 1"),
+                c("Curve", "GPU fan 2"),
+                c("Speed", "GPU fan 2"),
+                c("Driver", "Card"),
+                model::Control::new("e", "Curve", Kind::Action),
+            ],
+            id: "fans".into(),
+            name: "Fans".into(),
+            kind: model::DeviceKind::Other,
+            status: worker::Status::Ok,
+            unsent: false,
+            unsaved: None,
+            seq: 0,
+            version: 0,
+        });
+        let rows: Vec<_> = shown.controls.iter().collect();
+        let spoken: Vec<_> = rows.iter().map(|c| c.spoken.as_str()).collect();
+        let want = [
+            "GPU fan 1, Curve",
+            "GPU fan 2, Curve",
+            "GPU fan 2, Speed",
+            "Driver",
+            "Curve",
+        ];
+        assert_eq!(spoken, want);
+        assert_eq!(rows[1].label, "Curve", "what is shown stays");
+    }
+
     /// Why controls are off shows once per group, on its first row, whichever controls they are.
     #[test]
-    fn a_group_shows_each_reason_once_on_its_first_row() {
+    fn a_group_shows_each_reason_once_on_its_first_row_that_is_off() {
         let c = |id: &str, group: &str, why| {
             control(
                 model::Control::new(id, id, Kind::Action)
@@ -2605,15 +4110,26 @@ mod tests {
         note_unavailable(&mut rows);
         let notes: Vec<_> = rows.iter().map(|r| r.group_note.as_str()).collect();
         let both = "Unavailable: x\nUnavailable: y";
-        assert_eq!(notes, [both, "", "", "", "Unavailable: x", ""]);
+        assert_eq!(notes, ["", both, "", "", "Unavailable: x", ""]);
         // a key map and a key grid say it under their own keys (#469)
         for kind in [ControlKind::KeyMap, ControlKind::KeyGrid] {
             rows[4].kind = kind;
+            rows[4].group_note = "".into();
             note_unavailable(&mut rows);
             assert_eq!(rows[4].group_note, "");
         }
         let off: Vec<_> = rows.iter().map(|r| r.disabled).collect();
         assert_eq!(off, [false, true, true, true, true, false]);
+    }
+
+    #[test]
+    fn a_readout_with_a_command_can_be_copied() {
+        let copyable = |text: &str| {
+            let c = model::Control::new("a", "A", Kind::Readout(text.into()));
+            control(c).copyable
+        };
+        assert!(copyable("Now:\necho N | sudo tee /sys/x"));
+        assert!(!copyable("1.0.4"));
     }
 
     #[test]
@@ -2691,6 +4207,79 @@ mod tests {
         assert_eq!(after.index, 1);
     }
 
+    /// The key maps' lists say which macros are empty, and a macro that gets its first step
+    /// changes its name there without a new row: the selected keys stay (#1059).
+    #[test]
+    fn empty_macros_are_marked_in_the_action_lists_in_place() {
+        let dev = |steps: Option<Vec<model::Step>>| {
+            let slot = |n: u8, steps| model::Macro {
+                name: format!("Macro {n}"),
+                repeat: None,
+                steps,
+                bound: false,
+            };
+            let names = ["Off", "Macro 1 (repeat)", "Macro 10 (repeat)", "Macro 2"];
+            let map = Kind::KeyMap {
+                keys: vec![model::Key {
+                    label: "A".into(),
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1.0,
+                    h: 1.0,
+                    led_index: 0,
+                }],
+                actions: vec![Some(model::Action::Named(1))],
+                options: names.map(String::from).to_vec(),
+                max_keys: 3,
+            };
+            let macros = Kind::Macros {
+                macros: vec![slot(1, steps), slot(2, None)],
+                steps: vec![],
+                buttons: 0,
+                max_bytes: 9,
+                max_total: 9,
+                size: model::MacroSize(|_| 0),
+                keeps_bound: false,
+                keeps_unread: false,
+            };
+            device(worker::DeviceState {
+                controls: vec![
+                    model::Control::new("keys", "Keys", map),
+                    model::Control::new("macros", "Macros", macros),
+                ],
+                id: "d".into(),
+                name: "D".into(),
+                kind: model::DeviceKind::Keyboard,
+                status: worker::Status::Ok,
+                unsent: false,
+                unsaved: None,
+                seq: 1,
+                version: 0,
+            })
+        };
+        let devices = VecModel::from(vec![dev(Some(vec![]))]);
+        let map = || {
+            let controls = devices.row_data(0).unwrap().controls;
+            controls.row_data(0).unwrap()
+        };
+        let names = || map().options.iter().map(String::from).collect::<Vec<_>>();
+        let marked = "Macro 1 (repeat) — empty";
+        assert_eq!(names(), ["Off", marked, "Macro 10 (repeat)", "Macro 2"]);
+        let before = map();
+        let mut key = before.keys.row_data(0).unwrap();
+        assert_eq!(key.text, marked);
+        key.selected = true;
+        before.keys.set_row_data(0, key);
+        sync_devices(&devices, vec![dev(Some(vec![model::Step::Delay(5)]))]);
+        assert_eq!(names()[1], "Macro 1 (repeat)");
+        assert!(before.options == map().options, "a new row");
+        let key = map().keys.row_data(0).unwrap();
+        assert_eq!(
+            (key.text.as_str(), key.selected),
+            ("Macro 1 (repeat)", true)
+        );
+    }
+
     /// Slot names keep their model while unchanged, and get a new one when a save changes them,
     /// so the closed Slot drop-down shows the new summary (#276).
     #[test]
@@ -2706,6 +4295,8 @@ mod tests {
             buttons: 5,
             max_bytes: 64,
             max_total: 64,
+            keeps_unread: false,
+            keeps_bound: false,
             size: model::MacroSize(|s| s.len()),
         };
         let dev = |steps| Device {
@@ -2749,6 +4340,8 @@ mod tests {
             buttons: 5,
             max_bytes: 64,
             max_total: 64,
+            keeps_unread: false,
+            keeps_bound: false,
             size: model::MacroSize(|s| s.len()),
         };
         let dev = |kinds| Device {
@@ -2827,6 +4420,7 @@ mod tests {
             _refresh: Timer::default(),
             worker: Arc::new(Mutex::new(Some(worker::Worker { handle, stop }))),
             tray: Default::default(),
+            macros: Default::default(),
         };
         (connection, link, counts, ended)
     }
@@ -2944,6 +4538,32 @@ mod tests {
         assert!(ended.unwrap_err().to_string().contains("compositor"));
     }
 
+    /// #733: a copy started now would talk to the devices during the last writes.
+    #[test]
+    fn the_end_keeps_the_instance_lock_until_the_queue_is_done() {
+        use rgbgui::instance::{Start, start, try_start};
+        use std::sync::atomic::AtomicBool;
+        let dir = std::env::temp_dir().join(format!("rgbgui-end-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let Start::First(guard) = start(&dir, "end").unwrap() else {
+            unreachable!()
+        };
+        let free = Arc::new(AtomicBool::new(false));
+        let (seen, at) = (free.clone(), dir.clone());
+        // noted, not asserted here: `finish` ignores a worker that panics
+        let work = move |stop: &AtomicBool| {
+            quick(stop);
+            if !matches!(try_start(&at, "end"), Ok(None)) {
+                seen.store(true, Ordering::SeqCst);
+            }
+        };
+        let (connection, _slot, counts, _) = stand_in(20, work);
+        crate::end(Ok(()), connection, Some(guard)).unwrap();
+        assert_eq!(counts.1.load(Ordering::SeqCst), 20, "queue cut off");
+        assert!(!free.load(Ordering::SeqCst), "the lock was released early");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn finish_at_the_deadline_completes_the_command_in_flight_and_drops_the_rest() {
         use std::sync::atomic::AtomicBool;
@@ -3051,6 +4671,7 @@ mod tests {
                 _refresh: Timer::default(),
                 worker: Arc::new(Mutex::new(Some(worker::Worker { handle, stop }))),
                 tray: Default::default(),
+                macros: Default::default(),
             };
             first.recv_timeout(Duration::from_secs(30)).unwrap();
             end(connection);
@@ -3350,6 +4971,38 @@ mod tests {
         assert_eq!(h.finish(), 0);
     }
 
+    /// #964: a refusal names the control that was changed, also after merged writes and with the
+    /// next change on its way; a scene's names none.
+    #[test]
+    fn a_refusal_names_its_control() {
+        let mut h = Harness::new();
+        h.paint(5); // #1
+        h.busy();
+        h.count(400); // #2, merged into #3
+        h.count(500); // #3, refused (over 120)
+        h.link.set(MB, "effect", Value::Bool(true)); // #4, refused (wrong kind)
+        h.link.set(MB, "dled1", Value::LedColor(1, [1, 1, 1])); // #5
+        h.link.set("mock:mouse", "dpi", Value::Bool(true)); // #6, refused, on another device
+        h.gate = None;
+        h.link.tx = None;
+        h.worker.join().unwrap();
+        let mut refused = Vec::new();
+        for u in h.updates.try_iter() {
+            if let (Some(c), Update::Device(d)) = (h.link.refused(&u), &u) {
+                refused.push((d.seq, c));
+                let scene = Update::Device(worker::DeviceState {
+                    seq: 99,
+                    ..d.clone()
+                });
+                assert_eq!(h.link.refused(&scene).as_deref(), Some(""));
+            }
+            h.link.replied(&u);
+        }
+        let of = |n, c: &str| (n, c.to_string());
+        assert_eq!(refused, [of(3, "dled1"), of(4, "effect"), of(6, "dpi")]);
+        assert!(h.link.targets.is_empty());
+    }
+
     /// Merged writes, Refreshes, failing writes and a command for no device, over two batches:
     /// replies carry exactly the numbers the Link counted, and the last is the Link's own count.
     #[test]
@@ -3413,6 +5066,7 @@ mod tests {
             name: "Restored".into(),
             kind: model::DeviceKind::Headset,
             status: Status::Ok,
+            unsent: false,
             unsaved: None,
             controls: Vec::new(),
             seq: 1,
@@ -3451,7 +5105,7 @@ mod tests {
                     // #1 ran before the scene: settled; #3 runs after it: still pending
                     assert_eq!(pending(&h), [3]);
                 }
-                Update::Scene { seq, results } => {
+                Update::Scene { seq, results, .. } => {
                     assert_eq!(Some(*seq), scene);
                     assert_eq!(results.len(), 4);
                     break;
@@ -3563,6 +5217,7 @@ mod tests {
             name: String::new(),
             kind: rgbgui::model::DeviceKind::Mouse,
             status: Status::Ok,
+            unsent: false,
             unsaved: None,
             controls: vec![],
             seq: 0,
@@ -3598,7 +5253,7 @@ mod tests {
             Batch {
                 first: 1,
                 last: 1,
-                error: None,
+                ..Default::default()
             },
         );
         link.batches.insert(
@@ -3606,11 +5261,12 @@ mod tests {
             Batch {
                 first: 3,
                 last: 3,
-                error: None,
+                ..Default::default()
             },
         );
         link.replied(&Update::Scene {
             seq: 2,
+            scene: model::Scene::Off,
             results: vec![],
         });
         assert_eq!(
@@ -3778,8 +5434,116 @@ mod tests {
         assert!(!h.link.action_pending(KB, "layer1", 3));
         mark_pending(&devices, &h.link);
         assert!(!keys.row_data(0).unwrap().pending);
+
+        // so does a key's value, and an action button that asks first (#766)
+        let control = |id: &str, kind, confirm: &str| Control {
+            id: id.into(),
+            kind,
+            confirm: confirm.into(),
+            keys: keys.clone(),
+            ..Default::default()
+        };
+        let controls = model([
+            control("key-mode", ControlKind::PerKeyValue, ""),
+            control("reset", ControlKind::Action, "It can't be undone."),
+            control("save", ControlKind::Action, ""),
+        ]);
+        let mut device = devices.row_data(0).unwrap();
+        device.controls = controls.clone();
+        devices.set_row_data(0, device);
+        let seen = |link: &Link| {
+            mark_pending(&devices, link);
+            let running: Vec<bool> = controls.iter().map(|c| c.running).collect();
+            (keys.row_data(1).unwrap().pending, running)
+        };
+        h.link.set(KB, "key-mode", Value::KeyValue(4, 1.0)); // #4
+        h.link.set(KB, "reset", Value::Trigger); // #5
+        h.link.set(KB, "save", Value::Trigger); // #6
+        assert_eq!(seen(&h.link), (true, vec![false, true, false]));
+        h.reply(); // #4
+        assert_eq!(seen(&h.link), (false, vec![false, true, false]));
+        h.reply(); // #5
+        assert_eq!(seen(&h.link), (false, vec![false; 3]));
+        h.reply(); // #6
         h.link.tx = None;
         h.worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_picture_says_each_result_once() {
+        use crate::PictureEdit;
+        let idle = PictureEdit::default();
+        let loading = PictureEdit {
+            loading: true,
+            ..idle.clone()
+        };
+        let failed = PictureEdit {
+            error: "Couldn't open x".into(),
+            ..idle.clone()
+        };
+        let uploading = PictureEdit {
+            uploading: true,
+            slot: 1,
+            ..idle.clone()
+        };
+        let done = PictureEdit {
+            done: true,
+            slot: 1,
+            ..idle.clone()
+        };
+        let says = |old, new| picture_news(old, new, |i| format!("Picture {}", i + 1).into());
+        assert_eq!(says(&idle, &loading), "");
+        assert_eq!(says(&loading, &idle), "Picture loaded");
+        assert_eq!(says(&loading, &failed), "Couldn't open x");
+        assert_eq!(says(&uploading, &failed), "Couldn't open x", "broken off");
+        assert_eq!(says(&idle, &uploading), "Uploading to Picture 2…");
+        assert_eq!(says(&uploading, &done), "Sent to Picture 2.");
+        assert_eq!(says(&uploading, &idle), "", "refused: the banner says it");
+        for same in [&idle, &loading, &failed, &uploading, &done] {
+            assert_eq!(says(same, same), "", "at every reply");
+        }
+        // the warning about a slot's broken picture stands there also while a file loads (#1147)
+        let warned = |p: &PictureEdit| PictureEdit {
+            error: "The upload to Picture 2 broke off".into(),
+            ..p.clone()
+        };
+        let (loading, loaded) = (warned(&loading), warned(&idle));
+        assert_eq!(says(&failed, &loading), "", "it isn't the answer to Load");
+        assert_eq!(says(&loading, &loaded), "Picture loaded");
+        assert_eq!(says(&loading, &failed), "Couldn't open x");
+    }
+
+    #[test]
+    fn a_fill_is_one_batch() {
+        let strip = Control {
+            id: "dled1".into(),
+            spoken: "D_LED1".into(),
+            kind: ControlKind::Strip,
+            value: 3.0,
+            ..Default::default()
+        };
+        let (tx, _worker) = std::sync::mpsc::channel();
+        let mut link = Link {
+            tx: Some(tx),
+            ..Default::default()
+        };
+        link.fill("board", &strip, rgb(Color::from_rgb_u8(0, 0, 255)));
+        let batch = &link.batches["board"];
+        assert_eq!((batch.first, batch.last, batch.writes.len()), (1, 3, 3));
+        assert_eq!(batch.applied, "D_LED1: filled 3 LEDs");
+        let keys = control(model::Control::new(
+            "keys",
+            "Key colours",
+            Kind::PerKey {
+                keys: vec![mk("A", 0), mk("B", 1)],
+                colors: vec![None; 2],
+            },
+        ));
+        link.fill("keyboard", &keys, rgb(Color::from_rgb_u8(0, 0, 255)));
+        assert_eq!(
+            link.batches["keyboard"].applied,
+            "Key colours: filled 2 keys; Apply key colours sends them"
+        );
     }
 
     /// From rgbgui-92: a refusal in the middle of an "Apply to selected keys" stays on the
@@ -3799,9 +5563,22 @@ mod tests {
         h.link
             .set(KB, "layer1", Value::Action(fn_key, model::Action::Named(1))); // #5 refused
         h.link.batch(KB, 1);
-        for _ in 0..5 {
+        let devices = VecModel::from(vec![Device {
+            id: KB.into(),
+            ..Default::default()
+        }]);
+        let banner = |link: &Link| {
+            hold_batch_errors(&devices, link);
+            devices.row_data(0).unwrap()
+        };
+        for _ in 0..4 {
             h.reply();
         }
+        let running = banner(&h.link);
+        assert_eq!(running.state, DeviceState::Refused);
+        assert!(!running.message.contains("changes made"), "{running:?}");
+        assert!(running.partial, "some of it is on the keyboard already");
+        h.reply();
         let held = h.link.batches.get(KB).and_then(|b| b.error.clone());
         let Some((DeviceState::Refused, first, _)) = held else {
             panic!("the refusal wasn't kept")
@@ -3811,21 +5588,28 @@ mod tests {
             "a later refusal replaced the first: {first}"
         );
 
-        // the banner shows it, though the last reply was Ok
-        let devices = VecModel::from(vec![Device {
-            id: KB.into(),
+        // refused first: "Not changed" is true until the next one is made
+        let mut link = Link::default();
+        let batch = Batch {
+            first: 1,
+            last: 3,
+            writes: [1, 2, 3].into(),
+            error: Some((DeviceState::Refused, first.clone(), Instant::now())),
             ..Default::default()
-        }]);
-        hold_batch_errors(&devices, &h.link);
-        let mut row = devices.row_data(0).unwrap();
+        };
+        link.batches.insert(KB.into(), batch);
+        assert!(!banner(&link).partial);
+        link.batches.get_mut(KB).unwrap().done = 1;
+        assert!(banner(&link).partial, "only the title changes");
+
+        // the banner shows it, though most replies were Ok, and now says how much was changed
+        let mut row = banner(&h.link);
         assert_eq!(row.state, DeviceState::Refused);
+        assert_eq!(row.message, format!("{first} (3 of 5 changes made)"));
+        assert!(row.partial);
         row.state = DeviceState::Disconnected;
         devices.set_row_data(0, row);
-        hold_batch_errors(&devices, &h.link);
-        assert_eq!(
-            devices.row_data(0).unwrap().state,
-            DeviceState::Disconnected
-        );
+        assert_eq!(banner(&h.link).state, DeviceState::Disconnected);
 
         // a device error later in the batch isn't hidden by it, and then stays (#511)
         let mut link = Link::default();
@@ -3836,6 +5620,7 @@ mod tests {
                 first: 1,
                 last: 5,
                 error,
+                ..Default::default()
             },
         );
         for status in ["gone", "gone again"].map(|e| Status::Error(e.into())) {
@@ -3844,6 +5629,7 @@ mod tests {
                 name: KB.into(),
                 kind: model::DeviceKind::Keyboard,
                 status,
+                unsent: false,
                 controls: vec![],
                 unsaved: None,
                 seq: 5,
@@ -3859,6 +5645,7 @@ mod tests {
             name: KB.into(),
             kind: model::DeviceKind::Keyboard,
             status: Status::Ok,
+            unsent: false,
             controls: vec![],
             unsaved: None,
             seq: 6,
@@ -3994,6 +5781,91 @@ mod tests {
         h.worker.join().unwrap();
     }
 
+    /// #897: an "Apply to selected keys" is spoken when its last key has been taken, not before,
+    /// and never when one was refused. One that joins a running one doesn't silence it.
+    #[test]
+    fn a_whole_batch_is_said_once_it_has_run() {
+        const KB: &str = "mock:keyboard";
+        let mut h = Harness::gating("mock:mouse"); // the keyboard runs freely
+        let control = |label: &str, leds: &[i32]| {
+            let key = |&led| Key {
+                led,
+                selected: true,
+                ..Default::default()
+            };
+            Control {
+                id: "layer1".into(),
+                spoken: label.into(),
+                keys: model(leds.iter().map(key)),
+                ..Default::default()
+            }
+        };
+        let action = |key| Value::Action(key, model::Action::Named(1));
+        h.link.apply(KB, &control("Layer 1", &[0, 1]), action);
+        h.reply();
+        assert_eq!(h.link.applied, "", "said before the last key");
+        h.link.apply(KB, &control("Taps", &[2]), action);
+        h.reply();
+        h.reply();
+        let said = std::mem::take(&mut h.link.applied);
+        assert_eq!(said, "Layer 1: applied to 2 keys. Taps: applied to 1 key");
+        let fn_key = 58; // the mock refuses to remap Fn
+        h.link.apply(KB, &control("Layer 1", &[fn_key, 0]), action);
+        h.reply();
+        h.reply();
+        assert_eq!(h.link.applied, "", "a refused key is the banner's");
+        h.gate = None;
+        h.link.tx = None;
+        h.worker.join().unwrap();
+    }
+
+    /// The words about Save to mouse are true only while it can be pressed (#933).
+    #[test]
+    fn save_to_mouse_is_named_only_while_it_can_be_pressed() {
+        let buttons = |label: &str| Control {
+            id: "buttons".into(),
+            spoken: label.into(),
+            of_buttons: true,
+            keys: model([Key {
+                selected: true,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let said = |off: Option<&str>| {
+            let (tx, _commands) = std::sync::mpsc::channel();
+            let mut link = Link {
+                tx: Some(tx),
+                ..Default::default()
+            };
+            // two at once: the words come once, at the end
+            for label in ["Buttons", "G-Shift buttons"] {
+                let action = |key| Value::Action(key, model::Action::Named(1));
+                link.apply("m", &buttons(label), action);
+            }
+            for seq in [1, 2] {
+                link.replied(&Update::Device(worker::DeviceState {
+                    id: "m".into(),
+                    name: "M".into(),
+                    kind: model::DeviceKind::Mouse,
+                    status: worker::Status::Ok,
+                    unsent: false,
+                    unsaved: None,
+                    controls: vec![
+                        model::Control::new("save@1", "Save to mouse", Kind::Action)
+                            .unavailable(off),
+                    ],
+                    seq,
+                    version: 0,
+                }));
+            }
+            link.applied
+        };
+        let applied = "Buttons: applied to 1 button. G-Shift buttons: applied to 1 button";
+        assert_eq!(said(Some("read-only")), applied);
+        assert_eq!(said(None), format!("{applied}; Save to mouse stores it"));
+    }
+
     /// #525: "Apply to selected keys" with a refused key before one that's taken. The worker's
     /// last word is Ok, so only the batch knows the reason, and a refresh can come right after.
     #[test]
@@ -4028,6 +5900,19 @@ mod tests {
         age(&mut h, worker::READABLE);
         assert!(!refresh(&mut h), "it never ends");
 
+        // a series that ran for longer than that: its count came with the last reply
+        for key in [58, 0] {
+            let action = model::Action::Named(1);
+            h.link.set(KB, "layer1", Value::Action(key, action));
+        }
+        h.link.batch(KB, h.link.sent - 1);
+        h.reply();
+        age(&mut h, worker::READABLE);
+        h.reply();
+        assert!(refresh(&mut h), "the count is gone before it can be read");
+        age(&mut h, worker::READABLE);
+        assert!(!refresh(&mut h), "it never ends");
+
         // the device's next command ends it at once
         batch(&mut h);
         h.link.set(KB, "nkro", Value::Bool(false));
@@ -4040,6 +5925,7 @@ mod tests {
             name: KB.into(),
             kind: model::DeviceKind::Keyboard,
             status: Status::Disconnected,
+            unsent: false,
             controls: vec![],
             unsaved: None,
             seq,
@@ -4099,10 +5985,67 @@ mod tests {
     }
 
     #[test]
+    fn the_focus_is_kept_only_for_a_control_that_is_still_there() {
+        let kept = |id: &str| {
+            let mut controls = ["mode", "key-mode"].into_iter();
+            controls.any(|c| in_control(id, "mock:kb", c))
+        };
+        assert!(kept("mock:kb/mode") && kept("mock:kb/key-mode/apply"));
+        assert!(!kept("mock:kb/speed") && !kept("mock:kb/mode2"));
+        assert!(!kept("mock:kb2/mode") && !kept("mock:kb") && !kept(""));
+    }
+
+    /// The rest get new rows, and `hand_over_focus` asks for the focus only for those (#954).
+    #[test]
+    fn after_a_refusal_only_controls_without_a_value_of_their_own_stay() {
+        let c = |kind, option: &str| Control {
+            id: "c".into(),
+            kind,
+            options: model([option.into()]),
+            ..Default::default()
+        };
+        use ControlKind::{Choice, KeyMap, Macros, PerKey, PerKeyValue, Slider, Strip};
+        for kind in [KeyMap, PerKeyValue, Strip, PerKey, Macros, Choice, Slider] {
+            let keeps = !matches!(kind, Choice | Slider);
+            for refused in ["c", ""] {
+                assert_eq!(stays(&c(kind, "a"), &c(kind, "a"), Some(refused)), keeps);
+            }
+            // a key map's actions may get other names (#1059), but not another number
+            let renamed = stays(&c(kind, "a"), &c(kind, "b"), Some("other"));
+            assert_eq!(renamed, kind == KeyMap);
+            let more = Control {
+                options: model(["a".into(), "b".into()]),
+                ..c(kind, "a")
+            };
+            assert!(!stays(&c(kind, "a"), &more, Some("other")));
+            assert!(stays(&c(kind, "a"), &c(kind, "a"), Some("other")));
+            assert!(stays(&c(kind, "a"), &c(kind, "a"), None));
+        }
+    }
+
+    #[test]
     fn banner_messages_read_as_sentences() {
+        let of_part = |kind| status(&Status::Disconnected, kind).1;
+        let status = |s: &Status| status(s, model::DeviceKind::Other);
         let (_, m) = status(&Status::Error("set the key's mode to DKS first".into()));
         assert_eq!(m, "Set the key's mode to DKS first");
         assert_eq!(status(&Status::Error(String::new())).1, "");
+        let failed = Status::Error("Input/output error (os error 5)".into());
+        let said = format!("Input/output error (os error 5).\n{TRY_AGAIN}");
+        assert_eq!(status(&failed), (DeviceState::Error, said));
+        let advice = "Repairing failed: broken pipe (os error 32); save again to retry";
+        assert_eq!(status(&Status::Error(advice.into())).1, advice);
+        let (_, m) = status(&Status::Disconnected);
+        assert!(m.contains("restart RGB GUI"), "{m}");
+        {
+            use model::DeviceKind::{Gpu, Motherboard, Ram};
+            for kind in [Gpu, Motherboard, Ram] {
+                assert!(
+                    !of_part(kind).contains("USB"),
+                    "{kind:?}: nobody plugs it in"
+                );
+            }
+        }
         let denied = Status::PermissionDenied("Permission denied (os error 13)".into());
         let (state, m) = status(&denied);
         assert_eq!(state, DeviceState::Permission);
@@ -4121,6 +6064,7 @@ mod tests {
                 name: "D".into(),
                 kind,
                 status: Status::Ok,
+                unsent: false,
                 controls: vec![model::Control::new("map", "Map", Kind::Action)],
                 unsaved: None,
                 seq: 0,

@@ -1,9 +1,9 @@
-import { Button } from "std-widgets.slint";
+import { Button, Switch } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
-import { ConfirmBody } from "../confirm-popup.slint";
+import { ConfirmBody, PressGuard } from "../confirm-popup.slint";
 import { Backend, MacroStep } from "../model.slint";
 import { SearchList } from "search-list.slint";
-import { FitComboBox } from "fit-combobox.slint";
+import { DropDowns, FitComboBox } from "fit-combobox.slint";
 import { NumberBox } from "number-box.slint";
 
 // A key or button step's Press/Release drop-down. It follows the step after a pick replaced
@@ -42,7 +42,14 @@ component StepRow inherits Rectangle {
     in property <bool> enabled;
     in property <string> label; // e.g. "Macro 1", for accessible names
     in property <string> aid; // accessible-id prefix: <device>/<control>/step/<index>
+    // The row to focus after a move (-1: none), and its button: ↑, or else ↓. The focus goes
+    // along with the step, so a second press moves the same one.
+    in-out property <int> focus-row: -1;
+    in-out property <bool> focus-up;
+    callback last-deleted(); // before the last row goes, with the focus
     private property <string> name: "step " + (index + 1);
+    // the step in words
+    private property <string> what: kind-box.current-value + (root.step.kind <= 1 ? " " + Backend.chord-text([root.step.usage]) : root.step.kind == 2 ? " " + root.step.button : root.step.kind == 3 ? " " + root.step.ms + " ms" : " " + root.step.dx + " right, " + root.step.dy + (root.step.kind == 4 ? " down" : " up")) + (!root.has-press ? "" : root.step.down ? ", Press" : ", Release");
     // ↑ ↓ ✕ are placed by hand: in a layout, the row's min width would depend on where they
     // go, and so on its own width, a binding loop
     // Press/Release (key and button steps) is placed by hand too: beside the fields when it
@@ -51,11 +58,24 @@ component StepRow inherits Rectangle {
     private property <bool> stack-press: root.has-press && self.width < fields.preferred-width + 6px + press-ruler.min-width;
     private property <length> first-line: fields.preferred-width + (root.has-press && !root.stack-press ? 6px + press-ruler.min-width : 0px);
     private property <bool> one-line: self.width >= root.first-line + 6px + moves.preferred-width;
+    // ↑ ↓ ✕ go under Press/Release where they'd lie on it (a narrow window as well, #1053)
+    private property <length> press-x: number.width + kind-box.width + 2 * 6px;
+    private property <bool> stack-moves: root.stack-press && !root.one-line && self.width < root.press-x + press-ruler.min-width + 6px + moves.preferred-width;
 
     function set(s: MacroStep) {
         Backend.macro-set-step(root.index, s);
     }
 
+    changed focus-row => {
+        if root.focus-row == root.index {
+            if root.index > 0 && (root.focus-up || root.index + 1 == root.count) {
+                up.focus();
+            } else {
+                down.focus();
+            }
+            root.focus-row = -1;
+        }
+    }
     // The kind drop-down follows the step by assignment too: the ComboBox writes its own
     // current-index (on a model change, and when it looks its value up), which replaces the
     // binding below, and after a move ↑ or ↓ the row showed the old step's kind (#245).
@@ -65,7 +85,7 @@ component StepRow inherits Rectangle {
 
     VerticalLayout {
         // room under the fields for Press/Release and ↑ ↓ ✕, when they go there
-        padding-bottom: root.stack-press || !root.one-line ? 6px + max(root.stack-press ? press-ruler.preferred-height : 0px, root.one-line ? 0px : moves.preferred-height) : 0px;
+        padding-bottom: root.stack-press || !root.one-line ? 6px + max(root.stack-press ? press-ruler.preferred-height : 0px, root.one-line ? 0px : moves.preferred-height) + (root.stack-moves ? 6px + press-ruler.preferred-height : 0px) : 0px;
 
         fields := HorizontalLayout {
             spacing: 6px;
@@ -96,13 +116,12 @@ component StepRow inherits Rectangle {
                 current-index: Backend.position(root.kinds, root.step.kind);
                 selected => {
                     if root.kinds[self.current-index] != root.step.kind {
-                        Backend.macro-remove(root.index);
-                        Backend.macro-insert(root.index, root.kinds[self.current-index]);
+                        Backend.macro-set-kind(root.index, root.kinds[self.current-index]);
                     }
                 }
             }
 
-            // the key: a button that opens a searchable list; a pick is staged like any edit
+            // the key: a button that opens a searchable list; Enter or a click takes a key
             if step.kind <= 1: VerticalLayout {
                 // as wide as the button's caption, never narrower (#246)
                 min-width: max(140px, key-button.min-width);
@@ -114,19 +133,26 @@ component StepRow inherits Rectangle {
 
                 key-button := Button {
                     enabled: root.enabled;
-                    text: (at >= 0 ? names[at] : "Pick a key") + "  ▾";
+                    text: Backend.chord-text([root.step.usage]) + "  ▾";
                     accessible-label: root.label + " " + root.name + " key";
+                    accessible-description: Backend.chord-text([root.step.usage]); // its text isn't read (#576)
                     accessible-id: root.aid + "/key";
                     clicked => {
+                        key-button.ensure-visible(ScrollBehavior.instant);
                         key-button.focus(); // see fit-combobox.slint, show-list
                         keys.show();
                     }
                 }
 
                 keys := PopupWindow {
-                    y: key-button.height + 4px;
+                    property <length> room: list-box.preferred-height + 4px;
+                    property <bool> below: DropDowns.window-height <= 0 || key-button.absolute-position.y + key-button.height + room <= DropDowns.window-height;
+                    property <bool> above: key-button.absolute-position.y >= room;
+                    // above the button where there's no room below, as the colour picker: over the
+                    // button, a double-click would pick a key (#875)
+                    y: below || !above ? key-button.height + 4px : -room;
                     // the longest key name fits at any font size
-                    width: max(300px, 20.4rem);
+                    width: min(DropDowns.room-x, max(300px, 20.4rem));
                     height: list-box.preferred-height;
                     close-policy: close-on-click-outside;
                     forward-focus: search;
@@ -139,20 +165,17 @@ component StepRow inherits Rectangle {
                     }
 
                     list-box := VerticalLayout {
-                        padding: 8px;
+                        // Slint 1.19 finds an open pop-up's place anew only when something its
+                        // size reads has changed: this reads what the place depends on, so the list
+                        // stays at its button as a touch screen's keyboard comes up (#1047)
+                        padding: 8px + 0 * (DropDowns.window-height + key-button.absolute-position.y);
 
                         search := SearchList {
                             items: names;
                             label: root.label + " " + root.name + " keys";
                             picked: at;
-                            changed picked => {
-                                if self.picked >= 0 && self.picked != at {
-                                    root.set({
-                                        kind: root.step.kind,
-                                        usage: codes[self.picked],
-                                        down: root.step.down,
-                                    });
-                                }
+                            clicked => {
+                                DropDowns.clicked = true;
                             }
                             activated(item) => {
                                 if item != at {
@@ -166,6 +189,11 @@ component StepRow inherits Rectangle {
                             }
                         }
                     }
+
+                    // over the button, where neither side has room
+                    if !below && !above: PressGuard { }
+                    // the page has just moved, and the list with it
+                    if DropDowns.paused: TouchArea { }
                 }
             }
 
@@ -188,7 +216,7 @@ component StepRow inherits Rectangle {
                     label: root.label + " " + root.name + " delay in milliseconds";
                     aid: root.aid + "/delay";
                     minimum: 0;
-                    maximum: 60000;
+                    maximum: 65535; // the longest one stored step holds
                     step: 10;
                     value: root.step.ms;
                     edited(v) => {
@@ -207,13 +235,13 @@ component StepRow inherits Rectangle {
             if step.kind >= 4: motion := GridLayout {
                 spacing: 6px;
                 horizontal-stretch: 0;
-                // move: right and down are positive; scroll: up is positive
+                // move: right and down are positive; scroll: right and up are
                 property <int> limit: root.step.kind == 4 ? root.move-limit : 127;
 
                 Text {
                     row: 0;
                     col: 0;
-                    text: root.step.kind == 4 ? "right" : "horizontal";
+                    text: "right";
                     vertical-alignment: center;
                     color: Theme.muted;
                 }
@@ -258,9 +286,10 @@ component StepRow inherits Rectangle {
     }
 
     // beside the fields, centred on their line; or under the key or button, on the bottom line
+    // or the one above it
     if root.has-press: PressBox {
-        x: root.stack-press ? number.width + kind-box.width + 2 * 6px : fields.preferred-width + 6px;
-        y: root.stack-press ? root.height - self.height : (fields.height - self.height) / 2;
+        x: root.stack-press ? root.press-x : fields.preferred-width + 6px;
+        y: root.stack-press ? root.height - self.height - (root.stack-moves ? moves.height + 6px : 0px) : (fields.height - self.height) / 2;
         width: self.min-width;
         height: self.preferred-height;
         enabled: root.enabled;
@@ -287,23 +316,31 @@ component StepRow inherits Rectangle {
         height: self.preferred-height;
         spacing: 6px;
 
-        Button {
+        up := Button {
             text: "↑";
             accessible-label: "Move " + root.label + " " + root.name + " up";
             accessible-id: root.aid + "/up";
             enabled: root.enabled && root.index > 0;
             clicked => {
                 Backend.macro-move(root.index, -1);
+                if self.has-focus {
+                    root.focus-up = true;
+                    root.focus-row = root.index - 1;
+                }
             }
         }
 
-        Button {
+        down := Button {
             text: "↓";
             accessible-label: "Move " + root.label + " " + root.name + " down";
             accessible-id: root.aid + "/down";
             enabled: root.enabled && root.index + 1 < root.count;
             clicked => {
                 Backend.macro-move(root.index, 1);
+                if self.has-focus {
+                    root.focus-up = false;
+                    root.focus-row = root.index + 1;
+                }
             }
         }
 
@@ -311,8 +348,13 @@ component StepRow inherits Rectangle {
             text: "✕";
             accessible-label: "Delete " + root.label + " " + root.name;
             accessible-id: root.aid + "/delete";
+            // the focus stays here for the next step, whose number is the same then
+            accessible-description: root.what;
             enabled: root.enabled;
             clicked => {
+                if root.index + 1 == root.count {
+                    root.last-deleted();
+                }
                 Backend.macro-remove(root.index);
             }
         }
@@ -335,9 +377,21 @@ export component MacroEditor inherits VerticalLayout {
     in property <string> aid;
     private property <bool> editing: Backend.macro-edit.open && Backend.macro-edit.device == root.device && Backend.macro-edit.control == root.control;
     private property <bool> dirty: editing && Backend.macro-edit.dirty;
+    private property <int> focus-row: -1; // see StepRow
+    private property <bool> focus-up;
     // keeps ↑ ↓ ✕ near the steps, and in view at the 960 px minimum window
     max-width: 640px;
-    private property <bool> can-edit: enabled && !Backend.macro-edit.saving;
+    private property <bool> recording: editing && Backend.macro-edit.recording;
+    // From here because a live region that is scrolled out of sight stays silent (#1104). Without
+    // a note the slot was left, not the recording ended.
+    changed recording => {
+        if root.recording || Backend.macro-edit.record-note != "" {
+            Backend.say(root.recording ? root.how-to-stop : Backend.macro-edit.record-note);
+        }
+    }
+    private property <string> what-it-records: "Adds the keys you press to the end of the steps.";
+    private property <string> how-to-stop: "Recording the keys you press in this window. To stop, click the button or hold Escape for 2 seconds.";
+    private property <bool> can-edit: enabled && !Backend.macro-edit.saving && !recording && Backend.macro-edit.kept == "";
     spacing: Theme.gap;
 
     HorizontalLayout {
@@ -350,7 +404,7 @@ export component MacroEditor inherits VerticalLayout {
             color: Theme.muted;
         }
 
-        FitComboBox {
+        slot-box := FitComboBox {
             floor: 280px;
             aid: root.aid;
             // AT-SPI drops a ComboBox's value on Linux (Slint 1.19), so the choice goes in the description
@@ -358,20 +412,38 @@ export component MacroEditor inherits VerticalLayout {
             description: self.current-index < 0 ? "none picked" : self.current-value;
             model: root.slots;
             // opening a slot, here or on another device, would drop staged edits
-            enabled: !Backend.macro-edit.dirty;
+            enabled: !Backend.macro-edit.dirty && !Backend.macro-edit.recording;
             property <int> current: root.editing ? Backend.macro-edit.slot : -1;
             changed current => {
                 self.current-index = current;
             }
             current-index: root.editing ? Backend.macro-edit.slot : -1;
+            // a new list makes the ComboBox pick its first entry when none was picked, and only
+            // after this handler (#749): so it's put right one step later
+            property <[string]> names: root.slots;
+            changed names => {
+                again.running = true;
+            }
+
+            again := Timer {
+                interval: 0ms;
+                running: false;
+                triggered => {
+                    self.running = false;
+                    slot-box.current-index = slot-box.current;
+                }
+            }
+
             selected => {
                 Backend.macro-open(root.device, root.control, self.current-index);
             }
         }
     }
-    // under the slot, not beside it: beside it, it ran past the page's edge at 960 px
-    if Backend.macro-edit.dirty: Text {
-        text: root.dirty ? "Save or discard the changes to pick another slot." : "Save or discard the changes to " + Backend.macro-edit.name + " on " + Backend.macro-edit.device-name + " first.";
+    // Under the slot, not beside it: beside it, it ran past the page's edge at 960 px. Its place
+    // is kept while it says nothing, so the first edit doesn't move the page.
+    Text {
+        text: !root.editing && !Backend.macro-edit.dirty ? "Pick a slot to see or edit its steps." : root.editing ? "Save or discard the changes to pick another slot." : "Save or discard the changes to " + Backend.macro-edit.name + " on " + Backend.macro-edit.device-name + " first.";
+        visible: !root.editing || Backend.macro-edit.dirty;
         wrap: word-wrap;
         color: Theme.muted;
     }
@@ -391,11 +463,6 @@ export component MacroEditor inherits VerticalLayout {
         }
     }
 
-    if !editing: Text {
-        text: "Pick a slot to see or edit its steps.";
-        wrap: word-wrap;
-        color: Theme.muted;
-    }
     if editing && !root.enabled: Text {
         text: "The macros can't be changed right now; the steps are read-only.";
         wrap: word-wrap;
@@ -413,18 +480,82 @@ export component MacroEditor inherits VerticalLayout {
         }
 
         if Backend.macro-edit.unread: Text {
-            text: "This slot isn't loaded yet, or couldn't be read. Saving replaces whatever it holds, if the device allows it.";
+            text: Backend.macro-edit.kept != "" ? Backend.macro-edit.kept : "This slot isn't loaded yet, or holds a macro the app can't show. Saving replaces whatever it holds, if the device allows it.";
             wrap: word-wrap;
             color: Theme.muted;
         }
 
         if Backend.macro-edit.changed: Text {
-            text: "The device holds something other than what you started from. Saving replaces it. \"Discard changes\" shows what the device has now.";
+            text: "The device holds something other than what you started from, for example after a save that was cut off. Saving replaces it. \"Discard changes\" shows what the device has now.";
             wrap: word-wrap;
             color: Theme.warn;
         }
 
-        if Backend.macro-edit.steps.length == 0: Text {
+        // Above the steps, so that "Stop recording" stays where it is while they are added.
+        VerticalLayout {
+            HorizontalLayout {
+                spacing: Theme.gap;
+                alignment: start;
+
+                // before the button, whose width changes with its text
+                pauses := Switch {
+                    text: "With pauses";
+                    accessible-id: root.aid + "/pauses";
+                    enabled: root.can-edit;
+                    checked <=> Backend.macro-pauses;
+                }
+
+                record := Button {
+                    text: root.recording ? "Stop recording" : "Record keys";
+                    accessible-label: root.recording ? "Stop recording " + Backend.macro-edit.name : "Record keys into " + Backend.macro-edit.name;
+                    accessible-id: root.aid + "/record";
+                    accessible-description: root.what-it-records;
+                    enabled: root.can-edit || root.recording;
+                    clicked => {
+                        record.focus(); // out of a number field, where an input method takes keys
+                        Backend.macro-record(!root.recording, pauses.checked);
+                    }
+                    // a refused change builds the page anew, and the recording goes on (#829)
+                    init => {
+                        if root.recording {
+                            Backend.keep-page();
+                            self.focus();
+                        }
+                    }
+                    // the keys are for whatever has the focus now: About, a field, a list
+                    changed has-focus => {
+                        if !self.has-focus && root.recording {
+                            Backend.macro-record(false, false);
+                        }
+                    }
+                }
+            }
+
+            // As tall as its longest text from the start, so nothing under it moves.
+            Rectangle {
+                height: max(note.preferred-height, longest.preferred-height) + Theme.gap;
+
+                longest := Text {
+                    visible: false;
+                    width: parent.width;
+                    text: root.how-to-stop;
+                    wrap: word-wrap;
+                }
+
+                note := Text {
+                    y: Theme.gap;
+                    width: parent.width;
+                    text: root.recording ? root.how-to-stop : Backend.macro-edit.record-note != "" ? Backend.macro-edit.record-note : root.what-it-records;
+                    wrap: word-wrap;
+                    color: root.recording ? Theme.text : Theme.muted;
+                    accessible-role: text;
+                    accessible-id: root.aid + "/record-note";
+                    accessible-label: self.text;
+                }
+            }
+        }
+
+        if Backend.macro-edit.steps.length == 0 && Backend.macro-edit.kept == "": Text {
             text: "No steps.";
             color: Theme.muted;
         }
@@ -439,6 +570,11 @@ export component MacroEditor inherits VerticalLayout {
             move-limit: root.move-limit;
             enabled: root.can-edit;
             label: Backend.macro-edit.name;
+            focus-row <=> root.focus-row;
+            focus-up <=> root.focus-up;
+            last-deleted => {
+                add.focus();
+            }
         }
 
         HorizontalLayout {
@@ -455,11 +591,24 @@ export component MacroEditor inherits VerticalLayout {
             }
 
             Button {
+                // in view with the step it added above it; not when another button changed the steps
+                property <bool> added;
+                property <int> count: Backend.macro-edit.steps.length;
+                changed count => {
+                    if self.added {
+                        Backend.say("Step " + self.count + " added");
+                        if self.has-focus {
+                            self.ensure-visible(ScrollBehavior.instant);
+                        }
+                    }
+                    self.added = false;
+                }
                 text: "Add step";
                 accessible-label: "Add a step to " + Backend.macro-edit.name;
                 accessible-id: root.aid + "/add";
                 enabled: root.can-edit;
                 clicked => {
+                    self.added = true;
                     Backend.macro-insert(Backend.macro-edit.steps.length, root.kinds[add.current-index]);
                 }
             }
@@ -489,7 +638,8 @@ export component MacroEditor inherits VerticalLayout {
             }
         }
 
-        Text {
+        // not of a macro that stays as it is: its size isn't known
+        if Backend.macro-edit.kept == "": Text {
             // i32::MAX: a step the device can't encode at all
             text: Backend.macro-edit.bytes == 2147483647 ? "A step is too large for the device to store" : Backend.macro-edit.bytes + " of " + root.max-bytes + " bytes" + (root.max-total > 0 ? " · all macros " + Backend.macro-edit.total + " of " + root.max-total : "");
             wrap: word-wrap;
@@ -500,6 +650,9 @@ export component MacroEditor inherits VerticalLayout {
             text: "Can't save: " + Backend.macro-edit.problem;
             wrap: word-wrap;
             color: Theme.danger;
+            accessible-role: text;
+            accessible-label: self.text;
+            accessible-live-region: polite;
         }
 
         HorizontalLayout {
@@ -511,8 +664,17 @@ export component MacroEditor inherits VerticalLayout {
                 accessible-label: "Save " + Backend.macro-edit.name + " to the device";
                 accessible-id: root.aid + "/save";
                 enabled: root.can-edit && Backend.macro-edit.dirty && Backend.macro-edit.problem == "";
+                init => {
+                    if Backend.take-focus(root.aid + "/save") {
+                        self.focus();
+                    }
+                }
+                changed has-focus => {
+                    Backend.note-focus(root.aid + "/save", self.has-focus);
+                }
                 clicked => {
-                    if Backend.macro-edit.bound && Backend.macro-edit.steps.length == 0 {
+                    if Backend.macro-edit.asks-empty && Backend.macro-edit.steps.length == 0 {
+                        save.ensure-visible(ScrollBehavior.instant);
                         save.focus(); // see fit-combobox.slint, show-list
                         confirm.show();
                     } else {
@@ -525,23 +687,25 @@ export component MacroEditor inherits VerticalLayout {
                 text: "Discard changes";
                 accessible-label: "Discard the changes to " + Backend.macro-edit.name;
                 accessible-id: root.aid + "/discard";
-                enabled: root.can-edit && Backend.macro-edit.dirty;
+                // also while the device takes no changes: an unsaved macro blocks every editor
+                enabled: Backend.macro-edit.dirty && !Backend.macro-edit.saving && !root.recording;
                 clicked => {
                     Backend.macro-discard();
+                    Backend.say("Changes discarded");
                 }
             }
         }
 
         // Emptying a macro a key is bound to asks first.
         confirm := PopupWindow {
-            width: max(26rem, confirm-body.min-width);
+            width: min(DropDowns.room-x, max(26rem, confirm-body.min-width));
             height: confirm-body.preferred-height;
             close-policy: close-on-click-outside;
             forward-focus: keep;
 
             confirm-body := ConfirmBody {
                 consequence := Text {
-                    text: Backend.macro-edit.name + " is bound to a key or button. Saving it empty, if the device allows it, leaves that key doing nothing.";
+                    text: Backend.macro-edit.name + " is bound to a key or button. Saving it empty leaves that key doing nothing.";
                     wrap: word-wrap;
                     color: Theme.text;
                 }
@@ -557,6 +721,7 @@ export component MacroEditor inherits VerticalLayout {
                         accessible-id: root.aid + "/keep";
                         accessible-description: consequence.text;
                         clicked => {
+                            DropDowns.clicked = true;
                             confirm.close();
                         }
                     }
@@ -564,6 +729,7 @@ export component MacroEditor inherits VerticalLayout {
                     Button {
                         text: "Save it empty";
                         clicked => {
+                            DropDowns.clicked = true;
                             confirm.close();
                             Backend.macro-save();
                         }

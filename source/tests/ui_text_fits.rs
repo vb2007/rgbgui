@@ -37,6 +37,12 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
          tooltip and accessible description",
     ),
     (
+        "edge.slint",
+        "scroll-height",
+        "ScrollView",
+        "the bar under a page that is too wide: a view without any content (#1094)",
+    ),
+    (
         "widgets/keyboard.slint",
         "elide",
         "k.label",
@@ -91,7 +97,7 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
     (
         "controls.slint",
         "button",
-        "control.text == \"\" ? control.label : control.text",
+        "control.running ? \"Working…\" : control.text == \"\" ? control.label : control.text",
         "an action's caption: glue.rs drops the note in brackets from a long name (caption), \
          and the label column beside it shows the whole name",
     ),
@@ -105,9 +111,9 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
     (
         "widgets/macro-editor.slint",
         "button",
-        "(at >= 0 ? names[at] : \"Pick a key\") + \"  ▾\"",
+        "Backend.chord-text([root.step.usage]) + \"  ▾\"",
         "the button is as wide as its caption (the key column floors at its min width, at \
-         least 140 px); the longest caption is \"Pick a key\", and when the row wouldn't fit \
+         least 140 px); the longest is a key's number, \"0x00070087\", and when the row wouldn't fit \
          the 636 px editor of a 960 px window, Press/Release moves under the key (#246)",
     ),
     (

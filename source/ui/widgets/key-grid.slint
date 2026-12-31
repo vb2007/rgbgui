@@ -44,7 +44,7 @@ export component KeyGridEditor inherits VerticalLayout {
     in property <string> unavailable; // why it's off
     private property <bool> editing: Backend.grid-edit.key >= 0 && Backend.grid-edit.device == root.device && Backend.grid-edit.control == root.control;
     private property <int> key: editing ? Backend.grid-edit.key : -1;
-    private property <string> key-name: root.key >= 0 && root.key < root.keys.length ? root.keys[root.key].label : "";
+    private property <string> key-name: root.key >= 0 && root.key < root.keys.length ? root.keys[root.key].name : "";
     private property <int> width-cols: root.grid-cols.length;
     spacing: Theme.gap;
 
@@ -55,6 +55,7 @@ export component KeyGridEditor inherits VerticalLayout {
         cols: root.cols;
         rows: root.rows;
         label: root.label;
+        unavailable: root.unavailable;
         pick-mode: true;
         picked: root.key;
         key-picked(i) => {
@@ -67,19 +68,25 @@ export component KeyGridEditor inherits VerticalLayout {
         color: Theme.muted;
         wrap: word-wrap;
     }
-    if root.enabled && !root.editing: Text {
-        text: "Pick a key to see or set what it does at each stage.";
-        color: Theme.muted;
-        wrap: word-wrap;
-    }
-    if root.editing && Backend.grid-edit.applying: Text {
-        text: "Applying…";
-        color: Theme.muted;
-    }
-    if root.editing && Backend.grid-edit.dirty && !Backend.grid-edit.applying: Text {
-        text: "Apply or discard the changes to pick another key.";
-        color: Theme.muted;
-        wrap: word-wrap;
+    // as tall as its longest text, so the first change moves nothing (#1125)
+    if root.enabled: Rectangle {
+        property <string> what-to-do: "Pick a DKS key to see or set what it does at each stage.";
+        height: max(line.preferred-height, longest.preferred-height);
+
+        longest := Text {
+            visible: false;
+            width: parent.width;
+            text: what-to-do;
+            wrap: word-wrap;
+        }
+
+        line := Text {
+            y: 0;
+            width: parent.width;
+            text: root.editing && Backend.grid-edit.applying ? "Applying…" : root.editing && Backend.grid-edit.dirty ? "Apply or discard the changes to pick another key." : what-to-do;
+            color: Theme.muted;
+            wrap: word-wrap;
+        }
     }
 
     if root.editing: VerticalLayout {
@@ -111,7 +118,10 @@ export component KeyGridEditor inherits VerticalLayout {
 
                 for k in min(2, root.width-cols - line * 2): cell := VerticalLayout {
                     property <int> c: line * 2 + k;
-                    min-width: 10.5rem; // the two lines' columns line up
+                    // The two lines' columns line up. The cap is half of what a 960 px window
+                    // leaves beside the device list (9.2rem), the margins (64px) and the gap,
+                    // less 1px: an exact fit shows a scroll bar when it's rounded.
+                    width: min(10.5rem, 442px - 4.6rem);
                     alignment: end; // boxes line up under labels of one or two lines
                     spacing: 2px;
 
@@ -146,12 +156,22 @@ export component KeyGridEditor inherits VerticalLayout {
             spacing: Theme.gap;
             alignment: start;
 
-            Button {
+            apply := Button {
                 text: "Apply to key";
                 accessible-label: "Apply " + root.label + " to key " + root.key-name;
                 accessible-id: root.aid + "/apply";
+                init => {
+                    if Backend.take-focus(root.aid + "/apply") {
+                        self.focus();
+                    }
+                }
+                changed has-focus => {
+                    Backend.note-focus(root.aid + "/apply", self.has-focus);
+                }
                 enabled: root.enabled && !Backend.grid-edit.applying;
                 clicked => {
+                    // from the cell a click leaves it on: that goes off, and forgets it
+                    apply.focus();
                     Backend.grid-apply();
                 }
             }

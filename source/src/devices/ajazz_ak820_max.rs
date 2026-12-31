@@ -21,8 +21,10 @@ pub mod op {
     pub const SET_DEBOUNCE: u8 = 0x11;
     pub const SET_SLEEP: u8 = 0x12;
     pub const SET_CLOCK: u8 = 0x28;
-    /// Screen picture announce and data: on no allowlist; only `Link::upload_screen` sends
-    /// them, after `screen_upload_ok`.
+    /// Factory reset (PROTOCOL.md §5.2): on no list, only `Link::factory_reset` sends it.
+    pub const FACTORY_RESET: u8 = 0x02;
+    /// Screen picture announce and data: on no allowlist; only `Link::upload_screen` (after
+    /// `screen_upload_ok`) and `Link::send_animation` (after `Animation::whole`) send them.
     pub const SCREEN_START: u8 = 0xA5;
     pub const SCREEN_DATA: u8 = 0x25;
 
@@ -188,7 +190,8 @@ pub fn encode_binding(layer: u8, slot: u8, action: [u8; 4]) -> Option<Report> {
 
 /// The only auxiliary keymap writes: layers 1..3 (UI layer 1's mod-tap taps and DKS actions),
 /// a real key that is neither Esc, Fn nor the knob, nothing outside the action. Layers 5..7
-/// (UI layer 2) wait for a live check of a layer-4 record (#137).
+/// (UI layer 2) are left out: a layer-4 switch record works (2026-12-30, #285), but no key mode
+/// and no row of 5..7 was ever tried there (#137).
 fn binding_ok(r: &Report) -> bool {
     r[0] == op::SET_KEY_SLOT
         && (1..=3).contains(&r[1])
@@ -273,7 +276,7 @@ pub struct HallKey {
     pub dead_zone: u8,
     /// DKS start point, tenths of a mm − 2 (3..=23), sent in DKS mode only.
     /// shortcut: the vendor writes tenths − 2 but reads it back raw (PROTOCOL.md open item 6);
-    /// this follows the write until a live check settles it.
+    /// this follows the write until a live check settles it. Only the default (5) was tried.
     pub dks_start: u8,
     /// DKS trigger maps, one byte per action row: stages s0 | s1<<2 | s2<<4 | s3<<6.
     pub dks_maps: [u8; 4],
@@ -351,11 +354,22 @@ pub fn encode_clock(year: u16, [month, day, hour, minute, second]: [u8; 5]) -> O
 
 /// The local wall-clock time, as the screen clock wants it.
 fn local_time() -> io::Result<(u16, [u8; 5])> {
-    // SAFETY: time(NULL) only returns; localtime_r writes into the zeroed tm we own
+    // SAFETY: time(NULL) only returns
+    local_time_at(unsafe { libc::time(std::ptr::null_mut()) })
+}
+
+/// `local_time` at `secs` since 1970.
+fn local_time_at(secs: libc::time_t) -> io::Result<(u16, [u8; 5])> {
+    unsafe extern "C" {
+        fn tzset(); // the libc crate has it for Windows only
+    }
+    // SAFETY: tzset takes nothing and has a lock of its own; localtime_r writes into the zeroed
+    // tm we own
     let tm = unsafe {
-        let now = libc::time(std::ptr::null_mut());
+        // localtime_r alone keeps the time zone of its first call
+        tzset();
         let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&now, &mut tm).is_null() {
+        if libc::localtime_r(&secs, &mut tm).is_null() {
             return Err(io::Error::other("local time unavailable"));
         }
         tm
@@ -394,7 +408,8 @@ pub const USERPIC_BYTES: usize = 128 * 3;
 const USERPIC_PAGE: usize = 56;
 
 /// Per-key colours (RGB per slot, slot = LED index) as 7 SET_USERPIC pages; mode 13 shows them.
-/// shortcut: writes flash and stalls the endpoint if repeated fast; rate-limit in the driver.
+/// They write flash, and stall the endpoint if repeated fast: `Link::write_pages` keeps
+/// `UPLOAD_INTERVAL` between uploads.
 pub fn encode_userpic(colors: &[[u8; 3]; 128]) -> Vec<Report> {
     let blob: Vec<u8> = colors.iter().flatten().copied().collect();
     let len = (USERPIC_BYTES as u16).to_le_bytes();
@@ -415,11 +430,32 @@ const FRAME_BYTES: usize = SCREEN_SIDE * SCREEN_SIDE * 2;
 const SCREEN_PAGE: usize = 56;
 
 /// A still picture for stored slot 0..=4: the `0xA5` announce and its `0x25` pages. `pixels`
-/// is row-major (`y * 128 + x`); the stream goes column by column, RGB565 high byte first.
+/// is row-major (`y * 128 + x`).
+pub fn encode_still(slot: u8, pixels: &[Rgb]) -> Option<(Report, Vec<Report>)> {
+    if slot >= SCREEN_SLOTS {
+        return None;
+    }
+    Some((
+        screen_announce(slot, 1, 0),
+        screen_pages(slot, 1, 0, pixels)?,
+    ))
+}
+
+/// The `0xA5` announce. For a still, `index` is its slot, with 1 frame and no delay.
 /// shortcut: always the full 128×128 box, not the vendor's box around non-black pixels; trim it
 /// if uploads get slow or GIFs run short of flash.
-pub fn encode_still(slot: u8, pixels: &[Rgb]) -> Option<(Report, Vec<Report>)> {
-    if slot >= SCREEN_SLOTS || pixels.len() != SCREEN_SIDE * SCREEN_SIDE {
+fn screen_announce(index: u8, frames: u8, delay: u8) -> Report {
+    let len = (FRAME_BYTES as u32).to_le_bytes();
+    let mut start = packet(op::SCREEN_START, &[index, frames, delay, len[0], len[1], 0]);
+    start[8..16].copy_from_slice(&[0, 0, 128, 128, 0, 0, 0, 0]); // box low bytes, then high
+    start[16..18].copy_from_slice(&len[2..4]);
+    start
+}
+
+/// One frame's `0x25` pages, numbered from 0: the stream goes column by column, RGB565 high
+/// byte first. `None` unless `pixels` fill the screen.
+fn screen_pages(index: u8, frames: u8, delay: u8, pixels: &[Rgb]) -> Option<Vec<Report>> {
+    if pixels.len() != SCREEN_SIDE * SCREEN_SIDE {
         return None;
     }
     let stream: Vec<u8> = (0..SCREEN_SIDE)
@@ -428,23 +464,18 @@ pub fn encode_still(slot: u8, pixels: &[Rgb]) -> Option<(Report, Vec<Report>)> {
             (u16::from(r >> 3) << 11 | u16::from(g >> 2) << 5 | u16::from(b >> 3)).to_be_bytes()
         })
         .collect();
-    let len = (FRAME_BYTES as u32).to_le_bytes();
-    let (frames, delay) = (1, 0);
-    let mut start = packet(op::SCREEN_START, &[slot, frames, delay, len[0], len[1], 0]);
-    start[8..16].copy_from_slice(&[0, 0, 128, 128, 0, 0, 0, 0]); // box low bytes, then high
-    start[16..18].copy_from_slice(&len[2..4]);
     let pages = stream
         .chunks(SCREEN_PAGE)
         .enumerate()
         .map(|(i, data)| {
             let i = (i as u16).to_le_bytes();
             let n = data.len() as u8;
-            let mut r = packet(op::SCREEN_DATA, &[slot, frames, delay, i[0], i[1], n]);
+            let mut r = packet(op::SCREEN_DATA, &[index, frames, delay, i[0], i[1], n]);
             r[8..8 + data.len()].copy_from_slice(data);
             r
         })
         .collect();
-    Some((start, pages))
+    Some(pages)
 }
 
 /// The data length an announce gives: bytes 4..6 and 16..18, little-endian.
@@ -486,19 +517,27 @@ pub struct KeyCap {
     pub led_index: u8,
 }
 
-/// A key's name for messages: `The "F10" key`, with left or right where two keys share a label
-/// (Shift, Ctrl, Alt); `This key` for a slot that isn't a key.
-fn key_name(slot: usize) -> String {
-    let Some(k) = KEYS.iter().find(|k| usize::from(k.led_index) == slot) else {
-        return "This key".into();
-    };
+/// A key's side and label: left or right where two keys share a label (Shift, Ctrl, Alt).
+fn key_label(slot: usize) -> Option<(&'static str, &'static str)> {
+    let k = KEYS.iter().find(|k| usize::from(k.led_index) == slot)?;
     let twins: Vec<_> = KEYS.iter().filter(|o| o.label == k.label).collect();
     let side = match twins.len() {
         2 if twins.iter().all(|o| o.x >= k.x) => "left ",
         2 => "right ",
         _ => "",
     };
-    format!("The {side}\"{}\" key", k.label)
+    Some((side, k.label))
+}
+
+/// A key's name for messages: `The "F10" key`, `The left "Shift" key`; `This key` for a slot
+/// that isn't a key. `The knob` for its press and turns.
+fn key_name(slot: usize) -> String {
+    if KNOB.iter().any(|k| usize::from(k.2) == slot) {
+        return "The knob".into();
+    }
+    key_label(slot).map_or("This key".into(), |(side, label)| {
+        format!("The {side}\"{label}\" key")
+    })
 }
 
 const fn k(label: &'static str, x: f32, y: f32, w: f32, led_index: u8) -> KeyCap {
@@ -606,12 +645,14 @@ pub const KEYS: &[KeyCap] = &[
 use super::{backup_root, write_backup};
 use crate::model::{
     Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Rgb, Scene, ScenePlan, Step,
-    StepKind, Value, after_write, refusal,
+    StepKind, Value, after_write, is_refusal, refusal,
 };
 use crate::transport::hidraw::{self, Hidraw};
 use std::collections::BTreeMap;
 use std::io;
 use std::time::{Duration, Instant};
+
+mod animation;
 
 /// The reply is ready about 100 ms after the request.
 const REPLY_DELAY: Duration = Duration::from_millis(100);
@@ -625,6 +666,9 @@ const POST_SET: Duration = Duration::from_secs(2);
 /// Faster cadences stalled the endpoint on other boards of this family.
 const PAGE_GAP: Duration = Duration::from_millis(100);
 const UPLOAD_INTERVAL: Duration = Duration::from_secs(10);
+const TOO_SOON: &str = "wait 10 s after an upload, then try again";
+/// Silence after a factory reset: its ~4 s with room to spare (the board may re-enumerate).
+const RESET_QUIET: Duration = Duration::from_secs(8);
 /// A screen announce is answered 100 ms later. It goes out at most 10 times in all (the vendor
 /// app resends it up to 10 times, so 11).
 const SCREEN_READY_DELAY: Duration = Duration::from_millis(100);
@@ -730,6 +774,8 @@ impl Transport for Hidraw {
 pub trait Clock {
     fn now(&self) -> Duration;
     fn sleep(&mut self, d: Duration);
+    /// How long the computer has been suspended since it started; `now` doesn't count it.
+    fn asleep(&self) -> Duration;
 }
 
 #[derive(Clone, Copy)]
@@ -741,6 +787,9 @@ impl Clock for SystemClock {
     }
     fn sleep(&mut self, d: Duration) {
         std::thread::sleep(d)
+    }
+    fn asleep(&self) -> Duration {
+        crate::resume::asleep()
     }
 }
 
@@ -866,10 +915,21 @@ impl<T: Transport, C: Clock> Link<T, C> {
 }
 
 impl<T: Transport, C: Clock> Link<T, C> {
+    /// The factory reset, `02` and nothing else: the only path for its opcode, with a frame it
+    /// builds itself. Waits out the usual quiet, then holds `RESET_QUIET` of silence.
+    pub fn factory_reset(&mut self) -> io::Result<()> {
+        let report = packet(op::FACTORY_RESET, &[]);
+        let p = self.pacing;
+        self.wait_until(p.quiet_until.max(p.last_transfer + PRE_SET));
+        let sent = self.transport.set(&report);
+        self.pacing.last_transfer = self.clock.now();
+        self.pacing.quiet_until = self.pacing.last_transfer + RESET_QUIET;
+        sent
+    }
+
     /// A screen picture: the `0xA5` announce until the board answers ready, then the `0x25`
-    /// pages. The only path for either opcode, and only for an upload `screen_upload_ok`
-    /// accepts. Shares the upload cooldown, counted from its end (the pages outlast
-    /// `UPLOAD_INTERVAL`), and ends with `POST_SET` of silence.
+    /// pages, only for an upload `screen_upload_ok` accepts. Shares the upload cooldown, counted
+    /// from its end (the pages outlast `UPLOAD_INTERVAL`), and ends with `POST_SET` of silence.
     pub fn upload_screen(&mut self, start: &Report, pages: &[Report]) -> io::Result<()> {
         if !screen_upload_ok(start, pages) {
             return Err(io::Error::new(
@@ -889,7 +949,10 @@ impl<T: Transport, C: Clock> Link<T, C> {
         sent
     }
 
-    fn send_screen(&mut self, start: &Report, pages: &[Report]) -> io::Result<()> {
+    /// The `0xA5` announce until the board answers ready, and the pause after it.
+    /// shortcut: for Picture 2 the request itself begins like a "ready", so one that came back
+    /// unanswered would pass; compare the whole reply once a real one has been recorded.
+    fn announce_screen(&mut self, start: &Report) -> io::Result<()> {
         let mut ready = false;
         for attempt in 0..SCREEN_READY_TRIES {
             if attempt > 0 {
@@ -907,9 +970,21 @@ impl<T: Transport, C: Clock> Link<T, C> {
             return Err(io::Error::other("the screen never answered ready"));
         }
         self.clock.sleep(SCREEN_READY_DELAY);
+        Ok(())
+    }
+
+    fn send_screen(&mut self, start: &Report, pages: &[Report]) -> io::Result<()> {
+        let asleep = self.clock.asleep();
+        self.announce_screen(start)?;
         for (i, page) in pages.iter().enumerate() {
             if i > 0 {
                 self.clock.sleep(SCREEN_GAP);
+            }
+            // the keyboard may have lost power, and with it the pages so far
+            if self.clock.asleep().saturating_sub(asleep) > Duration::from_millis(100) {
+                return Err(io::Error::other(
+                    "the computer was suspended, so the picture may be incomplete: send it again",
+                ));
             }
             self.transport.set(page)?;
         }
@@ -935,15 +1010,16 @@ fn payload_ok(r: &Report) -> bool {
         op::SET_KBOPTION => r[2] & OPT_KEYBOARD_LOCK == 0,
         // keyboardDisable and gamepadEnable may stop typing
         op::SET_HALL_PRESET => r[1] <= 3 && r[2..7] == [0; 5],
-        // one key's record on layer 0 (layer 4 waits for a live check; byte 5 = 0, never
-        // apply-to-all): an offered mode, travel and RT in the vendor ranges, a dead zone of 1..
+        // one key's record on layer 0, or on layer 4 for Normal and rapid trigger only (byte 5 =
+        // 0, never apply-to-all): an offered mode, travel and RT in the vendor ranges, a dead zone of 1..
         // (0 may read every key as bottomed out), a mod-tap hold time of 1..=100 (byte 16), the
         // DKS bytes (11..16) only in DKS mode, and nothing in the gamepad pairs (17..25). Esc and
         // Fn take Normal or rapid trigger only: our own safety rule (the vendor special-cases Fn
         // inside these modes instead), as a latched or mod-tap Fn turns later presses into Fn
         // combos and Fn+Space held resets
         op::SET_HALL_KEY => {
-            r[1..3] == [0, 1]
+            (r[1] == 0 || r[1] == 4 && r[3] & 0x7F == 0)
+                && r[2] == 1
                 && MODE_BYTES.contains(&r[3])
                 && (![0, 65].contains(&r[6]) || r[3] & 0x7F == 0)
                 && r[4] <= 39
@@ -1042,22 +1118,18 @@ fn knob_ok(r: &Report) -> bool {
 }
 
 /// The settings reads whose real answer can be equal to the request, as the board answers in the
-/// request's buffer, checksum included: key layer 1, OS detection off, and a 0 for the debounce or
-/// the report rate, if it ever has one. A returned request is taken for the answer there: every
-/// write names its own layer, and none is built from the others.
-const LIKE_THE_REQUEST: [u8; 4] = [
-    op::GET_PROFILE,
-    op::GET_AUTO_OS,
-    op::GET_DEBOUNCE,
-    op::GET_REPORT_RATE,
-];
+/// request's buffer, checksum included: OS detection off, and a 0 for the debounce or the report
+/// rate, if it ever has one. A returned request is taken for the answer there: no write is built
+/// from them.
+const LIKE_THE_REQUEST: [u8; 3] = [op::GET_AUTO_OS, op::GET_DEBOUNCE, op::GET_REPORT_RATE];
 
 /// One settings read. A request that comes back instead of the answer isn't one, except for
-/// `LIKE_THE_REQUEST`. 0x86 with all options off is equal to it too, and is asked twice.
+/// `LIKE_THE_REQUEST`. 0x86 with all options off and 0x85 on key layer 1 are equal to it too, and
+/// are asked twice: writes depend on them (the switch preset goes to the active layer, #575).
 fn get<T: Transport, C: Clock>(link: &mut Link<T, C>, opcode: u8) -> io::Result<Report> {
     let request = packet(opcode, &[]);
     let mut reply = link.query(&request)?;
-    if reply == request && opcode == op::GET_KBOPTION {
+    if reply == request && [op::GET_KBOPTION, op::GET_PROFILE].contains(&opcode) {
         // asked again once the board has answered something else
         get(link, op::GET_REV)?;
         reply = link.query(&request)?;
@@ -1097,9 +1169,12 @@ pub fn identify<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result<Str
     let id = decode_identify(&get(link, op::IDENTIFY)?).unwrap_or_default();
     if id != DEVICE_ID {
         // Other boards share this USB id and opcodes mean other registers there.
-        return Err(io::Error::new(
+        return Err(refusal(
             io::ErrorKind::Unsupported,
-            format!("ROYUAN board id {id} is not the AK820 MAX ({DEVICE_ID})"),
+            format!(
+                "This keyboard isn't supported: it only shares its USB number with the AK820 \
+                 MAX. Nothing was changed on it. (Board id {id})"
+            ),
         ));
     }
     Ok(decode_revision(&get(link, op::GET_REV)?).unwrap_or_default())
@@ -1233,8 +1308,12 @@ pub struct Host {
     pub picture: Vec<Option<Rgb>>,
     /// False within `UPLOAD_INTERVAL` of the last upload.
     pub upload_ready: bool,
-    /// Hall settings written per slot this session (write-only on firmware 1.13).
+    /// Key layer 1's Hall settings written per slot this session (write-only on firmware 1.13).
     pub hall: Vec<Option<HallKey>>,
+    /// Key layer 2's, Normal and rapid trigger only (#285).
+    pub hall2: Vec<Option<HallKey>>,
+    /// `hall_last` for key layer 2, as `load_values` has it: no marks there, as no key modes.
+    pub hall2_last: Vec<Option<HallKey>>,
     /// The switch settings an earlier run or a change before a failed one set, by slot: shown
     /// and built on where `hall` has none.
     pub hall_last: Vec<Option<HallKey>>,
@@ -1260,6 +1339,8 @@ impl Default for Host {
             picture: vec![None; 128],
             upload_ready: true,
             hall: vec![None; 128],
+            hall2: vec![None; 128],
+            hall2_last: vec![None; 128],
             hall_last: vec![None; 128],
             modes: vec![None; 32],
             picture_number: 0,
@@ -1271,17 +1352,19 @@ impl Default for Host {
 }
 
 impl Host {
-    /// The key's switch settings as last set with this app.
+    /// Key layer 1's switch settings of a key as last set with this app.
     fn hall_key(&self, slot: usize) -> Option<HallKey> {
-        let known = |keys: &[Option<HallKey>]| keys.get(slot).copied().flatten();
-        known(&self.hall).or_else(|| known(&self.hall_last))
+        self.hall_on(0).get(slot).copied().flatten()
     }
 
-    /// One switch value of every key, by slot, to show: NaN for a key never set with this app.
-    fn hall_values(&self, value: impl Fn(&HallKey) -> f32) -> Vec<f32> {
-        (0..self.hall.len())
-            .map(|slot| self.hall_key(slot).as_ref().map_or(f32::NAN, &value))
-            .collect()
+    /// The Hall settings of the key layer `profile` (0x85): a record carries every value of a
+    /// key, so one layer's must never fill in the other's.
+    fn hall_on(&self, profile: u8) -> Vec<Option<HallKey>> {
+        let (now, last) = match profile {
+            0 => (&self.hall, &self.hall_last),
+            _ => (&self.hall2, &self.hall2_last),
+        };
+        now.iter().zip(last).map(|(n, l)| n.or(*l)).collect()
     }
 
     /// The picture shown changed since its last upload.
@@ -1295,15 +1378,22 @@ impl Host {
     }
 }
 
+/// One switch value of every key, by slot, to show: NaN for a key never set with this app.
+fn hall_values(hall: &[Option<HallKey>], value: impl Fn(&HallKey) -> f32) -> Vec<f32> {
+    hall.iter()
+        .map(|k| k.as_ref().map_or(f32::NAN, &value))
+        .collect()
+}
+
 fn per_key_value(
-    host: &Host,
+    hall: &[Option<HallKey>],
     value: impl Fn(&HallKey) -> f32,
     (min, max): (f32, f32),
     options: &[&str],
 ) -> Kind {
     Kind::PerKeyValue {
         keys: keys(),
-        values: host.hall_values(value),
+        values: hall_values(hall, value),
         min,
         max,
         step: 0.1,
@@ -1329,7 +1419,7 @@ fn dks_controls(host: &Host) -> Vec<Control> {
         Control::new(
             "hall_dks_start",
             "DKS start point",
-            per_key_value(host, start, DKS_START, &[]),
+            per_key_value(&host.hall_on(0), start, DKS_START, &[]),
         )
         .group("Switches"),
         Control::new(
@@ -1352,7 +1442,11 @@ fn dks_controls(host: &Host) -> Vec<Control> {
                     .collect(),
             },
         )
-        .group("Switches"),
+        .group("Switches")
+        .help(
+            "For keys in the DKS key mode. Action 1 is the key's action on Layer 1. Pick actions \
+             2 to 4 under Keymap, in the maps named after them.",
+        ),
     ]
 }
 
@@ -1376,9 +1470,7 @@ pub fn controls_for(revision: &str, state: &State, host: &Host) -> Vec<Control> 
             .filter(|c| HALL_PER_KEY.contains(&c.id.as_str()))
         {
             c.enabled = false;
-            if c.id == "hall_dks" {
-                c.unavailable = Some("pick the Custom switch preset first".into());
-            }
+            c.unavailable = Some("pick the Custom preset on Layer 1 first".into());
         }
     }
     // always present, so the row keeps its controls (and open popups) across preset changes
@@ -1387,22 +1479,24 @@ pub fn controls_for(revision: &str, state: &State, host: &Host) -> Vec<Control> 
         let text = if custom {
             "As last set here"
         } else {
-            "Apply in the Custom preset only"
+            "Pick the Custom preset on Layer 1 to use them"
         };
-        let mut note = Control::new("hall_note", "Per-key values", Kind::Readout(text.into()));
-        if custom {
-            note = note.help(HALL_NOTE);
-        }
+        // its help in every preset, so the rows below stay where they are
+        let note =
+            Control::new("hall_note", "Per-key values", Kind::Readout(text.into())).help(HALL_NOTE);
         controls.insert(at + 1, note.group("Switches"));
     }
     if state.profile != 0 {
-        for c in controls
-            .iter_mut()
-            .filter(|c| LAYER0_CONTROLS.contains(&c.id.as_str()))
-        {
-            c.enabled = false;
-            if c.id == "hall_dks" {
-                c.unavailable = Some("pick Layer 1 under \"Active key layer\" first".into());
+        for c in &mut controls {
+            if LAYER0_CONTROLS.contains(&c.id.as_str()) {
+                c.enabled = false;
+                if HALL_PER_KEY.contains(&c.id.as_str()) {
+                    c.unavailable = Some("pick Layer 1 under \"Active key layer\" first".into());
+                }
+            } else if HALL_PER_KEY.contains(&c.id.as_str()) {
+                // Layer 2's own ids: several keys arrive as one command each, with reads between
+                // them that follow the board, so only the id says which layer was shown.
+                c.id = c.id.replacen("hall_", "hall2_", 1);
             }
         }
     }
@@ -1413,6 +1507,13 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
     let led = &state.led;
     let effect = EFFECTS.iter().position(|(n, _)| *n == led.mode);
     let flags = state.options[0];
+    let hall = &host.hall_on(state.profile);
+    // Normal and Rapid trigger come first: key layer 2 has no other mode
+    let hall_modes = if state.profile == 0 {
+        &HALL_MODES[..]
+    } else {
+        &HALL_MODES[..2]
+    };
 
     let preset = (state.hall_preset <= 3).then_some(usize::from(state.hall_preset));
     let rate = match state.report_rate {
@@ -1439,7 +1540,10 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
                 },
             )
         }
-        .group("Screen"),
+        .group("Screen")
+        .help(
+            "Each picture is a page of its own on the keyboard (Fn + knob). An empty slot has no page.",
+        ),
         readout(
             "screen_state",
             "Picture upload",
@@ -1462,7 +1566,10 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
             "Effect",
             choice(EFFECTS.iter().map(|(_, n)| *n), effect),
         )
-        .help("Speed, colours and Direction are greyed out for effects without them.")
+        .help(
+            "Speed, colours and Direction are greyed out for effects without them. After a \
+             restart of RGB GUI, an effect you switch to may not get its old settings back.",
+        )
         .group("Lighting"),
         Control::new(
             "brightness",
@@ -1515,21 +1622,40 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
         },
         Control::new(
             &picture_control("keys", host.picture_number),
-            "Key colours",
+            // with the colours, so it's right under any effect and while another one is fetched
+            &format!("Key colours, {}", picture_name(host.picture_number)),
             Kind::PerKey {
                 keys: keys(),
                 colors: host.picture.clone(),
             },
         )
+        .help(
+            "The stored colours show while the effect is Per-key picture. Keys you don't paint \
+             keep theirs.",
+        )
         .group("Per-key colour"),
         Control {
-            enabled: host.upload_ready,
+            enabled: host.upload_ready && host.unsaved(),
             ..Control::new(
                 &picture_control("keys_apply", host.picture_number),
                 "Apply key colours",
                 Kind::Action,
             )
         }
+        .help(
+            "Also switches the effect to Per-key picture, which has its own brightness. Greyed for \
+             10 s after each use, and after a picture or animation upload.",
+        )
+        .group("Per-key colour"),
+        Control {
+            enabled: host.unsaved(),
+            ..Control::new(
+                &picture_control("keys_discard", host.picture_number),
+                "Discard key colours",
+                Kind::Action,
+            )
+        }
+        .help("Drops the colours not applied yet and shows the keyboard's own again.")
         .group("Per-key colour"),
         readout(
             "keys_state",
@@ -1583,38 +1709,43 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
         readout(
             "layer_settings",
             "Layer 2 settings",
-            "Switches: set on Layer 1".into(),
+            "Preset, toggle, mod-tap and DKS: set on Layer 1".into(),
             "Keys",
         ),
         Control::new(
             "hall_preset",
             "Switch preset",
-            choice(["Comfort", "Sensitive", "Gaming", "Custom"], preset),
+            choice(HALL_PRESETS, preset),
         )
         .group("Switches"),
         Control::new(
             "hall_mode",
             "Key mode",
             per_key_value(
-                host,
+                hall,
                 |k| {
                     MODE_BYTES
                         .iter()
                         .position(|m| *m == k.mode)
                         .map_or(f32::NAN, |i| i as f32)
                 },
-                (0.0, HALL_MODES.len() as f32 - 1.0),
-                &HALL_MODES,
+                (0.0, hall_modes.len() as f32 - 1.0),
+                hall_modes,
             ),
         )
         .group("Switches")
-        .help("DKS (dynamic keystroke) gives a key up to 4 actions along its travel."),
+        // the same on both layers, so the rows below stay where they are
+        .help(
+            "Toggle (hold) keeps the key's Layer 1 action pressed until the next press; Toggle \
+             (connect the dots) taps it over and over until then. DKS (dynamic keystroke, on \
+             Layer 1) gives a key up to 4 actions along its travel.",
+        ),
         Control::new(
             "hall_mt_time",
             "Mod-tap hold time",
             Kind::PerKeyValue {
                 keys: keys(),
-                values: host.hall_values(|k| f32::from(k.mod_tap) * 10.0),
+                values: hall_values(&host.hall_on(0), |k| f32::from(k.mod_tap) * 10.0),
                 min: 10.0,
                 max: 1000.0,
                 step: 10.0,
@@ -1622,38 +1753,55 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
                 options: vec![],
             },
         )
-        .group("Switches"),
+        .group("Switches")
+        .help(
+            "Used by keys in the Mod-tap key mode. Held, a key does its Layer 1 action; tapped, \
+             the one under \"Layer 1 taps\" in Keymap.",
+        ),
         // the hold is layer 1's own action, so it stays the key's action (see plan_bindings)
         Control::new(
             "hall_mt_note",
-            "Leaving mod-tap",
-            Kind::Readout("Keeps the hold action; only DKS keeps the tap too".into()),
+            "Leaving mod-tap or DKS",
+            Kind::Readout("Clears the extra actions (tap, DKS actions 2 to 4)".into()),
         )
-        .group("Switches"),
+        .group("Switches")
+        .help(
+            "The Layer 1 action stays. Between mod-tap and DKS, the tap (DKS action 2) stays too.",
+        ),
         Control::new(
             "hall_actuation",
             "Actuation point",
-            per_key_value(host, |k| f32::from(k.actuation + 1) / 10.0, TRAVEL, &[]),
+            per_key_value(hall, |k| f32::from(k.actuation + 1) / 10.0, TRAVEL, &[]),
         )
-        .group("Switches"),
+        .group("Switches")
+        .help("How far down a key has to go to count as pressed. Default: 1.9 mm."),
         Control::new(
             "hall_release",
             "Release point",
-            per_key_value(host, |k| f32::from(k.release + 1) / 10.0, TRAVEL, &[]),
+            per_key_value(hall, |k| f32::from(k.release + 1) / 10.0, TRAVEL, &[]),
         )
-        .group("Switches"),
+        .group("Switches")
+        .help("Where a key on its way back up counts as released. Default: 2.9 mm."),
         Control::new(
             "hall_rt_press",
             "Rapid trigger, press",
-            per_key_value(host, |k| f32::from(k.rt_press) / 10.0, RT_STEP, &[]),
+            per_key_value(hall, |k| f32::from(k.rt_press) / 10.0, RT_STEP, &[]),
         )
-        .group("Switches"),
+        .group("Switches")
+        .help(
+            "Used by keys in the Rapid trigger key mode: a released key that goes down this far \
+             counts as pressed again. Default: 0.2 mm.",
+        ),
         Control::new(
             "hall_rt_release",
             "Rapid trigger, release",
-            per_key_value(host, |k| f32::from(k.rt_release) / 10.0, RT_STEP, &[]),
+            per_key_value(hall, |k| f32::from(k.rt_release) / 10.0, RT_STEP, &[]),
         )
-        .group("Switches"),
+        .group("Switches")
+        .help(
+            "Used by keys in the Rapid trigger key mode: a pressed key that goes up this far \
+             counts as released. Default: 0.2 mm.",
+        ),
         Control::new(
             "debounce",
             "Debounce",
@@ -1859,23 +2007,15 @@ const HALL_PER_KEY: &[&str] = &[
     "hall_rt_release",
 ];
 
-/// Controls written for key layer 0 only: the switch settings (0x1A carries a layer byte and
-/// is write-only, so layer 4 stays unverified). The options are global and work on either layer.
-const LAYER0_CONTROLS: &[&str] = &[
-    "hall_preset",
-    "hall_mode",
-    "hall_mt_time",
-    "hall_dks_start",
-    "hall_dks",
-    "hall_actuation",
-    "hall_release",
-    "hall_rt_press",
-    "hall_rt_release",
-];
+/// Controls written for key layer 0 only: the preset (0x1D has no layer byte; set on layer 0, it
+/// was also read on layer 4, 2026-12-30, but it was never sent there) and what only the key modes
+/// use (their rows are layer 1's). The other per-key values go to the active layer (#285); the
+/// options are global.
+const LAYER0_CONTROLS: &[&str] = &["hall_preset", "hall_mt_time", "hall_dks_start", "hall_dks"];
 
 /// Refuses a layer-0 write while the keyboard is on another layer.
-/// shortcut: these writes target layer 0 only; on layer 4 they're unverified on the board:
-/// verify live, then pass state.profile (#45).
+/// shortcut: these writes target layer 0 only; the preset can follow once 0x1D was tried on
+/// layer 4.
 pub fn layer_guard(state: &State, what: &str) -> io::Result<()> {
     if state.profile == 0 {
         return Ok(());
@@ -1921,6 +2061,8 @@ fn set_bit(byte: &mut u8, bit: u8, on: bool) {
 /// Actuation and release travel in mm: the vendor's 0.1..4.0, capped at the default 3.7 mm
 /// bottom dead zone as the vendor app caps it.
 const TRAVEL: (f32, f32) = (0.1, 3.7);
+/// The switch presets, by their byte.
+const HALL_PRESETS: [&str; 4] = ["Comfort", "Sensitive", "Gaming", "Custom"];
 /// Rapid-trigger steps in mm.
 const RT_STEP: (f32, f32) = (0.2, 2.5);
 /// The per-key modes offered, and their 0x1A byte 3 (#137). Toggle repeats or holds the key's
@@ -1966,13 +2108,15 @@ const KEY_MODES: &str = "key-modes.conf";
 /// The section in `KEY_MODES`: the model, not the port, so a cable moved to another port keeps
 /// its marks.
 /// shortcut: two AK820 MAX boards share it per key (each save re-reads the file, so the last
-/// write per key wins); key it by a board id if anyone has two.
+/// write per key wins, and a factory reset clears both's); key it by a board id if anyone has two.
 const KEY_MODES_ID: &str = "ajazz_ak820_max:3151:4015";
 
-/// The section with each key's last landed switch record, for the marks' section `id`: one of its
-/// own, as 1.2.0 can't read the marks with anything else among them.
-fn values_id(id: &str) -> String {
-    format!("{id}/values")
+/// The section with each key's last landed switch record on the key layer `profile` (0x85), for
+/// the marks' section `id`: one of its own, as 1.2.0 can't read the marks with anything else among
+/// them.
+fn values_id(id: &str, profile: u8) -> String {
+    let layer = if profile == 0 { "" } else { "2" };
+    format!("{id}/values{layer}")
 }
 
 /// A record as `KEY_MODES` keeps it: its fields in order, two hex digits each.
@@ -1991,8 +2135,8 @@ fn hall_text(k: &HallKey) -> String {
     bytes.map(|b| format!("{b:02x}")).collect()
 }
 
-/// The record in `text`, or `None` for one this app wouldn't send to the key.
-fn hall_from(slot: u8, text: &str) -> Option<HallKey> {
+/// The record in `text`, or `None` for one this app wouldn't send to the key on `profile`.
+fn hall_from(profile: u8, slot: u8, text: &str) -> Option<HallKey> {
     let b: Vec<u8> = (0..text.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
@@ -2024,16 +2168,18 @@ fn hall_from(slot: u8, text: &str) -> Option<HallKey> {
         && (3..=23).contains(&dks_start)
         && self::dks_maps(&dks_cells(dks_maps)).is_some()
         && KEYS.iter().any(|k| k.led_index == slot);
-    encode_hall_key(0, slot, &key).filter(|_| ok).map(|_| key)
+    encode_hall_key(profile, slot, &key)
+        .filter(|_| ok)
+        .map(|_| key)
 }
 
 /// Each key's last landed record (`values_id`). One that can't be read or used is unknown.
-fn load_values(id: &str) -> Vec<Option<HallKey>> {
+fn load_values(id: &str, profile: u8) -> Vec<Option<HallKey>> {
     let mut values = vec![None; 128];
-    let saved = crate::config::try_load_in(KEY_MODES, &values_id(id)).unwrap_or_default();
+    let saved = crate::config::try_load_in(KEY_MODES, &values_id(id, profile)).unwrap_or_default();
     for (slot, text) in saved {
         if let Ok(slot @ 0..128) = slot.parse::<u8>() {
-            values[usize::from(slot)] = hall_from(slot, &text);
+            values[usize::from(slot)] = hall_from(profile, slot, &text);
         }
     }
     values
@@ -2120,8 +2266,9 @@ pub fn hall_change(key: HallKey, control: &str, v: f32) -> Option<HallKey> {
     Some(k)
 }
 
-/// One per-key switch change: the layer guard, the slot lookup (keys only: the knob slots
-/// have no switch) and the `0x1A` record, from the settings written so far (`hall`).
+/// One per-key switch change for the active key layer: the layer guard, the slot lookup (keys
+/// only: the knob slots have no switch) and the `0x1A` record, from the settings written so far
+/// on that layer (`hall`, see `Host::hall_on`).
 pub fn encode_hall_change(
     state: &State,
     hall: &[Option<HallKey>],
@@ -2135,7 +2282,9 @@ pub fn encode_hall_change(
             format!("{control}: slot {slot}, {v} not valid"),
         )
     };
-    layer_guard(state, "switch settings")?;
+    if LAYER0_CONTROLS.contains(&control) {
+        layer_guard(state, "switch settings")?;
+    }
     if state.hall_preset != CUSTOM_PRESET {
         return Err(refusal(
             io::ErrorKind::Unsupported,
@@ -2155,18 +2304,23 @@ pub fn encode_hall_change(
     if control == "hall_dks_start" && key.mode != DKS {
         return Err(refusal(
             io::ErrorKind::Unsupported,
-            "set the key's mode to DKS first",
+            format!(
+                "{} isn't in DKS mode: set its Key mode to DKS first",
+                key_name(slot.into())
+            ),
         ));
     }
     let key = hall_change(key, control, v).ok_or_else(bad)?;
     if [0, 65].contains(&slot) && key.mode & 0x7F != 0 {
+        return Err(fn_keeps_normal());
+    }
+    if state.profile != 0 && key.mode & 0x7F != 0 {
         return Err(refusal(
             io::ErrorKind::Unsupported,
-            "Esc and Fn keep the Normal or rapid-trigger mode",
+            "toggle, mod-tap and DKS are set on Layer 1 only",
         ));
     }
-    // shortcut: writes layer 0 (UI layer 1) only; layer 4 is unverified on the board (#45)
-    let report = encode_hall_key(0, slot, &key).ok_or_else(bad)?;
+    let report = encode_hall_key(state.profile, slot, &key).ok_or_else(bad)?;
     Ok((slot, key, report))
 }
 
@@ -2211,8 +2365,8 @@ pub fn read_picture<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result
 // ---- Keymap and macros --------------------------------------------------------------------
 
 /// The keymap layers this driver edits. Device layers 1–3 and 5–7 hold the DKS and mod-tap
-/// bindings (#137); layers 1–3 (UI layer 1's taps and DKS actions) are edited, 5–7 wait for a
-/// live check of a layer-4 record.
+/// bindings (#137); layers 1–3 (UI layer 1's taps and DKS actions) are edited, 5–7 were never
+/// tried (`binding_ok`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layer {
     /// UI layer 1, device layer 0.
@@ -2317,8 +2471,13 @@ impl Layer {
                 "on the Fn layer, the Fn key and the knob's turns keep their actions, no key can \
                  be Fn, and the knob can't run a macro while held"
             }
-            Layer::Tap1 | Layer::Dks3 | Layer::Dks4 => {
-                "Esc, Fn and the knob take no extra actions, and an extra action can't be Fn"
+            Layer::Tap1 => {
+                "Esc, Fn and the knob take no extra actions, and an extra action can't be Fn; \
+                 other keys need the Mod-tap or DKS key mode"
+            }
+            Layer::Dks3 | Layer::Dks4 => {
+                "Esc, Fn and the knob take no extra actions, and an extra action can't be Fn; \
+                 other keys need the DKS key mode"
             }
         };
         refusal(io::ErrorKind::Unsupported, why)
@@ -2381,7 +2540,8 @@ pub fn keymap_keys() -> Vec<(Key, u8)> {
 }
 
 /// Named actions with a fixed code. Positions 0 and 1 share the all-zero code: "Disabled" in a
-/// base layer, "Base layer" (fall through) in the Fn layer.
+/// base layer, "Base layer" (fall through) in the Fn layer. Key layers 1 and 2 show position 1 as
+/// `OWN_FUNCTION`.
 const NAMED: &[(&str, [u8; 4])] = &[
     ("Disabled", [0, 0, 0, 0]),
     ("Base layer", [0, 0, 0, 0]),
@@ -2400,6 +2560,55 @@ const NAMED: &[(&str, [u8; 4])] = &[
 ];
 const DISABLED: usize = 0;
 const BASE_LAYER: usize = 1;
+/// `BASE_LAYER`'s name in key layers 1 and 2, which have nothing below them: `own_code`.
+const OWN_FUNCTION: &str = "The key's own function";
+/// What each key types by itself, as keyboard usages in the order of `KEYS`; 0 for Fn.
+#[rustfmt::skip]
+const OWN_USAGES: [u8; 81] = [
+    0x29, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, // Esc, F1..F12
+    0x35, 0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2D, 0x2E, 0x2A, 0x4C, // ` 1..0 ..Del
+    0x2B, 0x14, 0x1A, 0x08, 0x15, 0x17, 0x1C, 0x18, 0x0C, 0x12, 0x13, 0x2F, 0x30, 0x31, 0x4B, // Tab Q..PgUp
+    0x39, 0x04, 0x16, 0x07, 0x09, 0x0A, 0x0B, 0x0D, 0x0E, 0x0F, 0x33, 0x34, 0x28, 0x4E, // Caps A..PgDn
+    0xE1, 0x1D, 0x1B, 0x06, 0x19, 0x05, 0x11, 0x10, 0x36, 0x37, 0x38, 0xE5, 0x52, 0x4D, // Shift Z..End
+    0xE0, 0xE3, 0xE2, 0x2C, 0xE6, 0, 0xE4, 0x50, 0x51, 0x4F, // Ctrl..Right
+];
+/// What some of the board's own codes do, as Fn with their key showed: names to read only. Such a
+/// code still goes back only to the key it came from (`Actions::unnamed`), so it's not in `NAMED`.
+const SYSTEM: [(&str, [u8; 4]); 4] = [
+    ("Factory reset (hold)", [0x0A, 0x02, 0x00, 0x00]),
+    ("Win key lock", [0x0A, 0x03, 0x00, 0x00]),
+    ("Backlight on/off", [0x0A, 0x09, 0x00, 0x00]),
+    ("Screen: time or animation", [0x0A, 0x21, 0x00, 0x00]),
+];
+/// The firmware `FN_FACTORY` was read from.
+const FN_FACTORY_REVISION: &str = "1.13";
+/// The Fn layer's codes without an entry in `NAMED`, by slot, as the keyboard left the factory:
+/// offered even when a key no longer holds its own, which only a factory reset would bring back.
+const FN_FACTORY: [(u8, [u8; 4]); 23] = [
+    (1, [0x0D, 0x06, 0x80, 0x00]),  // `
+    (7, [0x0D, 0x06, 0x00, 0x00]),  // 1
+    (8, [0x0E, 0x00, 0x00, 0x00]),  // Q
+    (13, [0x0D, 0x06, 0x01, 0x00]), // 2
+    (14, [0x0E, 0x00, 0x01, 0x00]), // W
+    (17, [0x0A, 0x03, 0x00, 0x00]), // Win
+    (19, [0x0D, 0x06, 0x02, 0x00]), // 3
+    (20, [0x0E, 0x00, 0x02, 0x00]), // E
+    (22, [0x0A, 0x09, 0x00, 0x00]), // X
+    (26, [0x0E, 0x00, 0x05, 0x00]), // R
+    (28, [0x0A, 0x19, 0x00, 0x00]), // C
+    (34, [0x0A, 0x20, 0x00, 0x00]), // V
+    (40, [0x0A, 0x21, 0x00, 0x00]), // B
+    (41, [0x0A, 0x02, 0x00, 0x00]), // Space
+    (46, [0x0A, 0x22, 0x00, 0x00]), // N
+    (67, [0x0D, 0x03, 0x01, 0x00]), // -
+    (73, [0x0D, 0x03, 0x02, 0x00]), // =
+    (77, [0x0D, 0x05, 0x00, 0x00]), // Left
+    (79, [0x0A, 0x08, 0x00, 0x00]), // Backspace
+    (80, [0x0D, 0x01, 0x00, 0x00]), // \
+    (82, [0x0D, 0x02, 0x01, 0x00]), // Up
+    (83, [0x0D, 0x02, 0x02, 0x00]), // Down
+    (89, [0x0D, 0x05, 0x01, 0x00]), // Right
+];
 /// Macro binding modes, `09 mode slot 00`.
 const MACRO_MODES: [&str; 3] = ["repeat", "toggle", "while held"];
 const MACRO_OPTIONS: usize = MACRO_SLOTS as usize * MACRO_MODES.len();
@@ -2415,22 +2624,58 @@ pub struct Actions {
     unnamed: Vec<([u8; 4], Vec<Source>)>,
 }
 
+/// The code with which a key of key layers 1 and 2 does what it does by itself, as the keyboard
+/// left the factory (both layers of the backup from before the first write).
+fn own_code(slot: u8) -> Option<[u8; 4]> {
+    Some(match slot {
+        65 => [0x0A, 0x01, 0x00, 0x00], // Fn
+        53 => [0x03, 0x00, 0xE2, 0x00], // the knob: mute, volume up and down
+        90 => [0x03, 0x00, 0xE9, 0x00],
+        91 => [0x03, 0x00, 0xEA, 0x00],
+        _ => {
+            let i = KEYS.iter().position(|k| k.led_index == slot)?;
+            [0, 0, OWN_USAGES[i], 0]
+        }
+    })
+}
+
 /// Where a code was read: its layer and slot.
 type Source = (Layer, u8);
 
 impl Actions {
-    pub fn options(&self) -> Vec<String> {
+    /// The options as `layer`'s map lists them: the same ones in the same order everywhere. What
+    /// `encode` always refuses in `layer` has no name there, so the list leaves it out (#1059), and
+    /// a search for a key finds its Fn function only on the Fn layer (#781).
+    pub fn options(&self, layer: Layer) -> Vec<String> {
         let mut options: Vec<String> = NAMED.iter().map(|(n, _)| n.to_string()).collect();
+        match layer {
+            Layer::Base1 | Layer::Base2 => options[BASE_LAYER] = OWN_FUNCTION.into(),
+            Layer::Fn => options[DISABLED].clear(),
+            Layer::Tap1 | Layer::Dks3 | Layer::Dks4 => options[BASE_LAYER].clear(),
+        }
         for slot in 0..MACRO_SLOTS {
             for mode in MACRO_MODES {
                 options.push(format!("Macro {} ({mode})", slot + 1));
             }
         }
-        for (c, _) in &self.unnamed {
-            options.push(format!(
-                "System {:02X} {:02X} {:02X} {:02X}",
-                c[0], c[1], c[2], c[3]
-            ));
+        for (c, from) in &self.unnamed {
+            // refused where it wasn't read from
+            if !from.iter().any(|(l, _)| *l == layer) {
+                options.push(String::new());
+                continue;
+            }
+            let known = SYSTEM.iter().find(|(_, code)| code == c);
+            let code = format!("{:02X} {:02X} {:02X} {:02X}", c[0], c[1], c[2], c[3]);
+            // what it does isn't known: named by the one key it belongs to
+            let key = match from[..] {
+                [(Layer::Fn, slot)] => key_label(slot.into()),
+                _ => None,
+            };
+            options.push(match (known, key) {
+                (Some((name, _)), _) => name.to_string(),
+                (None, Some((side, key))) => format!("Fn + {side}{key} function ({code})"),
+                (None, None) => format!("System {code}"),
+            });
         }
         options
     }
@@ -2485,13 +2730,17 @@ impl Actions {
     /// The code for an action in `layer` at `slot`, or `InvalidInput` for one this keyboard
     /// can't store there.
     pub fn encode(&self, action: &Action, layer: Layer, slot: u8) -> io::Result<[u8; 4]> {
-        let bad = |why: &str| refusal(io::ErrorKind::InvalidInput, format!("{action:?}: {why}"));
+        let bad = |why: &str| refusal(io::ErrorKind::InvalidInput, why);
         match action {
             Action::Named(DISABLED) if layer == Layer::Fn => Err(bad(
-                "an empty Fn-layer slot falls through to the base layer; pick \"Base layer\"",
+                "a key can't be disabled on the Fn layer; \"Base layer\" lets it do what it does \
+                 without Fn",
             )),
+            Action::Named(BASE_LAYER) if matches!(layer, Layer::Base1 | Layer::Base2) => {
+                own_code(slot).ok_or_else(|| bad("no such key"))
+            }
             Action::Named(BASE_LAYER) if layer != Layer::Fn => {
-                Err(bad("only the Fn layer falls through"))
+                Err(bad("\"Base layer\" works on the Fn layer only"))
             }
             Action::Named(n) if *n < NAMED.len() => Ok(NAMED[*n].1),
             Action::Named(n) if *n < NAMED.len() + MACRO_OPTIONS => {
@@ -2512,7 +2761,8 @@ impl Actions {
                     Ok(*code)
                 } else {
                     Err(bad(
-                        "a system code can only go back to the key it was read from",
+                        "this action can only go back to the key it came from; keys and media \
+                         keys are under \"A key combination\"",
                     ))
                 }
             }
@@ -2532,7 +2782,7 @@ impl Actions {
                         let [lo, hi] = ((u & 0xFFFF) as u16).to_le_bytes();
                         Ok([0x03, 0, lo, hi])
                     }
-                    _ => Err(bad("up to 3 keyboard keys together, or one consumer key")),
+                    _ => Err(bad("up to 3 keyboard keys together, or one media key")),
                 }
             }
         }
@@ -2837,6 +3087,34 @@ pub fn load_next<T: Transport, C: Clock>(
     Ok(true)
 }
 
+/// Every layer and macro as the board has them now, about 40 s.
+fn load_all<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result<Stored> {
+    let mut stored = Stored::new();
+    while load_next(link, &mut stored, &|| false)? {}
+    Ok(stored)
+}
+
+/// Device layers 5..7, which the page doesn't show.
+fn read_extra<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result<[Keymap; 3]> {
+    let mut extra = [[[0; 4]; 128]; 3];
+    for (i, m) in (5u8..).zip(extra.iter_mut()) {
+        let pages = read_pages(link, op::GET_KEYMATRIX, i, 0..KEYMAP_PAGES)?;
+        *m = decode_keymap(&pages).ok_or_else(|| io::Error::other("a short layer"))?;
+    }
+    Ok(extra)
+}
+
+/// Why a factory reset stops when `what` read differently than before.
+fn backup_unsure(what: &str) -> io::Error {
+    refusal(
+        io::ErrorKind::Other,
+        format!(
+            "{what} read differently than before, so no reset was sent: close other programs \
+             that use the keyboard, then try again"
+        ),
+    )
+}
+
 /// The slot's page, read now. Refused if it isn't as loaded.
 fn read_unchanged<T: Transport, C: Clock>(
     link: &mut Link<T, C>,
@@ -2874,17 +3152,7 @@ fn not_loaded(layer: Layer, why: Option<&str>) -> io::Error {
 /// Writes one keymap slot: re-reads its page first (refusing if the board changed since it was
 /// loaded), writes, then re-reads the page and fills `stored` from that read only, failing if
 /// the slot doesn't hold the new code. A write the firmware drops is an error, never a success.
-pub fn write_key_slot<T: Transport, C: Clock>(
-    link: &mut Link<T, C>,
-    stored: &mut Stored,
-    layer: Layer,
-    slot: u8,
-    code: [u8; 4],
-) -> io::Result<()> {
-    write_key_slot_then(link, stored, layer, slot, code, || {})
-}
-
-/// `write_key_slot`, calling `before_set` once every check has passed, just before the SET.
+/// `before_set` is called once every check has passed, just before the SET.
 pub fn write_key_slot_then<T: Transport, C: Clock>(
     link: &mut Link<T, C>,
     stored: &mut Stored,
@@ -2916,25 +3184,26 @@ pub fn write_key_slot_then<T: Transport, C: Clock>(
     for (i, c) in after.chunks(4).enumerate() {
         map[usize::from(page) * 16 + i] = [c[0], c[1], c[2], c[3]];
     }
-    let moved: Vec<usize> = (0..16)
-        .map(|i| usize::from(page) * 16 + i)
-        .filter(|&i| {
-            i != usize::from(slot)
-                && after[(i % 16) * 4..(i % 16) * 4 + 4] != fresh[(i % 16) * 4..(i % 16) * 4 + 4]
-        })
-        .collect();
-    if !moved.is_empty() {
+    let moved = (0..16)
+        .any(|i| i != usize::from(slot % 16) && after[i * 4..i * 4 + 4] != fresh[i * 4..i * 4 + 4]);
+    if moved {
         // the page hasn't shown those, so the batch's next key mustn't replace one
         let e = stored.changed(layer);
-        return Err(io::Error::other(format!("{e} (slots {moved:?})")));
+        return Err(after_write(e));
     }
     stored.layers[layer.index()] = Some(map);
     let landed = map[usize::from(slot)];
     if landed != code {
-        return Err(io::Error::other(format!(
-            "the keyboard kept {landed:02x?} in {} slot {slot}, not {code:02x?}",
-            layer.label()
-        )));
+        // the kind a restore names and goes on after, as for a macro
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} didn't keep its new action on \"{}\"; the key map shows what it has now. \
+                 Try again",
+                key_name(slot.into()),
+                layer.label()
+            ),
+        ));
     }
     Ok(())
 }
@@ -2942,7 +3211,8 @@ pub fn write_key_slot_then<T: Transport, C: Clock>(
 /// Writes one macro slot, then reads it back and fills `stored` from that read, failing unless
 /// it decodes to the same repeat count and steps. Every page the encoding covers is sent, the
 /// end marker included; pages past it keep their old bytes, so only the part up to the end
-/// marker counts. Blob bytes 126 and 127 are written by the firmware itself (seen live, #67).
+/// marker counts. Blob bytes 126 and 127 are written by the firmware itself (seen live, #67),
+/// though not in a macro that reaches past them (166 bytes read back whole, 2026-12-30).
 pub fn write_macro<T: Transport, C: Clock>(
     link: &mut Link<T, C>,
     stored: &mut Stored,
@@ -2972,10 +3242,13 @@ pub fn write_macro<T: Transport, C: Clock>(
     let got = decode_macro_steps(&after);
     stored.macros[usize::from(slot)] = Some(after);
     if got.as_ref() != Some(&want) {
-        return Err(io::Error::other(format!(
-            "macro {} read back as {got:?}",
-            slot + 1
-        )));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "macro {} wasn't stored as it was sent; check its steps, then save it again",
+                slot + 1
+            ),
+        ));
     }
     Ok(())
 }
@@ -3009,8 +3282,17 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
         };
         decoded.push((layer, acts));
     }
-    let options = actions.options(); // after decoding, so new unnamed codes are in it
+    // after all the decoding, so new unnamed codes are in every list
     for (layer, acts) in decoded {
+        let help = match layer {
+            Layer::Tap1 => "Used by mod-tap and DKS keys only. Disabled means no extra action.",
+            Layer::Dks3 | Layer::Dks4 => "Used by DKS keys only. Disabled means no extra action.",
+            Layer::Base1 => "\"The key's own function\" puts a key back, here and on Layer 2.",
+            Layer::Base2 => "",
+            Layer::Fn => {
+                "What a key does while you hold Fn. \"Base layer\" lets it do the same as without Fn."
+            }
+        };
         controls.push(
             Control::new(
                 layer.id(),
@@ -3018,11 +3300,12 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
                 Kind::KeyMap {
                     keys: keys.iter().map(|(k, _)| k.clone()).collect(),
                     actions: acts,
-                    options: options.clone(),
+                    options: actions.options(layer),
                     max_keys: 3,
                 },
             )
             .group("Keymap")
+            .help(help)
             .unavailable(off(layer)),
         );
     }
@@ -3069,10 +3352,20 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
                 buttons: 5,
                 max_bytes: MACRO_MAX_BYTES,
                 max_total: usize::from(MACRO_SLOTS) * MACRO_MAX_BYTES,
+                keeps_unread: false, // a second save replaces it, with a backup
+                keeps_bound: false,
                 size: MacroSize(macro_size),
             },
         )
-        .group("Macros"),
+        .group("Macros")
+        .help(
+            "To use a saved macro, put it on a key under Keymap: \"repeat\" plays it as often as \
+             \"Repeat\" says, \"toggle\" starts and stops it with a press each, \"while held\" plays it \
+             as long as you hold the key.\n\
+             Mouse buttons: 1 is left, 2 right, 3 middle, 4 back and 5 forward. A key or button \
+             that is pressed needs a release after it. A pause of 1 to 127 ms takes less room \
+             than no pause.",
+        ),
     );
     controls
 }
@@ -3084,6 +3377,487 @@ fn is_vendor_node(interface: Option<u8>, descriptor: &[u8]) -> bool {
     interface == Some(2) && descriptor.starts_with(&[0x06, 0xFF, 0xFF, 0x09, 0x02])
 }
 
+/// The factory reset and its restore (#183). The reset waits for a full keymap and macro load,
+/// as its backup needs them; the restore for a backup and a full load after the reset.
+fn reset_controls(
+    loaded: bool,
+    latest: Option<&std::path::Path>,
+    note: &str,
+    left: &str,
+) -> Vec<Control> {
+    let group = "Factory reset";
+    let readout =
+        |id, label, text: String| Control::new(id, label, Kind::Readout(text)).group(group);
+    let action = |id, label, enabled| Control {
+        enabled,
+        ..Control::new(id, label, Kind::Action).group(group)
+    };
+    let backup = latest.and_then(reset_secs);
+    let unrestored = latest.is_some_and(|p| !p.join(RESTORED).exists());
+    let mut v = vec![
+        readout(
+            "reset_lost",
+            "Lost for good",
+            "Pairings, switch values, key modes and their extra actions, other per-key pictures and effect colours".into(),
+        ),
+        action("factory_reset", "Factory reset", loaded && !unrestored).confirm(
+            // no longer than this: at a 29 px font it already scrolls in the smallest window
+            "This erases the keyboard's Bluetooth and 2.4 GHz pairings, and it can't be undone. \
+             Keymaps, macros, settings and the current lighting are backed up first, for \
+             \"Restore from backup\". That takes about a minute, and closing RGB GUI doesn't stop \
+             the reset. Not restored: key modes and their extra actions (tap, DKS actions 2 to 4), \
+             Custom preset switch values, other effects' colours and per-key pictures not shown now. The report rate and OS detection may be \
+             reset, and aren't restored. The screen's pictures probably stay, the animation \
+             may not.",
+        ),
+        readout(
+            "reset_backup",
+            "Last backup",
+            match (backup, unrestored) {
+                (None, _) => "None yet".into(),
+                (Some(secs), false) => backup_time(secs),
+                (Some(secs), true) => format!("{} (not restored)", backup_time(secs)),
+            },
+        ),
+        action(
+            "factory_restore",
+            "Restore from backup",
+            loaded && backup.is_some(),
+        )
+        .confirm(
+            "The keymaps, macros, settings and lighting of the last backup replace what is on the \
+             keyboard now. The keys, macros and per-key picture they replace are saved first, in \
+             RGB GUI's backup folder. Reading the keyboard takes about a minute, then each change a \
+             few seconds: leave it plugged in.",
+        ),
+    ];
+    // whenever a button is greyed, a readout above both says why
+    if !loaded {
+        let why = "Waits until keymaps and macros have loaded".into();
+        v.insert(1, readout("reset_wait", "Reset and restore", why));
+    }
+    if unrestored {
+        let why = "Restore the last backup first".into();
+        v.insert(1, readout("reset_unrestored", "Reset is off", why));
+    }
+    if !note.is_empty() {
+        v.push(readout("restore_note", "Restore", note.into()));
+    }
+    if !left.is_empty() {
+        v.push(readout("restore_left", "Not restored", left.into()));
+    }
+    v
+}
+
+/// The file in the backup folder listing what the last restore left out, one item a line.
+const NOT_RESTORED: &str = "not-restored.txt";
+
+/// The "Not restored" readout, which wraps: the items, or when they take over 120 characters,
+/// how many and the file in the backup folder `dir` that lists them all.
+fn left_readout(left: &[String], dir: &std::path::Path) -> String {
+    let all = left.join(", ");
+    if all.len() <= 120 {
+        all
+    } else {
+        let list = dir.join(NOT_RESTORED);
+        format!("{} items, listed in {}", left.len(), list.display())
+    }
+}
+
+/// A refused restore write, named for the "Not restored" list.
+fn restore_item(write: &RestoreWrite) -> String {
+    match write {
+        RestoreWrite::Frame(name, _) => name.clone(),
+        RestoreWrite::Slot(layer, slot, _) => match key_label(usize::from(*slot)) {
+            Some((side, label)) => format!("{side}{label} ({})", layer.label()),
+            None => {
+                let knob = KNOB.iter().find(|k| k.2 == *slot);
+                let name = knob.map_or(format!("slot {slot}"), |k| k.0.into());
+                format!("{name} ({})", layer.label())
+            }
+        },
+        RestoreWrite::Macro(slot, ..) => format!("macro {}", slot + 1),
+        RestoreWrite::Picture(..) => "per-key picture".into(),
+    }
+}
+
+/// The folders a factory reset's backup goes in: `ak820max-reset-<unix secs>`.
+/// shortcut: one folder series for every AK820 MAX; add the board's USB path to the name if
+/// two are ever plugged in, so one's restore can't pick the other's backup.
+const RESET_DIR: &str = "ak820max-reset-";
+
+/// The mark a restore that ran to the end leaves in its backup folder. Until it's there, a new
+/// reset is refused: its backup of the factory state would become the newest and hide this one.
+const RESTORED: &str = "restored";
+
+/// What a factory reset loses that this driver can read, saved just before it so a restore
+/// finds it after a restart too. Layers by `Layer::index`; `extra` is device layers 5..7 (UI
+/// layer 2's key-mode rows), kept for the record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResetBackup {
+    layers: [Keymap; 6],
+    extra: [Keymap; 3],
+    /// Raw 256-byte blobs by slot.
+    macros: Vec<Vec<u8>>,
+    /// The settings' write frames, by name (`settings_frames`).
+    settings: Vec<(String, Report)>,
+    /// The per-key picture, when the board showed it (picture mode).
+    picture: Option<[[u8; 3]; 128]>,
+}
+
+/// The settings a backup holds, in the order a restore writes them: the active layer before
+/// the switch preset, which belongs to a layer and is written for layer 0 only.
+const SETTINGS: [&str; 6] = [
+    "lighting", "options", "debounce", "sleep", "layer", "preset",
+];
+
+/// Each of `SETTINGS`' write frames for `s`; `None` where its value doesn't encode.
+fn settings_frames(s: &State) -> Vec<(&'static str, Option<Report>)> {
+    let options = [0, s.options[0], s.options[1], s.options[2]];
+    let frames = [
+        encode_ledparam(&s.led),
+        Some(packet(op::SET_KBOPTION, &options)),
+        encode_debounce(s.debounce),
+        encode_sleep(s.sleep),
+        encode_layer(s.profile),
+        encode_hall_preset(s.hall_preset),
+    ];
+    SETTINGS.into_iter().zip(frames).collect()
+}
+
+/// A backed-up settings frame rebuilt through its encoder from its own bytes; equal to it only
+/// if it's exactly what `settings_frames` writes under that name (opcode, ranges, checksum).
+fn rebuild_setting(name: &str, r: &Report) -> Option<Report> {
+    match name {
+        "lighting" => encode_ledparam(&LedParam {
+            mode: r[1],
+            speed: r[2],
+            brightness: r[3],
+            flags: r[4],
+            rgb: [r[5], r[6], r[7]],
+        }),
+        "options" => Some(packet(op::SET_KBOPTION, &[0, r[2], r[3], r[4]])),
+        "debounce" => encode_debounce(r[2]),
+        "sleep" => {
+            encode_sleep([0, 1, 2, 3].map(|i| u16::from_le_bytes([r[8 + 2 * i], r[9 + 2 * i]])))
+        }
+        "preset" => encode_hall_preset(r[1]),
+        "layer" => encode_layer(r[1]),
+        _ => None,
+    }
+}
+
+fn to_hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn from_hex(s: &str) -> Option<Vec<u8>> {
+    s.len()
+        .is_multiple_of(2)
+        .then(|| {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+                .collect()
+        })
+        .flatten()
+}
+
+impl ResetBackup {
+    /// Writes the backup to `dir` durably: into a hidden `.<name>.partial` folder beside it,
+    /// every file and the folder synced, then renamed into place and the parent synced. A
+    /// failed save removes the partial folder, which `latest_reset_backup` never picks.
+    fn save(&self, dir: &std::path::Path) -> io::Result<()> {
+        let no_name = || io::Error::other("a backup folder needs a name and a parent");
+        let parent = dir.parent().ok_or_else(no_name)?;
+        let name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(no_name)?;
+        let partial = parent.join(format!(".{name}.partial"));
+        let _ = std::fs::remove_dir_all(&partial);
+        let moved = self
+            .write_parts(&partial)
+            .and_then(|()| std::fs::rename(&partial, dir));
+        if moved.is_err() {
+            let _ = std::fs::remove_dir_all(&partial);
+            return moved;
+        }
+        // not known to be on disk: gone again, so it can't stand as a backup
+        let synced = std::fs::File::open(parent).and_then(|f| f.sync_all());
+        if synced.is_err() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        synced
+    }
+
+    /// `save` for the reset, which goes ahead only once the backup has read back whole. The error
+    /// says so: the system's own ("No space left on device") would read as the keyboard's.
+    fn save_checked(&self, dir: &std::path::Path) -> io::Result<()> {
+        self.save(dir).map_err(|e| {
+            io::Error::other(format!(
+                "backing up to {} failed ({e}), so no reset was sent",
+                dir.display()
+            ))
+        })?;
+        match Self::load(dir) {
+            Ok(back) if back == *self => Ok(()),
+            // gone again, so it doesn't stand as an unrestored backup that blocks the next try
+            read => {
+                let _ = std::fs::remove_dir_all(dir);
+                let why = read.err().map_or("it differs".into(), |e| e.to_string());
+                Err(io::Error::other(format!(
+                    "the backup didn't read back whole ({why}), so no reset was sent"
+                )))
+            }
+        }
+    }
+
+    fn write_parts(&self, dir: &std::path::Path) -> io::Result<()> {
+        let flat = |m: &Keymap| m.as_flattened().to_vec();
+        let mut files = Vec::new();
+        for layer in Layer::ALL {
+            files.push((
+                format!("{}.bin", layer.id()),
+                flat(&self.layers[layer.index()]),
+            ));
+        }
+        for (i, m) in self.extra.iter().enumerate() {
+            files.push((format!("layer{}.bin", i + 5), flat(m)));
+        }
+        for (i, m) in self.macros.iter().enumerate() {
+            files.push((format!("macro-{:02}.bin", i + 1), m.clone()));
+        }
+        let mut lines: String = self
+            .settings
+            .iter()
+            .map(|(name, r)| format!("{name} {}\n", to_hex(r)))
+            .collect();
+        // the picture's line says whether it was backed up, so a lost picture.bin is noticed
+        lines += if self.picture.is_some() {
+            "picture yes\n"
+        } else {
+            "picture no\n"
+        };
+        files.push(("settings.txt".into(), lines.into_bytes()));
+        if let Some(p) = &self.picture {
+            files.push(("picture.bin".into(), p.concat()));
+        }
+        write_backup(dir, files)
+    }
+
+    /// Reads a backup back, refusing one with a missing, wrong-sized or extra part: every
+    /// keymap and macro, the six `SETTINGS` in order, and the picture its line names. Other
+    /// files (`restore-plan.txt`, the restored mark) are ignored.
+    fn load(dir: &std::path::Path) -> io::Result<Self> {
+        let bad = |what: &str| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {what} is missing or damaged", dir.display()),
+            )
+        };
+        let keymap = |name: &str| -> io::Result<Keymap> {
+            let b = std::fs::read(dir.join(name)).map_err(|_| bad(name))?;
+            let mut m = [[0; 4]; 128];
+            (b.len() == 512).then_some(()).ok_or_else(|| bad(name))?;
+            for (slot, code) in m.iter_mut().zip(b.chunks(4)) {
+                slot.copy_from_slice(code);
+            }
+            Ok(m)
+        };
+        let mut layers = [[[0; 4]; 128]; 6];
+        for layer in Layer::ALL {
+            layers[layer.index()] = keymap(&format!("{}.bin", layer.id()))?;
+        }
+        let extra = [
+            keymap("layer5.bin")?,
+            keymap("layer6.bin")?,
+            keymap("layer7.bin")?,
+        ];
+        let macros = (1..=MACRO_SLOTS)
+            .map(|n| {
+                let name = format!("macro-{n:02}.bin");
+                let b = std::fs::read(dir.join(&name)).map_err(|_| bad(&name))?;
+                (b.len() == MACRO_BYTES)
+                    .then_some(b)
+                    .ok_or_else(|| bad(&name))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let text =
+            std::fs::read_to_string(dir.join("settings.txt")).map_err(|_| bad("settings.txt"))?;
+        let mut lines = text.lines();
+        let settings = SETTINGS
+            .iter()
+            .map(|want| {
+                let (name, hex) = lines.next()?.split_once(' ')?;
+                let r: Report = from_hex(hex)?.try_into().ok()?;
+                // only the frame its own encoder builds goes out under that name
+                (name == *want && rebuild_setting(name, &r) == Some(r))
+                    .then(|| (name.to_string(), r))
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| bad("settings.txt"))?;
+        let has_picture = match (lines.next(), lines.next()) {
+            (Some("picture yes"), None) => true,
+            (Some("picture no"), None) => false,
+            _ => return Err(bad("settings.txt")),
+        };
+        let picture = match has_picture.then(|| std::fs::read(dir.join("picture.bin"))) {
+            None => None,
+            Some(Ok(b)) if b.len() == USERPIC_BYTES => {
+                let mut p = [[0; 3]; 128];
+                for (c, rgb) in p.iter_mut().zip(b.chunks(3)) {
+                    c.copy_from_slice(rgb);
+                }
+                Some(p)
+            }
+            Some(_) => return Err(bad("picture.bin")),
+        };
+        Ok(Self {
+            layers,
+            extra,
+            macros,
+            settings,
+            picture,
+        })
+    }
+}
+
+/// The newest reset backup under `root`, if any.
+fn latest_reset_backup(root: &std::path::Path) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .filter_map(|e| Some((reset_secs(&e.path())?, e.path())))
+        .max_by_key(|(secs, _)| *secs)
+        .map(|(_, path)| path)
+}
+
+/// The number a reset backup folder is named by (`RESET_DIR` and unix seconds).
+fn reset_secs(dir: &std::path::Path) -> Option<u64> {
+    dir.file_name()?
+        .to_str()?
+        .strip_prefix(RESET_DIR)?
+        .parse()
+        .ok()
+}
+
+/// When a reset's backup was made, for "Last backup": local time, else its folder's name.
+fn backup_time(secs: u64) -> String {
+    let at = libc::time_t::try_from(secs).ok();
+    match at.and_then(|s| local_time_at(s).ok()) {
+        Some((y, [mo, d, h, mi, _])) => format!("{y}-{mo:02}-{d:02} {h:02}:{mi:02}"),
+        None => format!("{RESET_DIR}{secs}"),
+    }
+}
+
+/// One write of a restore, each through the path that guards it.
+#[derive(Debug, Clone, PartialEq)]
+enum RestoreWrite {
+    Frame(String, Report),
+    Slot(Layer, u8, [u8; 4]),
+    Macro(u8, u16, Vec<Step>),
+    /// The stored picture's number and colours.
+    Picture(u8, Box<[[u8; 3]; 128]>),
+}
+
+/// What a restore writes to bring the board from `now` (and the keymaps and macros loaded
+/// since the reset) back to `backup`, and what it can't put back. Settings first, in
+/// `SETTINGS` order, then the keymaps, macros and picture. The switch preset goes only when
+/// the backup's layer is 0 (`layer_guard`), after the layer frame has put the board there.
+/// shortcut: the rows of mod-tap and DKS keys (layers 1..3, 5..7) aren't restored: the reset
+/// clears the key modes too (seen 2026-12-30), and rows without their mode do nothing. Restore
+/// both together if someone needs it.
+fn plan_restore(
+    backup: &ResetBackup,
+    now: &State,
+    stored: &Stored,
+) -> (Vec<RestoreWrite>, Vec<String>) {
+    let mut writes = Vec::new();
+    let mut skipped = Vec::new();
+    let current: Vec<_> = settings_frames(now);
+    let same = |name: &str, frame: &Report| {
+        current
+            .iter()
+            .any(|(n, f)| *n == name && *f == Some(*frame))
+    };
+    let layer = backup.settings.iter().find(|(n, _)| n == "layer");
+    let layer_moves = layer.is_some_and(|(n, f)| !same(n, f));
+    for (name, frame) in &backup.settings {
+        if name == "preset" {
+            if layer.is_none_or(|(_, f)| f[1] != 0) {
+                let was = HALL_PRESETS
+                    .get(usize::from(frame[1]))
+                    .unwrap_or(&"unknown");
+                skipped.push(format!(
+                    "switch preset (was {was}; it can only be set with Layer 1 active)"
+                ));
+                continue;
+            }
+            // after a layer change, the preset read now was another layer's
+            if same(name, frame) && !layer_moves {
+                continue;
+            }
+        } else if same(name, frame) {
+            continue;
+        }
+        writes.push(RestoreWrite::Frame(name.clone(), *frame));
+    }
+    for layer in [Layer::Base1, Layer::Base2, Layer::Fn] {
+        let Some(map) = stored.layers[layer.index()] else {
+            skipped.push(format!("{} (not loaded)", layer.label()));
+            continue;
+        };
+        for (slot, (want, got)) in backup.layers[layer.index()].iter().zip(map).enumerate() {
+            if *want != got {
+                writes.push(RestoreWrite::Slot(layer, slot as u8, *want));
+            }
+        }
+    }
+    let rows = Layer::AUX
+        .iter()
+        .any(|l| backup.layers[l.index()] != [[0; 4]; 128]);
+    if rows || backup.extra.iter().any(|m| *m != [[0; 4]; 128]) {
+        skipped.push("the extra actions of mod-tap and DKS keys".into());
+    }
+    // write_macro plays a macro at least once, so compare and plan what it sends
+    let once = |(repeat, steps): (u16, Vec<Step>)| (repeat.max(1), steps);
+    for (slot, blob) in backup.macros.iter().enumerate() {
+        if stored.macros[slot].as_ref() == Some(blob) {
+            continue;
+        }
+        let got = stored.macros[slot]
+            .as_deref()
+            .and_then(decode_macro_steps)
+            .map(once);
+        match decode_macro_steps(blob).map(once) {
+            None => skipped.push(format!("macro {}", slot + 1)),
+            want if want == got => {}
+            Some((repeat, steps)) => writes.push(RestoreWrite::Macro(slot as u8, repeat, steps)),
+        }
+    }
+    if let Some(p) = backup.picture {
+        let lighting = backup.settings.iter().find(|(n, _)| *n == "lighting");
+        let number = lighting.map_or(0, |(_, f)| f[4] >> 4);
+        writes.push(RestoreWrite::Picture(number, Box::new(p)));
+    }
+    (writes, skipped)
+}
+
+/// Opens `node`, or after a re-enumeration (a factory reset may cause one) the board's vendor
+/// node now on the same USB path. Any error searches: the old node may be gone, or now another
+/// device's that this user can't open.
+fn reopen(node: &hidraw::HidrawNode) -> io::Result<Hidraw> {
+    Hidraw::open(node).or_else(|e| {
+        let again = hidraw::find(VID, PID).into_iter().find(|n| {
+            n.phys == node.phys
+                && n.report_descriptor()
+                    .is_ok_and(|d| is_vendor_node(n.interface, &d))
+        });
+        Hidraw::open(&again.ok_or(e)?)
+    })
+}
+
 pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
     Ok(hidraw::find(VID, PID)
         .into_iter()
@@ -3093,7 +3867,7 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
         })
         .map(|node| {
             let id = format!("ajazz_ak820_max:{VID:04x}:{PID:04x}:{}", node.phys);
-            let open = Box::new(move || Hidraw::open(&node));
+            let open = Box::new(move || reopen(&node));
             Box::new(Ak820Max::new(id, open, SystemClock(Instant::now()))) as Box<dyn Device>
         })
         .collect())
@@ -3102,7 +3876,8 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
 fn fn_keeps_normal() -> io::Error {
     refusal(
         io::ErrorKind::Unsupported,
-        "Fn and Right Fn keep Normal or rapid trigger (a latched Fn would act as Fn combos)",
+        "Esc, Fn and any key set to Fn or Right Fn keep Normal or rapid trigger (a latched Fn \
+         would act as Fn combos)",
     )
 }
 
@@ -3122,8 +3897,8 @@ fn control_picture(control: &str) -> Option<(&str, u8)> {
         return Some((control, 0));
     };
     let number = n.parse::<u8>().ok()?.checked_sub(1)?;
-    let known =
-        ["keys", "keys_apply"].contains(&id) && usize::from(number) < direction_options(13).len();
+    let known = ["keys", "keys_apply", "keys_discard"].contains(&id)
+        && usize::from(number) < direction_options(13).len();
     known.then_some((id, number))
 }
 
@@ -3170,6 +3945,9 @@ pub fn key_slots<T: Transport, C: Clock>(
     Ok(out)
 }
 
+/// The keyboard's name until it has said that it's the AK820 MAX.
+const OTHER_MODEL: &str = "ROYUAN keyboard";
+
 /// One AK820 MAX. Generic over the transport and the clock, so tests drive `set()` and
 /// `controls()` against a simulated keyboard (the G733 driver does the same).
 struct Ak820Max<T: Transport, C: Clock> {
@@ -3181,12 +3959,19 @@ struct Ak820Max<T: Transport, C: Clock> {
     clock: C,
     /// The open link and the firmware revision it identified.
     link: Option<(Link<T, C>, String)>,
+    /// Why the keyboard isn't supported, when the last one that answered is another model.
+    other_model: Option<String>,
+    /// The last link's firmware revision, for a cached state shown after it dropped.
+    revision: String,
     state: Option<State>,
     host: Host,
     /// Pacing kept across links (see `Pacing`).
     pacing: Pacing,
     /// The picture was read back (or tried) on this link.
     picture_read: bool,
+    /// That failed: the next refresh tries again, but no step of loading the keymaps, and no
+    /// painted key.
+    picture_failed: bool,
     /// Keymaps and macros read so far on this link.
     stored: Stored,
     /// The macros as last given to the page, so a save can't replace one it never showed.
@@ -3199,8 +3984,11 @@ struct Ak820Max<T: Transport, C: Clock> {
     backed_up: Vec<String>,
     /// A `background` slice loaded something, ran to its end (no command cut it short), and
     /// nothing was written since: the next `controls()` serves the cached state, with no
-    /// transfer (#255).
+    /// transfer (#255). Also after a painted key, and after an animation ended, however it did,
+    /// so its outcome shows.
     cached: bool,
+    /// `state` and its picture were read over this link, with only painted keys since.
+    current: bool,
     /// Why the last `background` slice stopped with an error, until a slice loads again.
     load_error: Option<String>,
     /// Whether the first `controls()` (detection) has run; it skips the stored-picture read.
@@ -3208,33 +3996,77 @@ struct Ak820Max<T: Transport, C: Clock> {
     /// This board's section in `KEY_MODES`, and its marks (`load_marks`).
     modes_key: String,
     marks: Option<[Mark; 128]>,
+    /// Where backups go (`backup_root()`; a scratch folder in tests): each link's keymap and
+    /// macro backups, and a factory reset's folders.
+    reset_root: std::path::PathBuf,
+    /// No reopen before this, after a factory reset (the board is busy, may re-enumerate).
+    reset_until: Option<Duration>,
+    /// What the last restore did, for its readout.
+    restore_note: String,
+    /// What the last restore left out (`left_readout`).
+    restore_left: String,
+    /// The animation being uploaded (`background` sends it), and how the last one ended.
+    animation: Option<animation::Animation>,
+    animation_note: String,
+    /// An upload was cut off after the announce, and none has gone through since: the keyboard
+    /// holds an incomplete animation.
+    animation_cut: bool,
     /// Each key's last landed switch record, of this run or an earlier one (`load_values`).
     values: Vec<Option<HallKey>>,
+    /// The landed switch records no save has kept yet, by key layer (0x85) and slot.
+    unsaved_hall: BTreeMap<(u8, u8), HallKey>,
+}
+
+/// Waits out the silence after the last write, as the next start knows nothing of it: its first
+/// read, too soon, could stall the endpoint until a replug (#11).
+impl<T: Transport, C: Clock> Drop for Ak820Max<T, C> {
+    fn drop(&mut self) {
+        let pacing = self.link.as_ref().map_or(self.pacing, |(l, _)| l.pacing());
+        let left = pacing.quiet_until.saturating_sub(self.clock.now());
+        if !left.is_zero() {
+            self.clock.sleep(left);
+        }
+    }
 }
 
 impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     fn new(id: String, open: Box<dyn FnMut() -> io::Result<T> + Send>, clock: C) -> Self {
         Self {
             id,
-            name: "ROYUAN keyboard".into(),
+            name: OTHER_MODEL.into(),
+            other_model: None,
             open,
             clock,
             link: None,
+            revision: String::new(),
             state: None,
-            host: Host::default(),
+            host: Host {
+                hall2_last: load_values(KEY_MODES_ID, 4),
+                ..Host::default()
+            },
             pacing: Pacing::default(),
             picture_read: false,
+            picture_failed: false,
             stored: Stored::new(),
             shown_macros: Stored::new().macros,
             actions: Actions::default(),
             backup_dir: None,
             backed_up: Vec::new(),
             cached: false,
+            current: false,
             load_error: None,
             detected: false,
             modes_key: KEY_MODES_ID.into(),
             marks: load_marks(KEY_MODES_ID),
-            values: load_values(KEY_MODES_ID),
+            reset_root: backup_root(),
+            reset_until: None,
+            restore_note: String::new(),
+            restore_left: String::new(),
+            animation: None,
+            animation_note: String::new(),
+            animation_cut: false,
+            values: load_values(KEY_MODES_ID, 0),
+            unsaved_hall: BTreeMap::new(),
         }
     }
 
@@ -3257,6 +4089,53 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         }
     }
 
+    /// Why the values of a key known only by its mark can't be changed yet; `None` for every
+    /// other key.
+    fn known_by_mark(&self, slot: usize) -> Option<io::Error> {
+        let mark = self.marks.and_then(|m| m.get(slot).copied());
+        let Mark { mode, landed } = mark.filter(|m| m.mode != 0)?;
+        if self.host.hall_key(slot).is_some() {
+            return None;
+        }
+        let last = self.values.get(slot).copied().flatten();
+        let name = MODE_BYTES
+            .iter()
+            .position(|m| *m == mode)
+            .map_or("an advanced mode", |n| HALL_MODES[n]);
+        let key = key_name(slot);
+        let was = if landed {
+            format!("was set to {name} before")
+        } else {
+            format!("may be in {name}")
+        };
+        let last = last.unwrap_or(HALL_DEFAULT);
+        let (lost, then) = match mode {
+            MOD_TAP => (
+                "its hold time isn't",
+                format!(
+                    " (the hold time then starts from {} ms)",
+                    u32::from(last.mod_tap) * 10
+                ),
+            ),
+            DKS if last.dks_maps == [0; 4] => (
+                "its grid isn't",
+                " (the grid then starts from the starting grid)".into(),
+            ),
+            DKS => (
+                "its grid isn't",
+                " (the grid then starts from the one last set here)".into(),
+            ),
+            _ => ("its settings aren't", String::new()),
+        };
+        Some(refusal(
+            io::ErrorKind::Unsupported,
+            format!(
+                "{key} {was}, and {lost} known any more: pick its Key mode again \
+                 first{then}"
+            ),
+        ))
+    }
+
     /// Updates `hall_last`: the last landed records whose mode the marks confirm. Where they
     /// don't, a change failed halfway or another version changed the mode.
     fn recall_hall(&mut self) {
@@ -3275,24 +4154,31 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
 
     /// Keeps a switch record that landed, also for the next runs. The change itself is done, so
     /// a failed save is only told.
-    fn keep_hall(&mut self, slot: u8, key: HallKey) {
-        self.host.hall[usize::from(slot)] = Some(key);
-        self.values[usize::from(slot)] = Some(key);
-        let id = values_id(&self.modes_key);
+    fn keep_hall(&mut self, profile: u8, slot: u8, key: HallKey) {
+        let (now, kept) = match profile {
+            0 => (&mut self.host.hall, &mut self.values),
+            _ => (&mut self.host.hall2, &mut self.host.hall2_last),
+        };
+        now[usize::from(slot)] = Some(key);
+        kept[usize::from(slot)] = Some(key);
+        self.unsaved_hall.insert((profile, slot), key);
+        let id = values_id(&self.modes_key, profile);
         // read again, so what another board or a hand edit put there stays
         let saved = crate::config::try_load_in(KEY_MODES, &id).and_then(|old| {
             let mut new = old.clone();
-            // all of this run's, in case an earlier save failed
-            for (slot, key) in self.host.hall.iter().enumerate() {
-                new.extend(key.map(|k| (slot.to_string(), hall_text(&k))));
-            }
+            // with those an earlier save failed to keep
+            let unsaved = self.unsaved_hall.range((profile, 0)..=(profile, u8::MAX));
+            new.extend(unsaved.map(|((_, slot), k)| (slot.to_string(), hall_text(k))));
             match new == old {
                 true => Ok(()),
                 false => crate::config::save_in(KEY_MODES, &id, &new),
             }
         });
         match saved {
-            Ok(()) => crate::config::dismiss_unsaved(&id),
+            Ok(()) => {
+                self.unsaved_hall.retain(|(p, _), _| *p != profile);
+                crate::config::dismiss_unsaved(&id);
+            }
             Err(e) => crate::config::note_unsaved(
                 &id,
                 format!(
@@ -3300,6 +4186,28 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                      after a restart: {e}"
                 ),
             ),
+        }
+    }
+
+    /// After a factory reset: what `keep_hall` kept is gone from the keyboard, or unknown.
+    fn forget_hall(&mut self) {
+        self.values = vec![None; 128];
+        self.host.hall2_last = vec![None; 128];
+        self.unsaved_hall.clear();
+        for profile in [0, 4] {
+            let id = values_id(&self.modes_key, profile);
+            let cleared = crate::config::save_in(KEY_MODES, &id, &Default::default());
+            if let Err(e) = cleared {
+                // a section of its own, so `keep_hall`'s next save doesn't take the notice away
+                crate::config::note_unsaved(
+                    &format!("{id}/reset"),
+                    format!(
+                        "The keyboard was reset, but RGB GUI can't clear its old switch values \
+                         and would use them after a restart: {e}. Close the app and delete the \
+                         section [{id}] from {KEY_MODES}."
+                    ),
+                );
+            }
         }
     }
 
@@ -3328,16 +4236,364 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 (slot.to_string(), format!("{:02x}{tentative}", m.mode))
             })
             .collect();
-        crate::config::save_in(KEY_MODES, &self.modes_key, &saved)?;
+        // before the change's first write, so nothing was sent
+        crate::config::save_in(KEY_MODES, &self.modes_key, &saved).map_err(|e| {
+            let why = "the key's mode has to be saved on this PC before it is set, and that failed";
+            refusal(e.kind(), format!("{why}: {e}"))
+        })?;
         self.marks = Some(marks);
         Ok(())
     }
 
+    /// Whether every keymap layer and macro has been read on this link.
+    fn all_loaded(&self) -> bool {
+        self.stored.loaded() == (Layer::ALL.len(), usize::from(MACRO_SLOTS))
+    }
+
+    /// The keyboard's factory reset (#183), after a backup of everything it loses that this
+    /// driver can read; a backup that can't be read or written refuses it. From the SET on the
+    /// board may have reset, whatever the result, so every cache goes and the link stays shut
+    /// for `RESET_QUIET`. After a SET that went through, that time is waited out here, so the
+    /// read that follows finds the keyboard, and no error (#751). The key-mode marks go once the
+    /// SET went through: the reset cleared F10's toggle (2026-12-30), and every mode is a byte
+    /// of that same record. After a failed SET they stay: a wrong one only blocks Fn and refuses
+    /// non-mode changes on that key until its Key mode is picked again.
+    fn factory_reset(&mut self) -> io::Result<()> {
+        if let Some(dir) =
+            latest_reset_backup(&self.reset_root).filter(|d| !d.join(RESTORED).exists())
+        {
+            return Err(refusal(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "the last reset's backup ({}) hasn't been restored: restore it first, or \
+                     move that folder out of {} to reset anyway",
+                    dir.file_name().unwrap_or_default().to_string_lossy(),
+                    self.reset_root.display()
+                ),
+            ));
+        }
+        let loading = || {
+            refusal(
+                io::ErrorKind::Other,
+                "the keymaps and macros are still loading, and the backup needs them",
+            )
+        };
+        self.link()?; // a reopen empties the caches, so check what's loaded after it
+        if !self.all_loaded() {
+            return Err(loading());
+        }
+        let (link, _) = self.link.as_mut().expect("opened above");
+        let read = (|| -> io::Result<_> {
+            // what the page loaded may be hours old: another program's changes since then would be
+            // erased without a copy
+            let stored = load_all(link)?;
+            let state = read_state(link)?;
+            // the page never loaded these to compare with, so they're read twice
+            let extra = read_extra(link)?;
+            if read_extra(link)? != extra {
+                return Err(backup_unsure("the extra key layers"));
+            }
+            let picture = match state.led.mode {
+                13 => {
+                    let colors = read_picture(link)?;
+                    if read_picture(link)? != colors {
+                        return Err(backup_unsure("the picture"));
+                    }
+                    let colors = colors
+                        .try_into()
+                        .map_err(|_| io::Error::other("the per-key picture read back short"))?;
+                    // the pages don't say whose they are (#327)
+                    let now = decode_ledparam(&get(link, op::GET_LEDPARAM)?);
+                    if now.is_none_or(|l| l.mode != 13 || l.flags >> 4 != state.led.flags >> 4) {
+                        return Err(refusal(
+                            io::ErrorKind::Other,
+                            "the keyboard's picture changed during the backup, so no reset was \
+                             sent: try again",
+                        ));
+                    }
+                    Some(colors)
+                }
+                _ => None,
+            };
+            Ok((stored, state, extra, picture))
+        })();
+        let (stored, state, extra, picture) = read.map_err(|e| {
+            self.drop_link();
+            match e.raw_os_error() == Some(libc::ENODEV) || is_refusal(&e) {
+                true => e, // the worker knows an unplugged keyboard by it; a refusal says so itself
+                false => io::Error::new(e.kind(), format!("{e}, so no reset was sent")),
+            }
+        })?;
+        // raw pages don't say whose they are: another program's empty ones, read at the same time,
+        // would stand in the backup for what the reset erases (#1063)
+        let same = stored.layers == self.stored.layers
+            && stored
+                .macros
+                .iter()
+                .zip(&self.stored.macros)
+                .all(|m| match m {
+                    (Some(a), Some(b)) => same_macro(a, b),
+                    _ => false,
+                });
+        if !same {
+            self.stored = stored; // the page shows them, and the next try compares with them
+            return Err(backup_unsure("the keymap or a macro"));
+        }
+        let mut layers = [[[0; 4]; 128]; 6];
+        for layer in Layer::ALL {
+            layers[layer.index()] = stored.layers[layer.index()].ok_or_else(loading)?;
+        }
+        let macros = stored.macros.into_iter().collect::<Option<Vec<_>>>();
+        let settings = settings_frames(&state)
+            .into_iter()
+            .map(|(name, frame)| {
+                let frame = frame.ok_or_else(|| {
+                    refusal(
+                        io::ErrorKind::Unsupported,
+                        format!(
+                            "the {name} setting can't be backed up as read, so no reset was \
+                             sent: change it first"
+                        ),
+                    )
+                })?;
+                Ok((name.to_string(), frame))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let backup = ResetBackup {
+            layers,
+            extra,
+            macros: macros.ok_or_else(loading)?,
+            settings,
+            picture,
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        // a clock set back must not file it below the newest, which a restore picks
+        let newest = latest_reset_backup(&self.reset_root).and_then(|d| reset_secs(&d));
+        let secs = newest.map_or(now, |n| now.max(n + 1));
+        let dir = self.reset_root.join(format!("{RESET_DIR}{secs}"));
+        backup.save_checked(&dir)?;
+        let (link, _) = self.link()?;
+        let sent = link.factory_reset();
+        self.drop_link();
+        self.state = None;
+        self.stored = Stored::new();
+        // key colours painted but not applied stay, as over a replug
+        let edits = std::mem::take(&mut self.host.edits);
+        self.host = Host {
+            edits,
+            ..Host::default()
+        };
+        self.host.picture = self.host.edited(self.host.picture_number);
+        self.forget_hall();
+        // a failed save keeps them too, and `forget_hall` has told about the same file
+        if sent.is_ok()
+            && crate::config::save_in(KEY_MODES, &self.modes_key, &Default::default()).is_ok()
+        {
+            self.marks = Some([Mark::default(); 128]);
+        }
+        self.picture_read = false;
+        self.backup_dir = None;
+        self.backed_up.clear();
+        self.restore_note.clear();
+        self.restore_left.clear();
+        self.reset_until = Some(self.clock.now() + RESET_QUIET);
+        if sent.is_ok() {
+            self.clock.sleep(RESET_QUIET);
+        }
+        sent.map_err(|e| {
+            // not a bare system error at the end: the page would say to try again
+            let why = format!(
+                "{e}: the reset was sent, and the keyboard may have reset anyway. If it has, use \
+                 \"Restore from backup\""
+            );
+            io::Error::new(e.kind(), why)
+        })
+    }
+
+    /// Writes back what the newest reset backup has and the board now lacks (`plan_restore`),
+    /// each write through its own guarded path. A refused write, or a macro the board keeps
+    /// differently, is counted and named; any other error stops the restore.
+    /// shortcut: the whole restore is one command, so a large keymap difference holds the
+    /// worker (and every other device) for seconds per key; split it if that ever matters.
+    fn restore(&mut self) -> io::Result<()> {
+        self.restore_note.clear();
+        self.restore_left.clear();
+        let dir = latest_reset_backup(&self.reset_root).ok_or_else(|| {
+            refusal(
+                io::ErrorKind::Other,
+                "no factory-reset backup to restore from",
+            )
+        })?;
+        let backup = ResetBackup::load(&dir).map_err(|e| {
+            let why = "so nothing was restored. Put the file back, or move that folder elsewhere \
+                       to reset without it";
+            refusal(e.kind(), format!("{e}, {why}"))
+        })?;
+        self.link()?; // a reopen empties the caches, so check what's loaded after it
+        if !self.all_loaded() {
+            return Err(refusal(
+                io::ErrorKind::Other,
+                "the keymaps and macros are still loading",
+            ));
+        }
+        let (link, _) = self.link.as_mut().expect("opened above");
+        // what the page loaded may be hours old: what another program changed since would stay
+        // changed, unnamed. With no `left` in it, each layer is also saved before its first write.
+        let read = load_all(link).and_then(|stored| Ok((stored, read_state(link)?)));
+        let (stored, now) = read.inspect_err(|_| {
+            self.drop_link();
+            self.restore_note = "Stopped; changes restored: 0".into();
+        })?;
+        self.stored = stored;
+        let (writes, mut left) = plan_restore(&backup, &now, &self.stored);
+        let (mut done, mut refused) = (0, 0);
+        for write in writes {
+            let item = restore_item(&write);
+            match self.restore_write(write) {
+                Ok(written) => done += usize::from(written),
+                // a guard's refusal: counted and named, and the restore goes on
+                Err(e)
+                    if e.raw_os_error().is_none()
+                        && matches!(
+                            e.kind(),
+                            io::ErrorKind::Unsupported
+                                | io::ErrorKind::InvalidInput
+                                | io::ErrorKind::PermissionDenied
+                        ) =>
+                {
+                    refused += 1;
+                    left.push(item);
+                }
+                // written, but it reads back different: named, and the rest still goes
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                    refused += 1;
+                    left.push(format!("{item} (reads back different)"));
+                }
+                Err(e) => {
+                    if e.raw_os_error().is_some() {
+                        self.drop_link();
+                    }
+                    self.restore_note = format!("Stopped; changes restored: {done}");
+                    return Err(if done > 0 { after_write(e) } else { e });
+                }
+            }
+        }
+        self.restore_note = match (done, refused) {
+            (0, 0) if left.is_empty() => "Nothing differs from the backup".into(),
+            (done, 0) => format!("Changes restored: {done}"),
+            (done, refused) => format!("Changes restored: {done}, refused: {refused}"),
+        };
+        let list = dir.join(NOT_RESTORED);
+        let _ = if left.is_empty() {
+            std::fs::remove_file(list)
+        } else {
+            std::fs::write(list, left.join("\n") + "\n")
+        };
+        self.restore_left = left_readout(&left, &dir);
+        // ran to the end: a new reset may now back up over this one
+        std::fs::write(dir.join(RESTORED), b"").map_err(|e| {
+            io::Error::other(format!(
+                "the restore is done, but the mark that says so couldn't be written to {} ({e}), \
+                 so a new reset stays off",
+                dir.display()
+            ))
+        })
+    }
+
+    /// One write of a restore; `false` when the board already had it. What a key, a macro (#335)
+    /// or the picture replaces is backed up first.
+    fn restore_write(&mut self, write: RestoreWrite) -> io::Result<bool> {
+        match write {
+            RestoreWrite::Frame(name, frame) => {
+                if name == "preset" {
+                    // it lands on the layer the board is on now: read that, as set() does
+                    layer_guard(&self.fresh_layer()?, "switch presets")?;
+                }
+                let (link, _) = self.link()?;
+                link.write(&frame)?;
+                self.remember(&frame); // the cache follows every SET that lands (#234)
+            }
+            RestoreWrite::Slot(layer, slot, code) => self.write_slot(layer, slot, code, None)?,
+            RestoreWrite::Macro(slot, repeat, steps) => {
+                let loaded = self.stored.macros[usize::from(slot)].clone();
+                let now = self.read_macro_now(slot)?;
+                // an empty answer may be another program's, so what was loaded is saved too
+                for old in loaded.iter().chain([&now]).filter(|m| !macro_is_empty(m)) {
+                    self.backup_again(&format!("macro-{:02}", slot + 1), old)?;
+                }
+                let (link, _) = self.link.as_mut().expect("just read");
+                write_macro(link, &mut self.stored, slot, repeat, &steps)?;
+            }
+            RestoreWrite::Picture(number, colors) => {
+                // the pages carry no picture number (#327): the backup's lighting frame, before
+                // it, selected this one, so it's checked again before the first page and after
+                // the last
+                let (link, _) = self.link()?;
+                let stored = read_picture(link)?;
+                // read again before it's replaced: the answers name no picture (#1083)
+                let sure = stored[..] == colors[..] || same_keys(&stored, &read_picture(link)?);
+                if !self.picture_selected(number)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "the keyboard shows another picture",
+                    ));
+                }
+                if !sure {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "the picture read differently the second time",
+                    ));
+                }
+                if stored[..] == colors[..] {
+                    return Ok(false);
+                }
+                self.backup_again(&format!("picture-{}", number + 1), &stored.concat())?;
+                let (link, _) = self.link()?;
+                link.write_pages(&encode_userpic(&colors))?;
+                if !self.picture_selected(number)? {
+                    // no refusal: pages went out, so the restore stops and can be run again
+                    return Err(io::Error::other(format!(
+                        "the keyboard's picture changed during the upload, so {} and the one \
+                         shown now may have wrong colours: restore again",
+                        picture_name(number)
+                    )));
+                }
+                // the page shows what's on the board now, so Apply finds it as shown (#364), under
+                // the colours painted but not applied
+                self.host.picture_number = number;
+                self.show_picture(colors.to_vec());
+                self.picture_read = true;
+            }
+        }
+        Ok(true)
+    }
+
     fn link(&mut self) -> io::Result<&mut (Link<T, C>, String)> {
         if self.link.is_none() {
+            if self.reset_until.is_some_and(|t| self.clock.now() < t) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "the keyboard is resetting",
+                ));
+            }
+            self.reset_until = None;
+            self.other_model = None;
             let mut link = Link::resume((self.open)()?, self.clock.clone(), self.pacing);
-            let revision = identify(&mut link)?;
+            let revision = identify(&mut link).inspect_err(|e| {
+                if e.kind() == io::ErrorKind::Unsupported {
+                    self.other_model = Some(e.to_string());
+                    self.name = OTHER_MODEL.into();
+                }
+            })?;
             self.name = "AJAZZ AK820 MAX".into();
+            if revision == FN_FACTORY_REVISION {
+                for (slot, code) in FN_FACTORY {
+                    self.actions.decode(code, Layer::Fn, slot);
+                }
+            }
+            self.revision = revision.clone();
             self.link = Some((link, revision));
             self.picture_read = false;
             // the board may have changed while the link was down (another tool, a replug)
@@ -3400,6 +4656,23 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         Ok(state.clone())
     }
 
+    /// `fresh_switches`, refused if the board isn't on `profile`, the key layer the control's id
+    /// stands for. Never compared with the last read: that follows the board.
+    fn fresh_switches_on(&mut self, profile: u8) -> io::Result<State> {
+        let state = self.fresh_switches()?;
+        if state.profile != profile {
+            return Err(refusal(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "the keyboard is on key layer {}, so a value for layer {} wasn't set",
+                    if state.profile == 0 { 1 } else { 2 },
+                    if profile == 0 { 1 } else { 2 }
+                ),
+            ));
+        }
+        Ok(state)
+    }
+
     /// Keeps the cached state in step with a lighting or options SET that landed, so the next
     /// change builds on it: a scene sends its changes with no read between (#234).
     fn remember(&mut self, r: &Report) {
@@ -3453,13 +4726,24 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         self.host.picture = self.host.edited(self.host.picture_number);
         fill_unknown(&mut self.host.picture, &stored);
         self.host.picture_stored = Some(stored);
+        self.picture_failed = false;
     }
 
     /// Closes the link after an error, keeping its pacing for the next one.
     fn drop_link(&mut self) {
         self.cached = false;
+        self.current = false;
         if let Some((link, _)) = self.link.take() {
             self.pacing = link.pacing();
+        }
+    }
+
+    /// After `KEY_MODES` couldn't be read: a fixed or restored file counts without a restart.
+    fn reload_marks(&mut self) {
+        if self.marks.is_none() {
+            self.marks = load_marks(&self.modes_key);
+            self.values = load_values(&self.modes_key, 0);
+            self.host.hall2_last = load_values(&self.modes_key, 4);
         }
     }
 
@@ -3467,20 +4751,51 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     fn assemble(&mut self, revision: &str, state: &State) -> Vec<Control> {
         self.host.upload_ready = self.upload_ready();
         self.host.layers_same = layers_same(&self.stored);
+        // a missing file may be one that is just being replaced: only a change takes it as empty
+        if crate::config::file_path(KEY_MODES).is_ok_and(|p| p.exists()) {
+            self.reload_marks();
+        }
         self.recall_hall();
         let mut controls = controls_for(revision, state, &self.host);
-        controls.extend(keymap_controls(&self.stored, &mut self.actions));
-        self.shown_macros.clone_from(&self.stored.macros);
-        if let Some(why) = &self.load_error {
-            let stopped = format!("stopped: {why}; tries again after the next command");
-            for c in controls.iter_mut() {
-                if c.id == "keymap_state" {
-                    c.kind = Kind::Readout(format!("Loading {stopped}"));
-                } else if c.unavailable.as_deref() == Some(LOADING) {
-                    c.unavailable = Some(format!("loading {stopped}"));
+        if self.marks.is_none()
+            && let Some(note) = controls.iter_mut().find(|c| c.id == "hall_note")
+        {
+            note.kind = Kind::Readout(format!("Unknown: fix {KEY_MODES} or restore its .bak"));
+        }
+        // a mode known only by its mark, as 1.1.0 and 1.2.0 left it: the key's other values stay
+        // unknown (#1122)
+        let modes = controls.iter_mut().find(|c| c.id == "hall_mode");
+        if let Some(Kind::PerKeyValue { values, .. }) = modes.map(|c| &mut c.kind) {
+            for (slot, shown) in (0..).zip(values).filter(|(_, v)| v.is_nan()) {
+                let mode = self.known_mode(slot).filter(|m| *m != 0);
+                if let Some(i) = MODE_BYTES.iter().position(|m| Some(*m) == mode) {
+                    *shown = i as f32;
                 }
             }
         }
+        controls.extend(keymap_controls(&self.stored, &mut self.actions));
+        self.shown_macros.clone_from(&self.stored.macros);
+        if let Some(why) = self.load_error.as_ref().filter(|_| !self.all_loaded()) {
+            // the refresh every 30 s starts it again
+            let again = "RGB GUI tries again within 30 seconds";
+            for c in controls.iter_mut() {
+                if c.id == "keymap_state" {
+                    c.kind = Kind::Readout(format!("Loading stopped: {why}. {again}"));
+                } else if c.unavailable.as_deref() == Some(LOADING) {
+                    c.unavailable = Some(format!("loading stopped; {again}"));
+                }
+            }
+        }
+        // the cached path serves these too
+        let loaded = self.stored.loaded() == (Layer::ALL.len(), usize::from(MACRO_SLOTS));
+        let latest = latest_reset_backup(&self.reset_root);
+        controls.extend(reset_controls(
+            loaded,
+            latest.as_deref(),
+            &self.restore_note,
+            &self.restore_left,
+        ));
+        self.animation_control(&mut controls);
         controls
     }
 
@@ -3510,12 +4825,8 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         Ok(map)
     }
 
-    /// A macro slot as the board holds it now, for the write that follows. Refused, and loaded
-    /// for the page, if a save would replace something else than the page showed (#335): another
-    /// program may have changed it, or the link was reopened since. `None` if the slot already
-    /// holds `new`.
-    fn macro_to_replace(&mut self, slot: u8, new: &[u8]) -> io::Result<Option<Vec<u8>>> {
-        let i = usize::from(slot);
+    /// A macro slot as the board holds it now, whatever was loaded before.
+    fn read_macro_now(&mut self, slot: u8) -> io::Result<Vec<u8>> {
         let (link, _) = self.link()?;
         let read = read_macro(link, slot, &|| false).inspect_err(|e| {
             if e.raw_os_error().is_some() {
@@ -3523,12 +4834,36 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             }
         });
         let now = read?.expect("never stopped");
-        self.stored.macros[i] = Some(now.clone());
-        let why = match &self.shown_macros[i] {
+        self.stored.macros[usize::from(slot)] = Some(now.clone());
+        Ok(now)
+    }
+
+    /// A macro slot as the board holds it now, for the write that follows. Refused, and loaded
+    /// for the page, if a save would replace something else than the page showed (#335): another
+    /// program may have changed it, or the link was reopened since. `None` if the slot already
+    /// holds `new`.
+    fn macro_to_replace(&mut self, slot: u8, new: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        let at = usize::from(slot);
+        let mut now = self.read_macro_now(slot)?;
+        if macro_is_empty(&now) {
+            // it may be another program's answer about an empty slot: read once more, with the
+            // macro shown loaded in case that fails (#1098)
+            self.stored.macros[at].clone_from(&self.shown_macros[at]);
+            now = self.read_macro_now(slot)?;
+        }
+        let why = match &self.shown_macros[at] {
             _ if same_macro(new, &now) => return Ok(None),
-            _ if macro_is_empty(&now) => return Ok(Some(now)), // nothing to lose
             Some(shown) if same_macro(shown, &now) => return Ok(Some(now)),
-            Some(_) => "has changed on the keyboard",
+            Some(shown) => {
+                // an empty answer may be another program's, and the next save replaces the slot
+                // unseen: what the page showed is saved now, or stays loaded (#1083)
+                if macro_is_empty(&now) {
+                    let shown = shown.clone();
+                    self.backup_again(&format!("macro-{:02}", slot + 1), &shown)
+                        .inspect_err(|_| self.stored.macros[at] = Some(shown.clone()))?;
+                }
+                "has changed on the keyboard"
+            }
             None => "wasn't loaded yet",
         };
         Err(refusal(
@@ -3607,9 +4942,9 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         Ok(needed)
     }
 
-    /// Writes one keymap slot unless it already holds `code`: the layer is backed up first unless
-    /// it is as our last write on this link left it, and the write is verified by
-    /// `write_key_slot`.
+    /// Writes one keymap slot unless it already holds `code`: Fn onto a layer-1 key that may
+    /// latch is refused, the layer is backed up first unless it is as our last write on this link
+    /// left it, and the write is verified by `write_key_slot_then`.
     /// `forget`: a key whose Hall values become unknown just before the SET goes out.
     fn write_slot(
         &mut self,
@@ -3618,6 +4953,20 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         code: [u8; 4],
         forget: Option<u8>,
     ) -> io::Result<()> {
+        // here, so every path that makes a layer-1 key Fn (a restore too) has the check
+        if layer == Layer::Base1 && fn_action(code) && self.marks.is_none() {
+            return Err(unreadable_marks(&self.modes_key));
+        }
+        if layer == Layer::Base1 && fn_action(code) && self.maybe_advanced(slot) {
+            return Err(refusal(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "{} may be in a toggle, mod-tap or DKS mode: set its Key mode to Normal \
+                     before making it Fn (a latched Fn would act as Fn combos)",
+                    key_name(slot.into())
+                ),
+            ));
+        }
         let map = self.load_layer(layer)?;
         if map[usize::from(slot)] == code {
             // already so, if the keyboard agrees
@@ -3671,7 +5020,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 let secs = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs());
-                backup_root().join(format!("ak820max-{secs}"))
+                self.reset_root.join(format!("ak820max-{secs}"))
             }
         };
         let file = format!("{name}.bin");
@@ -3732,7 +5081,7 @@ fn scene_plan(scene: &Scene) -> ScenePlan {
         ),
         Scene::TwoColour(a, _) => (
             vec![effect("Breathing"), set("colour", Value::Color(a))],
-            Some("breathes in the first colour; the keyboard has no two-colour effect"),
+            Some("it breathes in the first colour; the keyboard has no two-colour effect"),
         ),
     };
     let changes: Vec<_> = std::iter::once(backlight).chain(rest).collect();
@@ -3750,6 +5099,12 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
         true
     }
     fn scene(&self, scene: &Scene) -> ScenePlan {
+        if self.animation.is_some() {
+            return ScenePlan::unsupported(animation::BUSY);
+        }
+        if self.other_model.is_some() {
+            return ScenePlan::unsupported("this keyboard isn't supported");
+        }
         scene_plan(scene)
     }
     fn unsaved(&self) -> Option<String> {
@@ -3766,19 +5121,30 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
         DeviceKind::Keyboard
     }
     fn gone(&self) -> bool {
+        // where another model was, the AK820 MAX may be by now: a scene reads first, too (#757)
         let link = self.link.as_ref();
-        link.is_some_and(|(link, _)| link.transport.gone())
+        self.other_model.is_some() || link.is_some_and(|(link, _)| link.transport.gone())
     }
 
     fn controls(&mut self) -> io::Result<Vec<Control>> {
-        // right after a slice that only loaded keymaps or macros, the state read before holds
-        if std::mem::take(&mut self.cached)
-            && let (Some(state), Some((_, revision))) = (self.state.clone(), &self.link)
+        // right after a slice that only loaded keymaps or macros, the state read before holds;
+        // and no read goes between an animation's pages
+        if (std::mem::take(&mut self.cached) || self.animation.is_some())
+            && let Some(state) = self.state.clone()
         {
-            let revision = revision.clone();
+            let revision = self.revision.clone();
             return Ok(self.assemble(&revision, &state));
         }
         let detection = !std::mem::replace(&mut self.detected, true);
+        if let Err(e) = self.link() {
+            // not a fault, and nothing to do about it
+            let why = self.other_model.clone().ok_or(e)?;
+            return Ok(vec![Control::new(
+                "other_model",
+                "This keyboard",
+                Kind::Readout(why),
+            )]);
+        }
         let (link, revision) = self.link()?;
         let revision = revision.clone();
         let state = read_state(link).inspect_err(|_| self.drop_link())?;
@@ -3794,8 +5160,8 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
             self.picture_read = false;
         }
         // in picture mode 0x8C reads the stored picture back (seen on this board); once per
-        // link, and only into slots the user hasn't set, so unsaved edits survive
-        if state.led.mode == 13 && !self.picture_read && !detection {
+        // link if it works, and only into slots the user hasn't set, so unsaved edits survive
+        if state.led.mode == 13 && (!self.picture_read || self.picture_failed) && !detection {
             self.picture_read = true;
             let (link, _) = self.link()?;
             if let Ok(stored) = read_picture(link) {
@@ -3807,18 +5173,27 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 if self.picture_read {
                     self.show_picture(stored);
                 }
+            } else {
+                self.picture_failed = true;
             }
         }
         // keymaps and macros load in idle time (`background`), never here
         let controls = self.assemble(&revision, &state);
+        let picture = state.led.mode == 13;
         self.state = Some(state);
+        self.current = !picture || self.picture_read;
         Ok(controls)
     }
 
     /// Loads keymaps and macros in idle time (#239), one layer or macro at a time: at least one
     /// a call, then none started once `budget` is used. `stop()` is checked before every
     /// transfer, and a unit it cuts short is dropped. A closed link waits for the next command.
+    /// An animation being uploaded goes first.
     fn background(&mut self, budget: Duration, stop: &dyn Fn() -> bool) -> io::Result<bool> {
+        if self.animation.is_some() {
+            self.animation_slice(budget, stop);
+            return Ok(true);
+        }
         let Some((link, _)) = self.link.as_mut() else {
             return Ok(false);
         };
@@ -3843,20 +5218,31 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
             self.load_error = None;
         }
         // a command that cut the slice may be a refresh: it reads the board
-        self.cached = loaded && !stop();
+        // the first read left the stored picture out: the one after the first slice fetches it
+        let picture = self.state.as_ref().is_some_and(|s| s.led.mode == 13) && !self.picture_read;
+        self.cached = loaded && !stop() && !picture;
         Ok(loaded)
     }
 
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
-        self.cached = false; // the read-back after a write reads the board
-        if self.marks.is_none() {
-            // a fixed or restored file counts without a restart
-            self.marks = load_marks(&self.modes_key);
-            self.values = load_values(&self.modes_key);
+        // or it broke off with this command already waiting: how it ended isn't shown yet, and a
+        // read that fails now would leave the page with a running upload
+        if self.animation.is_some() || self.cached && self.link.is_none() {
+            return self.set_during_animation(control, value);
         }
+        self.cached = false; // the read-back after a write reads the board
+        let current = std::mem::take(&mut self.current);
+        self.reload_marks();
         self.recall_hall();
         if self.state.is_none() {
-            return Err(io::Error::other("state not read yet"));
+            // after a factory reset; while the board is still busy, the read says so
+            self.controls().map_err(|e| match control {
+                "screen_picture" => refusal(e.kind(), e.to_string()), // see its arm
+                _ => e,
+            })?;
+            if let Some(why) = &self.other_model {
+                return Err(refusal(io::ErrorKind::Unsupported, why.as_str()));
+            }
         }
         let invalid = || {
             refusal(
@@ -3877,11 +5263,34 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 if picture == self.host.picture_number {
                     self.host.picture[*i] = Some(*c);
                 }
+                // nothing was sent for it
+                (self.cached, self.current) = (current, current);
+                Ok(())
+            }
+            ("keys_discard", Value::Trigger) => {
+                self.host.edits.remove(&picture);
+                if picture == self.host.picture_number {
+                    match self.host.picture_stored.take() {
+                        Some(stored) => {
+                            self.show_picture(stored);
+                            (self.cached, self.current) = (current, current); // nothing was sent
+                        }
+                        // the read after this fetches them, if the effect lets it
+                        None => {
+                            self.host.picture = self.host.edited(picture);
+                            self.picture_read = false;
+                        }
+                    }
+                }
                 Ok(())
             }
             ("keys_apply", Value::Trigger) => {
                 if !self.upload_ready() {
-                    return Err(refusal(io::ErrorKind::WouldBlock, "one upload per 10 s"));
+                    // a double-click: the first press has applied them all (#1121)
+                    if !self.host.edits.contains_key(&picture) && self.picture_selected(picture)? {
+                        return Ok(());
+                    }
+                    return Err(refusal(io::ErrorKind::WouldBlock, TOO_SOON));
                 }
                 // the pages carry no picture number: they land on the selected one, so it's read
                 // before the first write, right before the first page and after the last
@@ -3904,8 +5313,29 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 // the keys the user didn't set keep the colour they have now
                 let (link, _) = self.link()?;
                 let stored = read_picture(link).inspect_err(|_| self.drop_link())?;
+                // read again if it isn't what the page shows: the answers name no picture, so they
+                // can be another program's (#1083)
+                let known = self.host.picture_stored.as_ref();
+                let mut sure = known.is_some_and(|k| same_keys(k, &stored));
+                if !sure {
+                    let (link, _) = self.link()?;
+                    let again = read_picture(link).inspect_err(|_| self.drop_link())?;
+                    sure = same_keys(&stored, &again);
+                }
                 if !self.picture_selected(picture)? {
                     return Err(no(picture_changed(picture)));
+                }
+                if !sure {
+                    self.picture_read = false;
+                    return Err(no(refusal(
+                        io::ErrorKind::Other,
+                        format!(
+                            "{} read differently the second time, so your key colours weren't \
+                             uploaded: close other programs that use the keyboard, then apply them \
+                             again",
+                            picture_name(picture)
+                        ),
+                    )));
                 }
                 let shown = self.host.picture_stored.take();
                 self.show_picture(stored.clone());
@@ -3950,12 +5380,26 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 let slot = u8::try_from(*slot).ok().ok_or_else(invalid)?;
                 let (start, pages) = encode_still(slot, pixels).ok_or_else(invalid)?;
                 if !self.upload_ready() {
-                    return Err(refusal(io::ErrorKind::WouldBlock, "one upload per 10 s"));
+                    return Err(refusal(io::ErrorKind::WouldBlock, TOO_SOON));
                 }
-                let (link, _) = self.link()?;
+                // refusals, so the page doesn't call the stored picture incomplete
+                let unsent = |e: io::Error| refusal(e.kind(), e.to_string());
+                let (link, _) = self.link().map_err(unsent)?;
+                if link.transport.gone() {
+                    return Err(refusal(
+                        io::ErrorKind::NotConnected,
+                        "the keyboard was disconnected, so nothing was sent: try again",
+                    ));
+                }
                 link.upload_screen(&start, &pages)
                     .inspect_err(|_| self.drop_link())
             }
+            ("factory_reset", Value::Trigger) => self.factory_reset(),
+            ("factory_restore", Value::Trigger) => self.restore(),
+            (animation::ID, Value::Animation(frames, delay)) => {
+                self.start_animation(frames, *delay)
+            }
+            (animation::ID, Value::Trigger) => Ok(()), // a cancel that came after the last page
             ("screen_clock", Value::Trigger) => {
                 let (year, rest) = local_time()?;
                 let report = encode_clock(year, rest).ok_or_else(invalid)?;
@@ -3969,7 +5413,16 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 let state = self.fresh_switches()?;
                 layer_guard(&state, "switch settings")?;
                 let dks = self.host.hall_key(slot.into()).filter(|k| k.mode == DKS);
-                let (true, Some(key)) = (state.hall_preset == CUSTOM_PRESET, dks) else {
+                let custom = state.hall_preset == CUSTOM_PRESET;
+                let (true, Some(key)) = (custom, dks) else {
+                    // the page may show DKS for it already (#1168)
+                    let marked = self.marks.is_some_and(|m| m[usize::from(slot)].mode == DKS);
+                    if custom
+                        && marked
+                        && let Some(why) = self.known_by_mark(slot.into())
+                    {
+                        return Err(why);
+                    }
                     return Err(refusal(
                         io::ErrorKind::Unsupported,
                         "set the key's mode to DKS (in the Custom preset) first",
@@ -3983,7 +5436,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 self.host.hall[usize::from(slot)] = None;
                 let (link, _) = self.link()?;
                 link.write(&report).inspect_err(|_| self.drop_link())?;
-                self.keep_hall(slot, key);
+                self.keep_hall(0, slot, key);
                 Ok(())
             }
             ("hall_preset", Value::Index(_)) => {
@@ -3992,56 +5445,45 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 let (link, _) = self.link()?;
                 link.write(&report).inspect_err(|_| self.drop_link())
             }
+            (c, Value::KeyValue(slot, v)) if c.starts_with("hall2_") => {
+                // key layer 2 (#285): no key modes, so no marks and no action rows
+                // shortcut: a mode or rows another tool set there are invisible; a record turns
+                // the mode off and leaves the rows
+                let c = c.replacen("hall2_", "hall_", 1);
+                let hall = self.host.hall_on(4);
+                if self.marks.is_none() && hall.get(*slot).is_some_and(|k| k.is_none()) {
+                    // the record would send defaults for the key's other values
+                    let why = read_marks(&self.modes_key).err().unwrap_or_default();
+                    return Err(refusal(
+                        io::ErrorKind::Unsupported,
+                        format!(
+                            "the key's other switch values aren't known, because the file with \
+                             them can't be read ({why}): fix it or restore {KEY_MODES}.bak"
+                        ),
+                    ));
+                }
+                let state = self.fresh_switches_on(4)?;
+                let (slot, key, report) = encode_hall_change(&state, &hall, &c, *slot, *v)?;
+                self.host.hall2[usize::from(slot)] = None; // unknown until the write has landed
+                let (link, _) = self.link()?;
+                link.write(&report).inspect_err(|_| self.drop_link())?;
+                self.keep_hall(4, slot, key);
+                Ok(())
+            }
             (c, Value::KeyValue(slot, v)) if c.starts_with("hall_") => {
                 // a key known only by its mark keeps that mode only through Key mode: a record
                 // built here would send defaults for its hold time or grid, unknown since then
-                let marked = self.marks.and_then(|m| m.get(*slot).copied());
                 let last = self.values.get(*slot).copied().flatten();
                 let unknown = self.host.hall_key(*slot).is_none();
                 if c != "hall_mode" && unknown && self.marks.is_none() {
                     return Err(unreadable_marks(&self.modes_key));
                 }
-                if let Some(Mark { mode, landed }) = marked.filter(|m| m.mode != 0 && unknown)
-                    && c != "hall_mode"
+                if c != "hall_mode"
+                    && let Some(why) = self.known_by_mark(*slot)
                 {
-                    let name = MODE_BYTES
-                        .iter()
-                        .position(|m| *m == mode)
-                        .map_or("an advanced mode", |n| HALL_MODES[n]);
-                    let key = key_name(*slot);
-                    let was = if landed {
-                        format!("was set to {name} before")
-                    } else {
-                        format!("may be in {name}")
-                    };
-                    let last = last.unwrap_or(HALL_DEFAULT);
-                    let (lost, then) = match mode {
-                        MOD_TAP => (
-                            "its hold time isn't",
-                            format!(
-                                " (the hold time then starts from {} ms)",
-                                u32::from(last.mod_tap) * 10
-                            ),
-                        ),
-                        DKS if last.dks_maps == [0; 4] => (
-                            "its grid isn't",
-                            " (the grid then starts from the starting grid)".into(),
-                        ),
-                        DKS => (
-                            "its grid isn't",
-                            " (the grid then starts from the one last set here)".into(),
-                        ),
-                        _ => ("its settings aren't", String::new()),
-                    };
-                    return Err(refusal(
-                        io::ErrorKind::Unsupported,
-                        format!(
-                            "{key} {was}, and {lost} known any more: pick its Key mode again \
-                             first{then}"
-                        ),
-                    ));
+                    return Err(why);
                 }
-                let state = self.fresh_switches()?;
+                let state = self.fresh_switches_on(0)?;
                 // built on what the key had last. A mode the marks don't confirm isn't sent
                 // again: a key without a mark counts as Normal
                 let mut hall = self.host.hall.clone();
@@ -4102,7 +5544,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 self.host.hall[usize::from(slot)] = None;
                 let (link, _) = self.link()?;
                 link.write(&report).inspect_err(|_| self.drop_link())?;
-                self.keep_hall(slot, key); // the board switches to custom (3)
+                self.keep_hall(0, slot, key); // the board switches to custom (3)
                 // the record landed: the mark says so, or goes for Normal and rapid trigger. A
                 // failed save leaves the mark as it was: tentative after entering or leaving an
                 // advanced mode, which blocks Fn and, after a restart, a tap, a DKS row or a
@@ -4122,15 +5564,9 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 let layer = Layer::from_id(id).expect("matched");
                 let slot = keymap_keys().get(*i).ok_or_else(invalid)?.1;
                 let code = self.actions.encode(action, layer, slot)?;
-                if layer == Layer::Base1 && fn_action(code) && self.marks.is_none() {
-                    return Err(unreadable_marks(&self.modes_key));
-                }
-                if layer == Layer::Base1 && fn_action(code) && self.maybe_advanced(slot) {
-                    return Err(refusal(
-                        io::ErrorKind::Unsupported,
-                        "this key may be in a toggle, mod-tap or DKS mode: set its Key mode to \
-                         Normal before making it Fn (a latched Fn would act as Fn combos)",
-                    ));
+                // before the mode: no mode lets these keys take one
+                if layer.aux() && code != [0; 4] && layer.write(slot, code).is_none() {
+                    return Err(layer.refusal());
                 }
                 let mode = self.known_mode(slot);
                 let uses = match layer {
@@ -4141,11 +5577,15 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 if code != [0; 4] && !uses {
                     return Err(refusal(
                         io::ErrorKind::Unsupported,
-                        if layer == Layer::Tap1 {
-                            "this action needs the key in Mod-tap or DKS mode (set with this app)"
-                        } else {
-                            "this action needs the key in DKS mode (set with this app)"
-                        },
+                        format!(
+                            "{} needs the {} key mode for this action (set with this app)",
+                            key_name(slot.into()),
+                            if layer == Layer::Tap1 {
+                                "Mod-tap or DKS"
+                            } else {
+                                "DKS"
+                            }
+                        ),
                     ));
                 }
                 self.write_slot(layer, slot, code, None)
@@ -4217,11 +5657,11 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
 
 #[cfg(test)]
 mod tests {
+    mod animation;
     mod macros;
     mod pictures;
 
     use super::*;
-    use crate::model::is_refusal;
 
     fn hex(s: &str) -> Report {
         let mut r = [0u8; REPORT_LEN];
@@ -4367,12 +5807,22 @@ mod tests {
     thread_local! {
         /// An opcode whose SETs fail after going out, as an unplugged cable would.
         static FAIL_SET: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+        /// The cable is out: every SET fails with this system error.
+        static GONE: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+        /// The fake clock's `asleep`.
+        static ASLEEP: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
     }
 
     impl Transport for Fake {
+        fn gone(&self) -> bool {
+            GONE.get().is_some()
+        }
         fn set(&mut self, report: &Report) -> io::Result<()> {
             self.log.push((self.now.get(), 'S', report[0]));
             self.frames.push(*report);
+            if let Some(error) = GONE.get() {
+                return Err(io::Error::from_raw_os_error(error));
+            }
             if FAIL_SET.with(|f| f.get()) == Some(report[0]) {
                 return Err(io::Error::from_raw_os_error(libc::EIO));
             }
@@ -4426,6 +5876,19 @@ mod tests {
         fn sleep(&mut self, d: Duration) {
             self.0.set(self.0.get() + d)
         }
+        fn asleep(&self) -> Duration {
+            ASLEEP.with(|a| a.get())
+        }
+    }
+
+    fn write_key_slot<T: Transport, C: Clock>(
+        link: &mut Link<T, C>,
+        stored: &mut Stored,
+        layer: Layer,
+        slot: u8,
+        code: [u8; 4],
+    ) -> io::Result<()> {
+        write_key_slot_then(link, stored, layer, slot, code, || {})
     }
 
     fn link(replies: &[&str]) -> Link<Fake, FakeClock> {
@@ -4451,7 +5914,7 @@ mod tests {
 
     // Replies captured from the board on 2026-12-21.
     const IDENTIFY: [&str; 2] = ["8f9e060000000070", "801301000000007f"];
-    const PASS: [&str; 10] = [
+    const PASS: [&str; 12] = [
         "8701020402b4b4b4",
         "8600000000000079",
         // all off is equal to the request, so it's asked again after another read
@@ -4462,6 +5925,9 @@ mod tests {
         "9701000000000068",
         "9d00000000000000",
         "840001000000007b",
+        "850000000000007a",
+        // key layer 1 is equal to the request, too
+        "801301000000007f",
         "850000000000007a",
     ];
 
@@ -4785,7 +6251,7 @@ mod tests {
         assert_eq!(
             sent(&l),
             [
-                0x8F, 0x80, 0x87, 0x86, 0x80, 0x86, 0x91, 0x92, 0x97, 0x9D, 0x84, 0x85
+                0x8F, 0x80, 0x87, 0x86, 0x80, 0x86, 0x91, 0x92, 0x97, 0x9D, 0x84, 0x85, 0x80, 0x85
             ],
             "reads only"
         );
@@ -4803,6 +6269,69 @@ mod tests {
         let mut replies = PASS.to_vec();
         replies[1] = PASS[0]; // 0x86 answered with the previous reply
         assert!(read_state(&mut link(&replies)).is_err());
+    }
+
+    /// #634: it isn't a fault, nothing is sent to it, and it's asked again each time, as the
+    /// keyboard on this port may be another one by then.
+    #[test]
+    fn another_model_is_no_broken_keyboard() {
+        let mut dev = sim_reopening(vec![Some(PASS.to_vec())]);
+        let mut others = 3;
+        let mut ak820 = std::mem::replace(&mut dev.open, Box::new(|| unreachable!()));
+        dev.open = Box::new(move || {
+            if others == 0 {
+                return ak820();
+            }
+            others -= 1;
+            Ok(link(&["8f9f060000000070"]).transport) // id 1695
+        });
+        dev.state = None;
+        let c = dev.controls().unwrap();
+        let [Kind::Readout(text)] = &c.iter().map(|c| c.kind.clone()).collect::<Vec<_>>()[..]
+        else {
+            panic!("{c:?}")
+        };
+        assert!(
+            text.contains("isn't supported") && text.contains("1695"),
+            "{text}"
+        );
+        assert!(dev.scene(&Scene::Off).changes.is_empty());
+        let e = dev.set("backlight", &Value::Bool(false)).unwrap_err();
+        assert!(e.to_string().contains("isn't supported"), "{e}");
+        assert!(dev.link.is_none());
+        // #757: swapped while the page showed the AK820 MAX: refused too, and no device error
+        dev.state = Some(captured_state());
+        let e = dev.set("backlight", &Value::Bool(false)).unwrap_err();
+        assert!(e.to_string().contains("isn't supported"), "{e}");
+        assert!(is_refusal(&e));
+        // the AK820 MAX is back: a scene shown before the next refresh reads first
+        assert!(dev.gone());
+        let c = dev.controls().unwrap();
+        assert!(c.iter().any(|c| c.id == "backlight"));
+        assert!(!dev.gone());
+        assert!(!dev.scene(&Scene::Off).changes.is_empty());
+    }
+
+    /// #712: the picture row is "Direction" while another effect runs, and shows a newly chosen
+    /// picture before its colours are here.
+    #[test]
+    fn the_key_colours_name_their_picture_and_apply_needs_some() {
+        let state = read_state(&mut link(&PASS)).unwrap();
+        let mut host = Host {
+            picture_number: 1,
+            ..Host::default()
+        };
+        let rows = |host: &Host| {
+            let c = controls_for("1.13", &state, host);
+            let row = |id: &str| c.iter().find(|c| c.id == id).unwrap().clone();
+            (row("keys@2").label, row("keys_apply@2").enabled)
+        };
+        host.edits.insert(0, vec![None; 128]); // Picture 1's don't count
+        assert_eq!(rows(&host), ("Key colours, Picture 2".into(), false));
+        host.edits.insert(1, vec![None; 128]);
+        assert!(rows(&host).1);
+        host.upload_ready = false;
+        assert!(!rows(&host).1);
     }
 
     /// #434: the app's own request, read back before the board answered, isn't an answer.
@@ -4823,27 +6352,28 @@ mod tests {
         ] {
             assert!(read(opcode, &[echo(opcode)]).0.is_err(), "{opcode:#04x}");
         }
-        // key layer 1, say, or a debounce of 0: the page still opens
+        // a debounce of 0, say: the page still opens
         for opcode in LIKE_THE_REQUEST {
             assert!(read(opcode, &[echo(opcode)]).0.is_ok(), "{opcode:#04x}");
         }
         let mut zero = PASS;
         zero[4] = "910000000000006e";
         assert_eq!(read_state(&mut link(&zero)).unwrap().debounce, 0);
-        // all options off look the same as the request, too
-        let (options, rev) = (op::GET_KBOPTION, op::GET_REV);
-        let (off, version) = (echo(options), hex(IDENTIFY[1]));
-        let (all_off, asked) = read(options, &[off, version, off]);
-        assert_eq!(
-            (all_off.unwrap(), asked),
-            (off, vec![options, rev, options])
-        );
-        // Win lock on, but the first read got the request back
-        let on = hex("8600010000000078");
-        assert_eq!(read(options, &[off, version, on]).0.unwrap(), on);
-        // the read in between must be an answer itself
-        assert!(read(options, &[off, echo(rev), off]).0.is_err());
-        assert!(read(options, &[off, off, off]).0.is_err());
+        // all options off and key layer 1 look the same as the request, too; Win lock on and
+        // layer 2 don't, but the first read got the request back
+        let (rev, version) = (op::GET_REV, hex(IDENTIFY[1]));
+        for (opcode, other) in [
+            (op::GET_KBOPTION, "8600010000000078"),
+            (op::GET_PROFILE, "8504000000000076"),
+        ] {
+            let (off, on) = (echo(opcode), hex(other));
+            let (same, asked) = read(opcode, &[off, version, off]);
+            assert_eq!((same.unwrap(), asked), (off, vec![opcode, rev, opcode]));
+            assert_eq!(read(opcode, &[off, version, on]).0.unwrap(), on);
+            // the read in between must be an answer itself
+            assert!(read(opcode, &[off, echo(rev), off]).0.is_err());
+            assert!(read(opcode, &[off, off, off]).0.is_err());
+        }
     }
 
     /// #434: switching the backlight keeps Win lock when the read before it got the request back.
@@ -5178,6 +6708,13 @@ mod tests {
                 .iter()
                 .all(|id| !c.iter().find(|c| c.id == *id).expect(id).enabled)
         );
+        // a screen reader hears why at each key; the preset itself would show it on the page
+        let on = |state: &State| {
+            let c = controls_for("1.13", state, &Host::default());
+            let why = |id: &str| c.iter().find(|c| c.id == id).unwrap().unavailable.clone();
+            HALL_PER_KEY.iter().all(|id| why(id).is_some()) && why("hall_preset").is_none()
+        };
+        assert!(on(&state));
         let state = State {
             hall_preset: CUSTOM_PRESET,
             ..state
@@ -5209,7 +6746,7 @@ mod tests {
             encode_hall_change(&state, &[None; 128], "hall_actuation", 53, 1.5).is_err(),
             "knob"
         );
-        // layer 2 (device layer 4): both refused as Unsupported
+        // layer 2 (device layer 4): the preset is refused, a per-key value goes to layer 4
         let layer2 = State {
             profile: 4,
             ..state.clone()
@@ -5217,7 +6754,7 @@ mod tests {
         let preset = encode_change(&layer2, &[], "hall_preset", &Value::Index(1));
         assert_eq!(preset.unwrap_err().kind(), io::ErrorKind::Unsupported);
         let per_key = encode_hall_change(&layer2, &[None; 128], "hall_actuation", 60, 1.5);
-        assert_eq!(per_key.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert_eq!(per_key.unwrap().2[1], 4);
         let c = controls_for("1.13", &layer2, &Host::default());
         let layer = &c.iter().find(|c| c.id == "layer").unwrap().kind;
         assert!(matches!(layer, Kind::Choice { index: Some(1), .. }));
@@ -5302,7 +6839,7 @@ mod tests {
             ..state.clone()
         };
         let c = controls_for("1.13", &preset, &Host::default());
-        assert!(why(&c).contains("Custom switch preset"), "{}", why(&c));
+        assert!(why(&c).contains("Custom preset on Layer 1"), "{}", why(&c));
         assert!(
             enabled("brightness") && enabled("effect"),
             "lighting has no layer"
@@ -5369,12 +6906,13 @@ mod tests {
         let open = Box::new(move || once.take().ok_or_else(|| io::Error::other("reopened")));
         let mut dev = Ak820Max::new("sim".into(), open, FakeClock(now));
         dev.state = Some(captured_state());
+        dev.reset_root = scratch_root(); // never the user's data folder
         // its own marks, so tests running at once can't see each other's key modes
         static SIMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = SIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         dev.modes_key = format!("sim-{n}");
         dev.marks = load_marks(&dev.modes_key);
-        dev.values = load_values(&dev.modes_key);
+        dev.values = load_values(&dev.modes_key, 0);
         dev
     }
 
@@ -5414,6 +6952,268 @@ mod tests {
         assert_eq!(sim_sets(&dev), [op::SET_HALL_KEY]);
     }
 
+    /// `sim` with the board and the page on key layer 2.
+    fn sim_layer2(replies: &[&str]) -> Ak820Max<Fake, FakeClock> {
+        let mut dev = sim(replies);
+        dev.state = Some(State {
+            profile: 4,
+            hall_preset: CUSTOM_PRESET,
+            ..captured_state()
+        });
+        dev
+    }
+
+    #[test]
+    fn layer_4_records_are_normal_or_rapid_trigger_only() {
+        for mode in MODE_BYTES {
+            let key = HallKey {
+                mode,
+                dks_maps: DKS_SEED,
+                ..HALL_DEFAULT
+            };
+            let plain = mode & 0x7F == 0;
+            assert!(encode_hall_key(0, 60, &key).is_some(), "{mode:#04x}");
+            assert_eq!(
+                encode_hall_key(4, 60, &key).is_some(),
+                plain,
+                "{mode:#04x} on layer 4"
+            );
+            for layer in [1, 2, 3, 5, 6, 7] {
+                assert!(encode_hall_key(layer, 60, &key).is_none(), "layer {layer}");
+            }
+        }
+    }
+
+    #[test]
+    fn layer_2_switch_values_have_their_own_cache() {
+        // layer 1 knows other values for F10, in DKS: none of them may reach layer 2's record
+        let one = HallKey {
+            mode: DKS,
+            actuation: 5,
+            rt_press: 9,
+            dks_maps: DKS_SEED,
+            ..HALL_DEFAULT
+        };
+        let mut dev = sim_layer2(&["8504", "9d03", "8504", "9d03", "8504", "9d03"]);
+        dev.host.hall[60] = Some(one);
+        let mark = Mark {
+            mode: DKS,
+            landed: true,
+        };
+        dev.mark(60, mark).unwrap();
+        dev.set("hall2_actuation", &Value::KeyValue(60, 3.5))
+            .unwrap();
+        dev.set("hall2_mode", &Value::KeyValue(60, 1.0)).unwrap();
+        dev.set("hall2_mode", &Value::KeyValue(60, 0.0)).unwrap();
+        // each record keeps what the one before set on layer 2
+        let records: Vec<_> = dev.link.as_ref().unwrap().0.transport.frames[..]
+            .iter()
+            .filter(|f| f[0] == op::SET_HALL_KEY)
+            .map(|f| (f[1], f[3], f[4], f[9]))
+            .collect();
+        assert_eq!(records, [(4, 0, 34, 2), (4, 0x80, 34, 2), (4, 0, 34, 2)]);
+        assert_eq!(sim_sets(&dev), [op::SET_HALL_KEY; 3], "no binding writes");
+        assert_eq!(dev.host.hall[60], Some(one), "layer 1's values stay");
+        assert_eq!(
+            load_marks(&dev.modes_key).unwrap()[60],
+            mark,
+            "and its mark"
+        );
+        assert_eq!(dev.host.hall2[60].unwrap().actuation, 34);
+        // the page shows the active layer's values and modes
+        let shown = |profile| {
+            let state = State {
+                profile,
+                hall_preset: CUSTOM_PRESET,
+                ..captured_state()
+            };
+            let c = controls_for("1.13", &state, &dev.host);
+            let find = |id: &str| match &c.iter().find(|c| c.id == id).unwrap().kind {
+                Kind::PerKeyValue {
+                    values, options, ..
+                } => (values[60], options.len()),
+                k => panic!("{k:?}"),
+            };
+            let hall = if profile == 0 { "hall" } else { "hall2" };
+            (
+                find(&format!("{hall}_actuation")).0,
+                find(&format!("{hall}_mode")),
+            )
+        };
+        assert_eq!(shown(0), (0.6, (5.0, 6)));
+        assert_eq!(shown(4), (3.5, (0.0, 2)));
+        let _ = dev.mark(60, Mark::default());
+    }
+
+    /// Several keys arrive as one command each, and after each the worker reads the board, so the
+    /// last read soon follows a layer switch the page hadn't shown (r4's find on #320).
+    #[test]
+    fn a_switch_value_never_lands_on_the_layer_not_shown() {
+        // the page's layer, then the board's at each key's write: from the start, or midway
+        for (id, boards, says) in [
+            ("hall_actuation", [4, 4, 4], "on key layer 2"),
+            ("hall2_actuation", [0, 0, 0], "on key layer 1"),
+            ("hall_actuation", [0, 4, 4], "on key layer 2"),
+            ("hall2_actuation", [4, 0, 0], "on key layer 1"),
+            // back again: the last key still lands on its own layer
+            ("hall_actuation", [0, 4, 0], "on key layer 2"),
+        ] {
+            let shown = if id == "hall_actuation" { 0 } else { 4 };
+            let mut landed = Vec::new();
+            let mut dev = sim_layer2(&[]);
+            dev.state.as_mut().unwrap().profile = shown;
+            dev.link().unwrap();
+            for (slot, board) in [60u8, 61, 62].into_iter().zip(boards) {
+                let replies = [format!("85{board:02x}"), "9d03".into()];
+                dev.link.as_mut().unwrap().0.transport.replies =
+                    replies.iter().map(|r| hex(r)).collect();
+                let r = dev.set(id, &Value::KeyValue(slot.into(), 3.5));
+                if board == shown {
+                    r.unwrap();
+                    landed.push((shown, slot));
+                } else {
+                    let e = r.unwrap_err();
+                    assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+                    assert!(e.to_string().contains(says), "{e}");
+                    assert!(is_refusal(&e));
+                }
+                // the worker's read after the command
+                dev.state.as_mut().unwrap().profile = board;
+            }
+            let sent: Vec<_> = dev.link.as_ref().unwrap().0.transport.frames[..]
+                .iter()
+                .filter(|f| f[0] == op::SET_HALL_KEY)
+                .map(|f| (f[1], f[6]))
+                .collect();
+            assert_eq!(sent, landed, "{id} with the board on {boards:?}");
+            for slot in [60u8, 61, 62] {
+                let known = |hall: &[Option<HallKey>]| hall[usize::from(slot)].is_some();
+                let on = |layer| landed.contains(&(layer, slot));
+                assert_eq!(
+                    (known(&dev.host.hall), known(&dev.host.hall2)),
+                    (on(0), on(4))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn layer_2_refuses_key_modes_and_needs_custom() {
+        for (control, v) in [
+            ("hall2_mode", 2.0),
+            ("hall2_mode", 3.0),
+            ("hall2_mode", 4.0),
+            ("hall2_mode", 5.0),
+            ("hall2_mt_time", 200.0),
+            ("hall2_dks_start", 1.0),
+        ] {
+            let mut dev = sim_layer2(&["8504", "9d03"]);
+            let e = dev.set(control, &Value::KeyValue(60, v)).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{control} {v}");
+            assert!(sim_sets(&dev).is_empty(), "{control} {v}");
+        }
+        let mut dev = sim_layer2(&["8504", "9d00"]); // Comfort
+        assert!(
+            dev.set("hall2_actuation", &Value::KeyValue(60, 3.5))
+                .is_err()
+        );
+        assert!(sim_sets(&dev).is_empty());
+    }
+
+    #[test]
+    fn a_failed_layer_2_record_leaves_its_key_unknown() {
+        let mut dev = sim_layer2(&["8504", "9d03"]);
+        dev.host.hall[60] = Some(HALL_DEFAULT);
+        dev.host.hall2[60] = Some(HALL_DEFAULT);
+        FAIL_SET.with(|f| f.set(Some(op::SET_HALL_KEY)));
+        let r = dev.set("hall2_actuation", &Value::KeyValue(60, 3.5));
+        FAIL_SET.with(|f| f.set(None));
+        assert!(r.is_err());
+        assert_eq!(
+            (dev.host.hall[60], dev.host.hall2[60]),
+            (Some(HALL_DEFAULT), None)
+        );
+    }
+
+    /// The frames of #285's live check.
+    fn layer2_frame(step: &str) -> Option<Report> {
+        match step {
+            // F10 on key layer 2 triggers at 3.5 mm only
+            "deep" => encode_hall_key(
+                4,
+                60,
+                &HallKey {
+                    actuation: 34,
+                    ..HALL_DEFAULT
+                },
+            ),
+            "restore" => encode_hall_key(4, 60, &HALL_DEFAULT),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn layer2_frames_are_the_reviewed_bytes() {
+        for (step, bytes) in [
+            (
+                "deep",
+                "1a04010022003c821c02020000000000140000000000000000 24",
+            ),
+            (
+                "restore",
+                "1a04010012003c921c02020000000000140000000000000000 24",
+            ),
+        ] {
+            let bytes = hex(&bytes.replace(' ', ""));
+            assert_eq!(&layer2_frame(step).unwrap()[..], &bytes[..], "{step}");
+        }
+    }
+
+    /// Live #285: F10's record on key layer 2, `RGBGUI_AK820_STEP` = `deep` or `restore`. Needs
+    /// the board on key layer 2 in Custom (`ak820_live_part2_step` `preset_custom` on layer 1,
+    /// then `ak820_live_settings_step` `layer2`). Prints the preset after it: does the record
+    /// keep Custom on layer 2? Runs only when `RGBGUI_LIVE_WRITE` names this test.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_layer2_step() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_layer2_step",
+        ) {
+            return;
+        }
+        let step = std::env::var("RGBGUI_AK820_STEP").expect("set RGBGUI_AK820_STEP");
+        let frame = layer2_frame(&step).unwrap_or_else(|| panic!("unknown step {step}"));
+        let mut link = live_link();
+        let state = read_state(&mut link).unwrap();
+        eprintln!(
+            "before: layer {} preset {}",
+            state.profile, state.hall_preset
+        );
+        // the restore must go out even if `deep` moved the preset
+        assert!(
+            state.profile == 4 && (step == "restore" || state.hall_preset == CUSTOM_PRESET),
+            "needs key layer 2, and Custom for deep: not writing"
+        );
+        eprintln!("SET {:02x?}", &frame[..26]);
+        link.write(&frame)
+            .expect("SET failed: stop, the endpoint may have stalled");
+        let after = read_state(&mut link).expect("read-back failed: stop");
+        eprintln!(
+            "after: layer {} preset {}",
+            after.profile, after.hall_preset
+        );
+        let expected = State {
+            // a restore from another preset may select Custom: the last step sets the user's own
+            hall_preset: if step == "restore" {
+                after.hall_preset
+            } else {
+                state.hall_preset
+            },
+            ..state
+        };
+        assert_eq!(after, expected, "another setting moved");
+    }
+
     /// `sim` in picture mode, with picture 1 shown and every key's colour known.
     fn sim_picture() -> Ak820Max<Fake, FakeClock> {
         let mut dev = sim(&[]);
@@ -5434,6 +7234,10 @@ mod tests {
         answers(dev, &[PICTURE_1]);
         let replies = &mut dev.link.as_mut().unwrap().0.transport.replies;
         replies.extend(stored_picture(stored));
+        let known = &dev.host.picture_stored;
+        if !known.as_ref().is_some_and(|k| same_keys(k, &[stored; 128])) {
+            replies.extend(stored_picture(stored)); // read again
+        }
         replies.extend([hex(PICTURE_1), hex(after)]);
     }
 
@@ -5485,7 +7289,7 @@ mod tests {
         // changed after picture mode was selected
         let mut dev = sim_picture();
         let mut replies = vec![WAVE];
-        replies.extend(["80010d", "0102", "0102"].repeat(6));
+        replies.extend(["80010d", "0102", "0102"].repeat(12));
         replies.push(PICTURE_2);
         answers(&mut dev, &replies);
         let e = dev.set("keys_apply", &Value::Trigger).unwrap_err();
@@ -5495,12 +7299,36 @@ mod tests {
         let mut dev = sim_picture();
         dev.host.picture[7] = None;
         let mut replies = vec![PICTURE_1];
-        replies.extend(["80010d", "0102", "0102"].repeat(6));
+        replies.extend(["80010d", "0102", "0102"].repeat(12));
         replies.push(PICTURE_2);
         answers(&mut dev, &replies);
         let e = dev.set("keys_apply", &Value::Trigger).unwrap_err();
         assert!(sim_sets(&dev).is_empty() && is_refusal(&e));
         assert_eq!(dev.host.picture[7], None);
+    }
+
+    /// A second press right after the first has nothing left to do: no refusal, no upload
+    /// (#1121). With new colours, or with another effect or picture on the board, it's refused.
+    #[test]
+    fn key_colours_applied_twice_are_not_refused() {
+        let mut dev = sim_picture();
+        dev.set("keys", &Value::LedColor(5, [255, 0, 0])).unwrap();
+        apply_answers(&mut dev, [1, 2, 3], PICTURE_1);
+        dev.set("keys_apply", &Value::Trigger).unwrap();
+        answers(&mut dev, &[PICTURE_1]);
+        dev.set("keys_apply", &Value::Trigger).unwrap();
+        for shown in [PICTURE_2, WAVE] {
+            answers(&mut dev, &[shown]);
+            let e = dev.set("keys_apply", &Value::Trigger).unwrap_err();
+            assert_eq!(e.to_string(), TOO_SOON);
+        }
+        dev.set("keys", &Value::LedColor(6, [255, 0, 0])).unwrap();
+        answers(&mut dev, &[PICTURE_1]);
+        let e = dev.set("keys_apply", &Value::Trigger).unwrap_err();
+        assert_eq!(e.to_string(), TOO_SOON);
+        assert!(dev.host.unsaved());
+        assert_eq!(sim_sets(&dev), [op::SET_USERPIC; 7], "one upload");
+        backups(dev.backup_dir.take().unwrap());
     }
 
     #[test]
@@ -5531,6 +7359,7 @@ mod tests {
         replies.extend(stored_picture(stored));
         replies.push(hex(after));
         dev.link.as_mut().unwrap().0.transport.replies = replies;
+        dev.cached = false; // not the read right after a painted key
         dev.controls().unwrap()
     }
 
@@ -5722,6 +7551,28 @@ mod tests {
         assert!(year >= 2026 && (1..=12).contains(&month) && (1..=31).contains(&day));
     }
 
+    /// #586: the zone is read again each time. In a process of its own, as it changes TZ.
+    #[test]
+    fn the_local_time_follows_the_time_zone() {
+        if std::env::var_os("RGBGUI_TEST_ZONE").is_none() {
+            let me = "devices::ajazz_ak820_max::tests::the_local_time_follows_the_time_zone";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", me, "--nocapture"])
+                .env("RGBGUI_TEST_ZONE", "1")
+                .env("TZ", "UTC0")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let hour = || local_time_at(0).unwrap().1[2];
+        assert_eq!(hour(), 0);
+        // SAFETY: the only test in this process
+        unsafe { std::env::set_var("TZ", "EAST-5") };
+        assert_eq!(hour(), 5);
+    }
+
     #[test]
     fn set_syncs_the_screen_clock_with_one_write() {
         let mut dev = sim(&[]);
@@ -5865,6 +7716,36 @@ mod tests {
         );
     }
 
+    /// #597: as an animation, a still picture stops when the computer was suspended meanwhile.
+    #[test]
+    fn a_still_picture_stops_after_a_suspend() {
+        /// Sleeps for a minute after the 20th picture page.
+        struct Suspending(Fake);
+        impl Transport for Suspending {
+            fn set(&mut self, report: &Report) -> io::Result<()> {
+                self.0.set(report)?;
+                let pages = self.0.log.iter().filter(|e| e.2 == op::SCREEN_DATA);
+                if pages.count() == 20 {
+                    ASLEEP.with(|a| a.set(Duration::from_secs(60)));
+                }
+                Ok(())
+            }
+            fn get(&mut self) -> io::Result<Report> {
+                self.0.get()
+            }
+        }
+        let l = link(&["a501"]);
+        let clock = l.clock.clone();
+        let mut l = Link::new(Suspending(l.transport), clock);
+        let (start, pages) = still(0);
+        let e = l.upload_screen(&start, &pages);
+        ASLEEP.with(|a| a.set(Duration::ZERO));
+        let e = e.unwrap_err().to_string();
+        assert!(e.contains("suspended") && e.contains("incomplete"), "{e}");
+        assert_eq!(l.transport.0.log.last().unwrap().2, op::SCREEN_DATA);
+        assert_eq!(l.transport.0.frames.len(), 1 + 20);
+    }
+
     #[test]
     fn screen_opcodes_have_no_path_but_the_checked_upload() {
         let (start, pages) = still(0);
@@ -5922,6 +7803,62 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         }
         assert!(dev.link.is_none());
+    }
+
+    /// Unplugged before the first byte, the stored picture is whole: a refusal. After a page it
+    /// isn't known.
+    #[test]
+    fn a_picture_upload_to_an_unplugged_keyboard_is_refused_before_it_starts() {
+        let picture = Value::Picture(0, vec![[9u8; 3]; SCREEN_SIDE * SCREEN_SIDE]);
+        let mut dev = sim(&["a501"]);
+        dev.link().unwrap();
+        let sets = sent(&dev.link.as_ref().unwrap().0).len();
+        GONE.set(Some(libc::ENODEV));
+        let e = dev.set("screen_picture", &picture).unwrap_err();
+        GONE.set(None);
+        assert!(is_refusal(&e), "{e}");
+        assert_eq!(sent(&dev.link.as_ref().unwrap().0).len(), sets);
+        // nothing was sent, so no wait before the next try; this one is cut short
+        FAIL_SET.set(Some(op::SCREEN_DATA));
+        let e = dev.set("screen_picture", &picture).unwrap_err();
+        FAIL_SET.set(None);
+        assert!(!is_refusal(&e), "{e}");
+        assert!(dev.link.is_none());
+    }
+
+    /// Still away, with its state read before or not (as after a factory reset): nothing goes out
+    /// (#1177).
+    #[test]
+    fn a_picture_upload_without_a_link_is_refused() {
+        let picture = Value::Picture(0, vec![[9u8; 3]; SCREEN_SIDE * SCREEN_SIDE]);
+        let mut dev = sim(&[]);
+        dev.open = Box::new(|| Err(io::ErrorKind::NotFound.into()));
+        for read in [true, false] {
+            if !read {
+                dev.state = None;
+            }
+            let e = dev.set("screen_picture", &picture).unwrap_err();
+            assert!(is_refusal(&e), "{read}: {e}");
+            assert_eq!(e.kind(), io::ErrorKind::NotFound, "{read}: {e}");
+        }
+    }
+
+    /// Mod-tap keys use the taps map only, DKS keys all three.
+    #[test]
+    fn the_extra_maps_name_the_key_modes_that_use_them() {
+        let controls = keymap_controls(&Stored::new(), &mut Actions::default());
+        for (layer, mod_tap) in [
+            (Layer::Tap1, true),
+            (Layer::Dks3, false),
+            (Layer::Dks4, false),
+        ] {
+            let help = &controls.iter().find(|c| c.id == layer.id()).unwrap().help;
+            let refused = layer.refusal().to_string();
+            for text in [help.clone().unwrap(), refused] {
+                assert!(text.contains("DKS key"), "{text}");
+                assert_eq!(text.to_lowercase().contains("mod-tap"), mod_tap, "{text}");
+            }
+        }
     }
 
     #[test]
@@ -6013,6 +7950,15 @@ mod tests {
             0x04
         );
         assert_eq!(dev.host.hall[60].map(|k| k.mode), Some(0x04));
+        // its mark can't be saved (no section can have this name): refused, nothing sent (#835)
+        let mut dev = sim_with_layers(&replies);
+        dev.modes_key = "bad]mark".into();
+        let e = dev.set("hall_mode", &Value::KeyValue(60, 2.0)).unwrap_err();
+        assert!(
+            is_refusal(&e) && e.to_string().contains("that failed"),
+            "{e}"
+        );
+        assert!(sim_sets(&dev).is_empty());
         // layer 2 holds a DKS action at F10 (slot 60 = page 3, offset 48): a toggle empties it
         // first (backed up), then sends its record
         let bound = format!("{}00004300", "0".repeat(96));
@@ -6118,7 +8064,7 @@ mod tests {
             assert!(e.to_string().contains(why), "{e}");
         }
         assert!(sim_sets(&dev).is_empty() && page_requests(&dev).is_empty());
-        assert!(!dev.backup_dir.unwrap().exists());
+        assert!(!dev.backup_dir.as_ref().unwrap().exists());
     }
 
     /// #355: what another program put in a layer after our first change is backed up as well;
@@ -6218,8 +8164,18 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{e}");
         assert_eq!(
             e.to_string(),
-            "this action needs the key in Mod-tap or DKS mode (set with this app)"
+            "The \"0\" key needs the Mod-tap or DKS key mode for this action (set with this app)"
         );
+        // Esc, Fn and the knob take none in any mode, so they aren't told to set one (#755)
+        let i = |slot: u8| keymap_keys().iter().position(|(_, s)| *s == slot).unwrap();
+        for slot in [0, 65, 53, 90, 91] {
+            for layer in Layer::AUX {
+                let sleep = Value::Action(i(slot), Action::Keys(vec![0x0007_002C]));
+                let e = dev.set(layer.id(), &sleep).unwrap_err().to_string();
+                assert!(e.contains("take no extra actions"), "{slot}: {e}");
+            }
+        }
+        assert!(sim_sets(&dev).is_empty());
     }
 
     /// A simulated keyboard sharing `key`'s marks, as after a restart.
@@ -6227,7 +8183,8 @@ mod tests {
         let mut dev = sim_with_layers(replies);
         dev.modes_key = key.into();
         dev.marks = load_marks(key);
-        dev.values = load_values(key);
+        dev.values = load_values(key, 0);
+        dev.host.hall2_last = load_values(key, 4);
         dev
     }
 
@@ -6345,7 +8302,11 @@ mod tests {
         let e = restarted(&key, &[])
             .set("keymap_1_tap", &space)
             .unwrap_err();
-        assert!(e.to_string().contains("needs the key in Mod-tap"), "{e}");
+        assert!(
+            e.to_string()
+                .contains("The \"F10\" key needs the Mod-tap or DKS key mode"),
+            "{e}"
+        );
         let e = restarted(&key, &[])
             .set("hall_actuation", &Value::KeyValue(60, 1.5))
             .unwrap_err();
@@ -6405,7 +8366,11 @@ mod tests {
         let e = restarted(&key, &[])
             .set("keymap_1_tap", &space)
             .unwrap_err();
-        assert!(e.to_string().contains("needs the key in Mod-tap"), "{e}");
+        assert!(
+            e.to_string()
+                .contains("The \"F10\" key needs the Mod-tap or DKS key mode"),
+            "{e}"
+        );
         let _ = std::fs::remove_file(blocker);
     }
 
@@ -6457,7 +8422,7 @@ mod tests {
         assert_eq!(load_marks(&key), Some([Mark::default(); 128]));
 
         // a line that can't be used is an unknown key, and stays in the file
-        let id = values_id(&key);
+        let id = values_id(&key, 0);
         let mut saved = crate::config::try_load_in(KEY_MODES, &id).unwrap();
         let good = saved["60"].clone();
         for bad in [
@@ -6471,13 +8436,61 @@ mod tests {
             saved.insert("60".into(), bad.into());
             saved.insert("999".into(), "?".into());
             crate::config::save_in(KEY_MODES, &id, &saved).unwrap();
-            assert_eq!(load_values(&key)[60], None, "{bad}");
+            assert_eq!(load_values(&key, 0)[60], None, "{bad}");
         }
         let mut run4 = restarted(&key, &reads);
         run4.set("hall_actuation", &Value::KeyValue(62, 0.8))
             .unwrap();
         let kept = crate::config::try_load_in(KEY_MODES, &id).unwrap();
         assert_eq!((&kept["999"], &kept["60"]), (&"?".into(), &saved["60"]));
+    }
+
+    /// #285: key layer 2's are kept too, in a section of their own, and neither layer's values
+    /// reach the other's page or records.
+    #[test]
+    fn layer_2s_switch_values_survive_a_restart_apart_from_layer_1s() {
+        let key = format!("values-two-{}", std::process::id());
+        let on_2 = |mut dev: Ak820Max<Fake, FakeClock>| {
+            dev.state.as_mut().unwrap().profile = 4;
+            dev
+        };
+        let mut run1 = restarted(&key, &["8500", "9d03"]);
+        run1.set("hall_actuation", &Value::KeyValue(60, 0.8))
+            .unwrap();
+        let mut run2 = on_2(restarted(&key, &["8504", "9d03"]));
+        run2.set("hall2_release", &Value::KeyValue(60, 0.6))
+            .unwrap();
+        let mut run3 = on_2(restarted(&key, &["8504", "9d03"]));
+        run3.recall_hall();
+        let known = |hall: Vec<Option<HallKey>>| hall[60].map(|k| (k.actuation, k.release));
+        assert_eq!(known(run3.host.hall_on(0)), Some((7, 28)));
+        assert_eq!(known(run3.host.hall_on(4)), Some((18, 5)));
+        run3.set("hall2_rt_press", &Value::KeyValue(60, 0.4))
+            .unwrap();
+        let sent = *run3
+            .link
+            .as_ref()
+            .unwrap()
+            .0
+            .transport
+            .frames
+            .last()
+            .unwrap();
+        let record = [sent[0], sent[1], sent[4], sent[8], sent[9]];
+        assert_eq!(record, [op::SET_HALL_KEY, 4, 18, 5, 4]);
+        // a key mode can't be sent there, so one in the file is an unknown key
+        let id = values_id(&key, 4);
+        let tap = hall_text(&HallKey {
+            mode: MOD_TAP,
+            ..HALL_DEFAULT
+        });
+        crate::config::save_in(KEY_MODES, &id, &[("60".to_string(), tap)].into()).unwrap();
+        assert_eq!(load_values(&key, 4)[60], None);
+        run3.forget_hall();
+        assert_eq!(
+            [load_values(&key, 0)[60], load_values(&key, 4)[60]],
+            [None; 2]
+        );
     }
 
     /// #429: after a SET that failed, the next change builds on the values before it.
@@ -6536,7 +8549,7 @@ mod tests {
             (r[0], r[3], r[4], r[16])
         };
         mark(MOD_TAP, true);
-        restarted(&key, &[]).keep_hall(60, record);
+        restarted(&key, &[]).keep_hall(0, 60, record);
         // confirmed: the whole record goes on
         let mut dev = restarted(&key, &["8500", "9d03"]);
         dev.set("hall_rt_press", &Value::KeyValue(60, 0.4)).unwrap();
@@ -6578,7 +8591,7 @@ mod tests {
         for (slot, mode) in [(60, MOD_TAP), (62, DKS)] {
             let mut run1 = restarted(&key, &[]);
             run1.mark(slot, Mark { mode, landed: true }).unwrap();
-            run1.keep_hall(slot, record(mode));
+            run1.keep_hall(0, slot, record(mode));
         }
         let mut run2 = restarted(&key, &[]);
         let state = run2.state.clone().unwrap();
@@ -6608,6 +8621,54 @@ mod tests {
         );
     }
 
+    /// The marks that 1.1.0 and 1.2.0 left name a key's mode, without its other values: Key mode
+    /// shows it, those stay unknown, and changing one is still refused (#1122).
+    #[test]
+    fn a_mode_known_only_by_its_mark_is_shown() {
+        let key = format!("marks-{}", std::process::id());
+        let mut old = restarted(&key, &[]);
+        for (slot, mode, landed) in [(8, MOD_TAP, true), (9, DKS, true), (15, DKS, false)] {
+            old.mark(slot, Mark { mode, landed }).unwrap();
+        }
+        let mut dev = restarted(&key, &[]);
+        let state = dev.state.clone().unwrap();
+        let shown = |dev: &mut Ak820Max<Fake, FakeClock>, state: &State, id: &str| {
+            let controls = dev.assemble("", state);
+            let kind = &controls.iter().find(|c| c.id == id).unwrap().kind;
+            let Kind::PerKeyValue { values, .. } = kind else {
+                unreachable!()
+            };
+            [8, 9, 15, 16].map(|slot| Some(values[slot]).filter(|v| !v.is_nan()))
+        };
+        let modes = [Some(4.0), Some(5.0), None, None];
+        assert_eq!(shown(&mut dev, &state, "hall_mode"), modes);
+        assert_eq!(shown(&mut dev, &state, "hall_actuation"), [None; 4]);
+        let e = dev.set("hall_actuation", &Value::KeyValue(8, 1.5));
+        assert!(e.unwrap_err().to_string().contains("was set to Mod-tap"));
+        // the DKS grid gives the same reason, but only for a key marked DKS (#1168)
+        let set_dks = "set the key's mode to DKS (in the Custom preset) first";
+        let again = "and its grid isn't known any more: pick its Key mode again first (the grid \
+                     then starts from the starting grid)";
+        let was = format!("The \"A\" key was set to DKS before, {again}");
+        let may = format!("The \"S\" key may be in DKS, {again}");
+        for (slot, preset, why) in [
+            (9, "9d03", &*was),
+            (15, "9d03", &*may),
+            (8, "9d03", set_dks),
+            (16, "9d03", set_dks),
+            (9, "9d00", set_dks),
+        ] {
+            let mut dev = restarted(&key, &["8500", preset]);
+            let i = KEYS.iter().position(|k| k.led_index == slot).unwrap();
+            let grid = Value::KeyGrid(i, dks_cells([0x2F, 0x01, 0, 0]));
+            assert_eq!(dev.set("hall_dks", &grid).unwrap_err().to_string(), why);
+            assert!(sim_sets(&dev).is_empty());
+        }
+        let mut two = state.clone();
+        two.profile = 4;
+        assert_eq!(shown(&mut dev, &two, "hall2_mode"), [None; 4], "layer 2");
+    }
+
     /// #429: the DKS grid can be changed after a restart, from the one set before.
     #[test]
     fn a_dks_grid_survives_a_restart() {
@@ -6624,7 +8685,7 @@ mod tests {
             dks_maps: DKS_SEED,
             ..HALL_DEFAULT
         };
-        restarted(&key, &[]).keep_hall(60, record);
+        restarted(&key, &[]).keep_hall(0, 60, record);
         let mut dev = restarted(&key, &["8500", "9d03"]);
         let i = KEYS.iter().position(|k| k.led_index == 60).unwrap();
         let grid = dks_cells([0x2F, 0x01, 0, 0]);
@@ -6648,16 +8709,68 @@ mod tests {
         let mut dev = sim_with_layers(&[]);
         // no section can have this name, so its save fails
         let good = std::mem::replace(&mut dev.modes_key, "bad]".into());
-        dev.keep_hall(60, HALL_DEFAULT);
+        dev.keep_hall(0, 60, HALL_DEFAULT);
         assert!(crate::config::notices().contains("can't remember them"));
-        crate::config::dismiss_unsaved(&values_id("bad]"));
+        crate::config::dismiss_unsaved(&values_id("bad]", 0));
         dev.modes_key = good;
-        dev.keep_hall(61, HALL_DEFAULT);
-        let saved = load_values(&dev.modes_key);
+        dev.keep_hall(0, 61, HALL_DEFAULT);
+        let saved = load_values(&dev.modes_key, 0);
         assert_eq!(
             (saved[60], saved[61]),
             (Some(HALL_DEFAULT), Some(HALL_DEFAULT))
         );
+    }
+
+    /// #571: a save keeps every landed record that isn't saved yet, also one whose next change
+    /// failed, and nothing else: with two boards the older value would replace the newer one.
+    #[test]
+    fn a_save_writes_just_what_isnt_saved_yet() {
+        let key = format!("unsaved-{}", std::process::id());
+        let at = |actuation| HallKey {
+            actuation,
+            ..HALL_DEFAULT
+        };
+        for profile in [0, 4] {
+            let mut a = restarted(&key, &[]);
+            // no section can have this name, so its save fails
+            a.modes_key = "bad]unsaved".into();
+            a.keep_hall(profile, 60, at(7));
+            crate::config::dismiss_unsaved(&values_id("bad]unsaved", profile));
+            a.modes_key = key.clone();
+            // F10's next change failed
+            a.host.hall[60] = None;
+            a.host.hall2[60] = None;
+            a.keep_hall(profile, 61, at(8));
+            let saved = || {
+                let v = load_values(&key, profile);
+                [60, 61, 62].map(|s| v[s].map(|k| k.actuation))
+            };
+            assert_eq!(saved(), [Some(7), Some(8), None], "layer {profile}");
+            let mut b = restarted(&key, &[]);
+            b.keep_hall(profile, 61, at(9));
+            a.keep_hall(profile, 62, at(10));
+            assert_eq!(saved(), [Some(7), Some(9), Some(10)], "layer {profile}");
+        }
+    }
+
+    /// #570: with an unreadable file, a key's other values on layer 2 aren't known either.
+    #[test]
+    fn a_layer_2_change_needs_the_keys_other_values() {
+        let key = format!("bad-marks-2-{}", std::process::id());
+        let bad = [("60".to_string(), "zz".to_string())].into_iter().collect();
+        crate::config::save_in(KEY_MODES, &key, &bad).unwrap();
+        let mut dev = sim_layer2(&["8504", "9d03"]);
+        dev.link().unwrap();
+        dev.modes_key = key;
+        dev.marks = None;
+        let e = dev.set("hall2_release", &Value::KeyValue(60, 0.6));
+        let e = e.unwrap_err().to_string();
+        assert!(e.contains("60=zz") && e.contains(".bak"), "{e}");
+        assert!(sim_sets(&dev).is_empty());
+        // known since this start: goes on
+        dev.host.hall2[60] = Some(HALL_DEFAULT);
+        dev.set("hall2_release", &Value::KeyValue(60, 0.6)).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_HALL_KEY]);
     }
 
     #[test]
@@ -6735,12 +8848,30 @@ mod tests {
         let e = dev.set("hall_mode", &Value::KeyValue(60, 2.0)).unwrap_err();
         assert!(e.to_string().contains(".bak"), "{e}");
         assert!(sim_sets(&dev).is_empty());
-        // fixed: the next set() reads it again, no restart needed
+        // the page says so too (#835)
+        let custom = State {
+            hall_preset: CUSTOM_PRESET,
+            ..captured_state()
+        };
+        let note = |dev: &mut Ak820Max<Fake, FakeClock>| {
+            let controls = dev.assemble("1.13", &custom);
+            match &controls.iter().find(|c| c.id == "hall_note").unwrap().kind {
+                Kind::Readout(text) => text.clone(),
+                k => panic!("{k:?}"),
+            }
+        };
+        let unknown = "Unknown: fix key-modes.conf or restore its .bak";
+        assert_eq!(note(&mut dev), unknown);
+        // fixed: the next refresh reads it again, no change needed
         crate::config::save_in(KEY_MODES, &key, &Default::default()).unwrap();
+        assert_eq!(note(&mut dev), "As last set here");
+        assert_eq!(dev.marks, Some([Mark::default(); 128]));
+        // and so does the next set()
         let mut dev = restarted(&key, &["8500", "9d03"]);
         dev.marks = None;
         dev.set("hall_actuation", &Value::KeyValue(60, 1.5))
             .unwrap();
+        assert_eq!(note(&mut dev), "As last set here");
         assert_eq!(dev.marks, Some([Mark::default(); 128]));
         // two boards (or two runs) on one section keep each other's marks
         let shared = format!("two-boards-{}", std::process::id());
@@ -6771,6 +8902,10 @@ mod tests {
         // Esc and Fn: only Normal or rapid trigger, never a layer read or a row write
         for slot in [0usize, 65] {
             let mut dev = sim_with_layers(&["8500", "9d03"]);
+            // any other in the same words as for a key set to Fn, so one answer fits both (#835)
+            let e =
+                sim_with_layers(&["8500", "9d03"]).set("hall_mode", &Value::KeyValue(slot, 4.0));
+            assert_eq!(e.unwrap_err().to_string(), fn_keeps_normal().to_string());
             dev.set("hall_mode", &Value::KeyValue(slot, 0.0)).unwrap();
             assert_eq!(sim_sets(&dev), [op::SET_HALL_KEY], "slot {slot}");
             assert!(page_requests(&dev).is_empty());
@@ -6798,6 +8933,1109 @@ mod tests {
             [op::SET_KEY_SLOT, op::SET_KEY_SLOT, op::SET_HALL_KEY]
         );
         let _ = std::fs::remove_dir_all(dev.backup_dir.clone().unwrap());
+    }
+
+    /// A simulated keyboard with every layer and macro loaded and a scratch reset folder.
+    fn sim_loaded(replies: &[&str]) -> Ak820Max<Fake, FakeClock> {
+        let mut dev = sim_with_layers(replies);
+        for layer in Layer::ALL {
+            dev.stored.layers[layer.index()].get_or_insert([[0; 4]; 128]);
+        }
+        dev.stored.macros = vec![Some(vec![0; MACRO_BYTES]); usize::from(MACRO_SLOTS)];
+        dev
+    }
+
+    /// A data folder of its own for each simulated keyboard, so no test reads or writes the
+    /// user's backups, or sees another test's.
+    fn scratch_root() -> std::path::PathBuf {
+        static ROOTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = ROOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("rgbgui-test-data-{}-{n}", std::process::id()))
+    }
+
+    #[test]
+    fn the_factory_reset_has_one_path_and_one_frame() {
+        let mut l = link(&[]);
+        l.factory_reset().unwrap();
+        let frame = l.transport.frames[0];
+        assert_eq!(&frame[..8], &hex("02000000000000fd")[..8]);
+        assert!(frame[8..].iter().all(|b| *b == 0));
+        let sent = l.transport.log[0].0;
+        assert!(l.pacing.quiet_until >= sent + RESET_QUIET);
+        // every other path refuses it, and its never-send neighbours 01 and 03
+        let denied = |r: io::Result<()>| r.unwrap_err().kind() == io::ErrorKind::PermissionDenied;
+        for opcode in [0x01, op::FACTORY_RESET, 0x03] {
+            let r = packet(opcode, &[]);
+            assert!(
+                denied(l.write(&r)) && denied(l.write_pages(&[r])),
+                "{opcode:#04x}"
+            );
+            assert_eq!(
+                l.query(&r).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        assert_eq!(l.transport.frames.len(), 1);
+    }
+
+    /// #585: the first change after a reset comes before the page was read again.
+    #[test]
+    fn the_first_change_after_a_reset_reads_the_state_first() {
+        // the state, then the options as they are before the change: Win lock on
+        let mut replies = PASS.to_vec();
+        replies.push("8600010000000078");
+        let mut dev = sim_reopening(vec![Some(replies)]);
+        // as the reset leaves it
+        dev.state = None;
+        dev.reset_until = Some(dev.clock.now() + RESET_QUIET);
+        let off = Value::Bool(false);
+        let e = dev.set("backlight", &off).unwrap_err();
+        assert_eq!(e.to_string(), "the keyboard is resetting");
+        dev.clock.0.set(dev.clock.0.get() + RESET_QUIET);
+        dev.set("backlight", &off).unwrap();
+        assert_eq!(last_set(&dev, op::SET_KBOPTION)[..5], [6, 0, 0x11, 0, 0]);
+    }
+
+    /// The replies to a reset's own read of every layer and macro: `page3` is layer 1's page
+    /// with F10 (slots 48 to 63), `macro1` macro 1's first page, and the rest is empty.
+    fn fresh_load<'a>(page3: &'a str, macro1: &'a str) -> Vec<&'a str> {
+        let mut r = Vec::new();
+        for layer in Layer::ALL {
+            r.push("80010d");
+            for page in 0..KEYMAP_PAGES {
+                let shown = layer == Layer::Base1 && page == 3;
+                r.extend([if shown { page3 } else { "" }; 2]);
+            }
+        }
+        r.extend(page_reads(macro1));
+        if !macro1.is_empty() {
+            r.push("80010d");
+            r.extend([""; 6]);
+        }
+        for _ in 1..MACRO_SLOTS {
+            r.extend(page_reads(""));
+        }
+        r
+    }
+
+    /// The replies to one read of layers 5..7, each with its first page.
+    fn extra_layers(firsts: [&str; 3]) -> Vec<&str> {
+        let layer = |first| {
+            let mut r = vec!["80010d", first, first]; // one sentinel, then each page twice
+            r.extend(["", ""].repeat(usize::from(KEYMAP_PAGES) - 1));
+            r
+        };
+        firsts.into_iter().flat_map(layer).collect()
+    }
+
+    /// #1063: raw pages don't say whose they are. Another program's empty ones, read at the same
+    /// time, must not stand in the backup for what the reset erases.
+    #[test]
+    fn a_reset_refuses_a_backup_that_reads_empty_all_at_once() {
+        let mut empty = fresh_load("", ""); // F10 is loaded on layer 1
+        empty.extend(PASS);
+        empty.extend(extra_layers([""; 3]).repeat(2));
+        let mut extra = restore_reads();
+        extra.extend(extra_layers(["", "", "00000600"]));
+        extra.extend(extra_layers([""; 3]));
+        let picture = |colors: [Rgb; 2]| {
+            let mut r = fresh_load(F10_PAGE, "");
+            r.push("870d020402b4b4b4");
+            r.extend(&PASS[1..]);
+            r.extend(extra_layers([""; 3]).repeat(2));
+            let mut r: Vec<Report> = r.into_iter().map(hex).collect();
+            r.extend(colors.into_iter().flat_map(stored_picture));
+            r
+        };
+        for (what, replies) in [
+            (
+                "the keymap or a macro",
+                empty.into_iter().map(hex).collect(),
+            ),
+            ("the extra key layers", extra.into_iter().map(hex).collect()),
+            ("the picture", picture([[7; 3], [0; 3]])),
+        ] {
+            let mut dev = sim_loaded(&[]);
+            dev.link.as_mut().unwrap().0.transport.replies = replies;
+            let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+            assert!(e.to_string().starts_with(what), "{e}");
+            assert!(is_refusal(&e));
+            let after = dev.pacing.last_transfer + RESET_QUIET;
+            assert_ne!(dev.pacing.quiet_until, after, "no reset went out");
+            assert!(latest_reset_backup(&dev.reset_root).is_none());
+        }
+    }
+
+    #[test]
+    fn a_factory_reset_backs_up_first_and_waits_for_a_full_load() {
+        // still loading: refused before anything is read or sent
+        let mut dev = sim_with_layers(&[]);
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("still loading"), "{e}");
+        assert!(is_refusal(&e));
+        assert!(sim_sets(&dev).is_empty());
+        // loaded: every layer and macro again, the state, layers 5..7 twice, the backup, then the
+        // reset; every cache goes. Another program changed F11 and macro 1 since the page loaded
+        // them, so the first try only shows them (#1063)
+        let f11 = format!("{}0000430000004400", "0".repeat(96));
+        let mut replies = fresh_load(&f11, "01000400");
+        replies.extend(PASS);
+        replies.extend(extra_layers(["00000400", "00000500", "00000600"])); // A, B, C at slot 0
+        replies.extend(extra_layers(["00000400", "00000500", "00000600"]));
+        replies.extend(replies.clone());
+        let mut dev = sim_loaded(&replies);
+        dev.modes_key = format!("reset-values-{}", std::process::id());
+        dev.keep_hall(0, 60, HALL_DEFAULT);
+        dev.keep_hall(4, 60, HALL_DEFAULT);
+        let tapped = Mark {
+            mode: MOD_TAP,
+            landed: true,
+        };
+        dev.mark(60, tapped).unwrap();
+        for id in ["keys", "keys@2"] {
+            dev.set(id, &Value::LedColor(5, [255, 0, 0])).unwrap();
+        }
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("read differently"), "{e}");
+        assert!(is_refusal(&e) && sim_sets(&dev).is_empty());
+        assert!(latest_reset_backup(&dev.reset_root).is_none());
+        let shown = dev.stored.layers[Layer::Base1.index()].unwrap();
+        assert_eq!(shown[61], [0, 0, 0x44, 0], "the page shows it");
+        dev.set("factory_reset", &Value::Trigger).unwrap();
+        assert!(dev.link.is_none() && dev.state.is_none());
+        assert_eq!(dev.host.edits.len(), 2, "painted, not applied: kept");
+        assert_eq!(dev.host.picture[5], Some([255, 0, 0]));
+        let known = |dev: &Ak820Max<Fake, FakeClock>| {
+            let kept = [&load_values(&dev.modes_key, 0), &dev.values, &dev.host.hall];
+            let two = [&load_values(&dev.modes_key, 4), &dev.host.hall_on(4)];
+            (kept.map(|v| v[60].is_some()), two.map(|v| v[60].is_some()))
+        };
+        assert_eq!(
+            known(&dev),
+            ([false; 3], [false; 2]),
+            "the old switch values (#429)"
+        );
+        assert_eq!(dev.host.hall_last[60], None);
+        let none = Some([Mark::default(); 128]);
+        assert_eq!([dev.marks, load_marks(&dev.modes_key)], [none; 2]);
+        // only the reset's own path leaves this quiet, after the backup was saved
+        assert_eq!(
+            dev.pacing.quiet_until,
+            dev.pacing.last_transfer + RESET_QUIET
+        );
+        assert_eq!(dev.stored.loaded(), (0, 0));
+        let dir = latest_reset_backup(&dev.reset_root).expect("a backup");
+        let backup = ResetBackup::load(&dir).unwrap();
+        assert_eq!(backup.layers[Layer::Base1.index()][61], [0, 0, 0x44, 0]);
+        assert_eq!(backup.macros[0][..4], hex("01000400")[..4]);
+        let firsts: Vec<_> = backup.extra.iter().map(|m| m[0]).collect();
+        assert_eq!(
+            firsts,
+            [[0, 0, 4, 0], [0, 0, 5, 0], [0, 0, 6, 0]],
+            "layers 5..7 read"
+        );
+        assert_eq!(backup.macros.len(), usize::from(MACRO_SLOTS));
+        let names: Vec<_> = backup.settings.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, SETTINGS);
+        // the quiet was waited out, all of it, so the read that follows opens the keyboard again
+        assert_eq!(dev.clock.now(), dev.pacing.last_transfer + RESET_QUIET);
+        let e = dev.controls().err().unwrap(); // the sim can't be reopened
+        assert_ne!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
+        // the SET reports an error: the keyboard may have reset anyway
+        let mut dev = sim_loaded(&replies);
+        dev.modes_key = format!("reset-values-{}", std::process::id());
+        dev.keep_hall(0, 60, HALL_DEFAULT);
+        dev.keep_hall(4, 60, HALL_DEFAULT);
+        dev.mark(60, tapped).unwrap();
+        dev.set("factory_reset", &Value::Trigger).unwrap_err(); // shows what changed
+        FAIL_SET.set(Some(op::FACTORY_RESET));
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        FAIL_SET.set(None);
+        let text = e.to_string();
+        assert!(text.contains("may have reset anyway"), "{text}");
+        assert!(text.ends_with("\"Restore from backup\""), "{text}");
+        assert!(!is_refusal(&e));
+        assert_eq!(known(&dev), ([false; 3], [false; 2]));
+        let kept = [dev.marks, load_marks(&dev.modes_key)];
+        assert_eq!(kept.map(|m| m.unwrap()[60]), [tapped; 2], "maybe no reset");
+        // no reopen until the quiet is over
+        assert_eq!(dev.link().err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        dev.clock.0.set(dev.clock.0.get() + RESET_QUIET);
+        assert_ne!(dev.link().err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
+        // a backup that can't be written refuses the reset: nothing sent
+        let mut dev = sim_loaded(&replies);
+        dev.modes_key = format!("reset-values-{}", std::process::id());
+        dev.keep_hall(0, 60, HALL_DEFAULT);
+        dev.keep_hall(4, 60, HALL_DEFAULT);
+        let blocker = std::env::temp_dir().join(format!("rgbgui-test-rb-{}", std::process::id()));
+        std::fs::write(&blocker, b"").unwrap();
+        dev.set("factory_reset", &Value::Trigger).unwrap_err(); // shows what changed
+        dev.reset_root = blocker.join("inside-a-file");
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        assert!(
+            e.to_string().contains("inside-a-file/ak820max-reset-"),
+            "{e}"
+        );
+        assert!(e.to_string().contains("so no reset was sent"), "{e}");
+        assert!(sim_sets(&dev).is_empty() && dev.link.is_some());
+        assert_eq!(known(&dev), ([true; 3], [true; 2]), "no reset went out");
+        dev.forget_hall();
+        let _ = dev.mark(60, Mark::default());
+        let _ = std::fs::remove_file(blocker);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// A part the backup can't hold refuses the reset, nothing sent: lighting that doesn't
+    /// encode (a music effect, 20), and in picture mode a picture that can't be read.
+    #[test]
+    fn a_reset_refuses_a_backup_with_a_part_missing() {
+        let reads = |led| {
+            let mut r = fresh_load(F10_PAGE, "");
+            r.push(led);
+            r.extend(&PASS[1..]);
+            r.extend(extra_layers([""; 3]).repeat(2));
+            r
+        };
+        let music = reads("8714020402b4b4b4");
+        let mut dev = sim_loaded(&music);
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("lighting setting"), "{e}");
+        assert!(is_refusal(&e));
+        assert!(sim_sets(&dev).is_empty());
+        assert!(latest_reset_backup(&dev.reset_root).is_none());
+        // a part that saves but doesn't read back (a short macro blob): its folder goes too
+        let mut short = backup_of(&captured_state());
+        short.macros[0] = vec![0; 10];
+        let root = scratch_root();
+        let e = short
+            .save_checked(&root.join(format!("{RESET_DIR}100")))
+            .unwrap_err();
+        assert!(e.to_string().contains("didn't read back whole"), "{e}");
+        assert!(e.to_string().contains("macro-01.bin"), "{e}");
+        assert!(latest_reset_backup(&root).is_none(), "removed");
+        let _ = std::fs::remove_dir_all(root);
+        // the keyboard stalls during the macros: the system's error alone would leave it open
+        let mut dev = sim_loaded(&music);
+        FAIL_SET.set(Some(op::GET_MACRO));
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        FAIL_SET.set(None);
+        assert!(e.to_string().contains("(os error"), "{e}");
+        assert!(e.to_string().contains("so no reset was sent"), "{e}");
+        let after_reset = dev.pacing.last_transfer + RESET_QUIET;
+        assert_ne!(dev.pacing.quiet_until, after_reset, "no reset went out");
+        let picture = reads("870d020402b4b4b4"); // then no reply to the picture read
+        let mut dev = sim_loaded(&picture);
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("so no reset was sent"), "{e}");
+        assert!(dev.link.is_none(), "dropped, as for the other backup reads");
+        assert!(latest_reset_backup(&dev.reset_root).is_none());
+        assert_ne!(
+            dev.pacing.quiet_until,
+            dev.pacing.last_transfer + RESET_QUIET,
+            "no reset went out"
+        );
+        // #327: the board went to picture 2 while picture 1 was read
+        let mut dev = sim_loaded(&picture);
+        let replies = &mut dev.link.as_mut().unwrap().0.transport.replies;
+        replies.extend(stored_picture([7; 3]).repeat(2));
+        replies.extend([hex(PICTURE_2)]);
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("changed during the backup"), "{e}");
+        assert!(is_refusal(&e));
+        let after = dev.pacing.last_transfer + RESET_QUIET;
+        assert_ne!(dev.pacing.quiet_until, after, "no reset went out");
+        assert!(latest_reset_backup(&dev.reset_root).is_none());
+    }
+
+    /// Each setting's frame rebuilds only from its own bytes and name: a changed opcode or
+    /// checksum, or another setting's name, doesn't.
+    #[test]
+    fn settings_frames_rebuild_only_under_their_own_name() {
+        let frames = settings_frames(&captured_state());
+        for (name, frame) in &frames {
+            let frame = frame.unwrap();
+            assert_eq!(rebuild_setting(name, &frame), Some(frame), "{name}");
+            let mut keymap = frame;
+            keymap[0] = op::SET_KEY_SLOT;
+            assert_ne!(rebuild_setting(name, &keymap), Some(keymap), "{name}");
+            let mut sum = frame;
+            let at = if *name == "lighting" { 8 } else { 7 };
+            sum[at] ^= 1;
+            assert_ne!(rebuild_setting(name, &sum), Some(sum), "{name}");
+            for (other, _) in frames.iter().filter(|(n, _)| n != name) {
+                assert_ne!(
+                    rebuild_setting(other, &frame),
+                    Some(frame),
+                    "{name} as {other}"
+                );
+            }
+        }
+    }
+
+    /// What a restore reads before it plans: every layer and macro, as the sim has them loaded,
+    /// then the state.
+    fn restore_reads() -> Vec<&'static str> {
+        let mut r = fresh_load(F10_PAGE, "");
+        r.extend(PASS);
+        r
+    }
+
+    /// Layer 1's page with F10 (slots 48 to 63).
+    const F10_PAGE: &str = concat!(
+        "000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000",
+        "00004300"
+    );
+
+    /// The keys and macros are compared with the board, not with what the page loaded: another
+    /// program changed F10 and emptied macro 1 since, and both come back.
+    #[test]
+    fn a_restore_compares_with_the_board_as_it_is_now() {
+        let press = [Step::Key {
+            usage: 0x0007_0004,
+            down: true,
+        }];
+        let blob = encode_macro_steps(1, &press).unwrap();
+        let good = to_hex(&blob);
+        let mut backup = backup_of(&captured_state());
+        backup.layers[Layer::Base1.index()][60] = [0, 0, 0x43, 0];
+        backup.macros[0][..blob.len()].copy_from_slice(&blob);
+        let changed = F10_PAGE.replace("43", "44");
+        let mut replies = fresh_load(&changed, "");
+        replies.extend(PASS);
+        replies.extend(page_reads(&changed)); // before the key's write, and after it
+        replies.extend(page_reads(F10_PAGE));
+        for page in ["", &good, "", "", ""] {
+            replies.extend(page_reads(page)); // the macro before its write, and after it
+        }
+        let mut dev = sim_loaded(&replies);
+        dev.stored.macros[0] = Some(backup.macros[0].clone()); // as the backup, like F10
+        let dir = dev.reset_root.join(format!("{RESET_DIR}100"));
+        backup.save(&dir).unwrap();
+        dev.set("factory_restore", &Value::Trigger).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT, op::SET_MACRO]);
+        assert_eq!(dev.restore_note, "Changes restored: 2");
+        // the read breaks off: nothing written, no mark
+        std::fs::remove_file(dir.join(RESTORED)).unwrap();
+        let mut dev2 = sim_loaded(&replies[..50]);
+        dev2.reset_root = dev.reset_root.clone();
+        assert!(dev2.set("factory_restore", &Value::Trigger).is_err());
+        assert!(dev2.link.is_none() && !dir.join(RESTORED).exists());
+        assert_eq!(dev2.restore_note, "Stopped; changes restored: 0");
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
+    }
+
+    /// A restore's keymap writes pass write_slot's Fn guard: F10 = Fn in the backup, onto a
+    /// key marked as maybe in mod-tap, is refused and counted, with nothing sent.
+    #[test]
+    fn a_restore_refuses_fn_onto_a_key_that_may_latch() {
+        let mut dev = sim_loaded(&restore_reads());
+        dev.modes_key = format!("restore-fn-{}", std::process::id());
+        let tentative = Mark {
+            mode: MOD_TAP,
+            landed: false,
+        };
+        dev.mark(60, tentative).unwrap();
+        let mut backup = backup_of(&captured_state());
+        backup.layers[Layer::Base1.index()][60] = [0x0A, 0x01, 0, 0];
+        backup
+            .save(&dev.reset_root.join(format!("{RESET_DIR}100")))
+            .unwrap();
+        dev.set("factory_restore", &Value::Trigger).unwrap();
+        assert_eq!(dev.restore_note, "Changes restored: 0, refused: 1");
+        // the knob has no key label
+        let knob = RestoreWrite::Slot(Layer::Base1, 53, [9, 2, 0, 0]);
+        assert_eq!(restore_item(&knob), "Knob (Layer 1)");
+        assert!(sim_sets(&dev).is_empty());
+        let _ = dev.mark(60, Mark::default());
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
+    }
+
+    /// restore() end to end on the sim. A damaged backup sends nothing; a whole one writes what
+    /// differs, counts a guard's refusal and names everything it leaves out, in the readout
+    /// and in not-restored.txt; an error from the board stops it, and the note says where.
+    #[test]
+    fn a_restore_writes_counts_and_names_what_it_leaves_out() {
+        let state = captured_state();
+        let mut was = state.clone();
+        was.debounce = state.debounce + 1;
+        let mut backup = ResetBackup {
+            settings: settings_frames(&was)
+                .into_iter()
+                .map(|(n, f)| (n.to_string(), f.unwrap()))
+                .collect(),
+            ..backup_of(&state)
+        };
+        backup.layers[Layer::Base1.index()][60] = [0x0A, 0x01, 0, 0]; // Fn, refused below
+        backup.layers[Layer::Tap1.index()][60] = [0, 0, 0x43, 0]; // a key-mode row
+        backup.macros[3][..4].copy_from_slice(&hex("0100ee80")[..4]); // unreadable
+        let mut dev = sim_loaded(&restore_reads());
+        dev.modes_key = format!("restore-left-{}", std::process::id());
+        let tentative = Mark {
+            mode: MOD_TAP,
+            landed: false,
+        };
+        dev.mark(60, tentative).unwrap();
+        let dir = dev.reset_root.join(format!("{RESET_DIR}100"));
+        // damaged: refused before anything is read or sent
+        backup.save(&dir).unwrap();
+        std::fs::write(dir.join("settings.txt"), "").unwrap();
+        let e = dev.set("factory_restore", &Value::Trigger).unwrap_err();
+        assert!(is_refusal(&e), "{e}");
+        let e = e.to_string();
+        assert!(
+            e.contains("settings.txt is missing or damaged, so nothing was restored"),
+            "{e}"
+        );
+        assert!(e.contains("move that folder elsewhere"), "{e}");
+        assert!(sim_sets(&dev).is_empty() && dev.restore_note.is_empty());
+        // whole: the debounce goes, Fn is refused, and three items are left out
+        std::fs::remove_dir_all(&dir).unwrap();
+        backup.save(&dir).unwrap();
+        dev.set("factory_restore", &Value::Trigger).unwrap();
+        assert!(dir.join(RESTORED).exists(), "ran to the end");
+        assert_eq!(dev.restore_note, "Changes restored: 1, refused: 1");
+        assert_eq!(sim_sets(&dev), [op::SET_DEBOUNCE]);
+        let left = "the extra actions of mod-tap and DKS keys, macro 4, F10 (Layer 1)";
+        assert_eq!(dev.restore_left, left);
+        let listed = std::fs::read_to_string(dir.join(NOT_RESTORED)).unwrap();
+        assert_eq!(listed, left.replace(", ", "\n") + "\n");
+        let shown = |dev: &mut Ak820Max<Fake, FakeClock>, id: &str| {
+            let c = reset_controls(true, Some(&dir), &dev.restore_note, &dev.restore_left);
+            c.into_iter().find(|c| c.id == id).map(|c| c.kind)
+        };
+        assert_eq!(
+            shown(&mut dev, "restore_left"),
+            Some(Kind::Readout(left.into()))
+        );
+        // a key the board doesn't verify stops it, after the debounce, and says so
+        let _ = dev.mark(60, Mark::default());
+        backup.layers[Layer::Base1.index()][60] = [0, 0, 0x44, 0]; // F11: no reply to verify
+        std::fs::remove_dir_all(&dir).unwrap();
+        backup.save(&dir).unwrap();
+        let mut dev2 = sim_loaded(&restore_reads());
+        dev2.reset_root = dev.reset_root.clone();
+        std::fs::create_dir_all(dev2.backup_dir.as_ref().unwrap()).unwrap();
+        let e = dev2.set("factory_restore", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("no more replies"), "{e}");
+        assert_eq!(dev2.restore_note, "Stopped; changes restored: 1");
+        assert!(dev2.restore_left.is_empty());
+        assert!(!dir.join(RESTORED).exists(), "stopped: not marked");
+        // the key's page isn't as loaded: refused, but after the debounce, so not "Not changed"
+        let mut replies = restore_reads();
+        let changed = format!("{}0000040000000000", "0".repeat(88)); // slot 59 now holds A
+        replies.extend(page_reads(&changed));
+        let mut changed = sim_loaded(&replies);
+        changed.reset_root = dev.reset_root.clone();
+        let e = changed.set("factory_restore", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("changed on the keyboard"), "{e}");
+        assert_eq!(changed.restore_note, "Stopped; changes restored: 1");
+        assert!(!is_refusal(&e));
+        // only rows it can't put back: no write, and never "Nothing differs"
+        let mut rows = backup_of(&state);
+        rows.layers[Layer::Base1.index()][60] = [0, 0, 0x43, 0]; // as the sim's F10
+        rows.layers[Layer::Tap1.index()][60] = [0, 0, 0x43, 0];
+        std::fs::remove_dir_all(&dir).unwrap();
+        rows.save(&dir).unwrap();
+        let mut dev3 = sim_loaded(&restore_reads());
+        dev3.reset_root = dev.reset_root.clone();
+        dev3.set("factory_restore", &Value::Trigger).unwrap();
+        assert_eq!(dev3.restore_note, "Changes restored: 0");
+        assert_eq!(
+            dev3.restore_left,
+            "the extra actions of mod-tap and DKS keys"
+        );
+        // only the mark can't be written: not the system's error alone
+        std::fs::remove_file(dir.join(RESTORED)).unwrap();
+        std::fs::create_dir(dir.join(RESTORED)).unwrap();
+        let mut dev4 = sim_loaded(&restore_reads());
+        dev4.reset_root = dev.reset_root.clone();
+        let e = dev4.set("factory_restore", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("the restore is done, but"), "{e}");
+        assert_eq!(dev4.restore_note, "Changes restored: 0");
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
+    }
+
+    /// A macro the board keeps differently (a very long one, say) is named, and what comes after
+    /// it is still restored, so the backup counts as restored; an unread one stops the restore.
+    #[test]
+    fn a_macro_that_reads_back_different_doesnt_stop_the_restore() {
+        let press = [Step::Key {
+            usage: 0x0007_0004,
+            down: true,
+        }];
+        let blob = encode_macro_steps(1, &press).unwrap();
+        let good = to_hex(&blob);
+        let mut backup = backup_of(&captured_state());
+        backup.layers[Layer::Base1.index()][60] = [0, 0, 0x43, 0]; // as the sim's F10
+        for slot in [3, 5] {
+            backup.macros[slot][..blob.len()].copy_from_slice(&blob);
+        }
+        let run = |shown: &[&str]| {
+            let mut replies = restore_reads();
+            for page in shown {
+                replies.extend(page_reads("")); // the slot before the write, empty
+                for page in [*page, "", "", ""] {
+                    replies.extend(page_reads(page));
+                }
+            }
+            let mut dev = sim_loaded(&replies);
+            let dir = dev.reset_root.join(format!("{RESET_DIR}100"));
+            backup.save(&dir).unwrap();
+            let r = dev.set("factory_restore", &Value::Trigger);
+            let restored = dir.join(RESTORED).exists();
+            let _ = std::fs::remove_dir_all(&dev.reset_root);
+            (r.is_ok(), restored, dev)
+        };
+        let (ok, restored, dev) = run(&["", &good]);
+        assert!(ok && restored);
+        assert_eq!(sim_sets(&dev), [op::SET_MACRO; 2]);
+        assert_eq!(dev.restore_note, "Changes restored: 1, refused: 1");
+        assert_eq!(dev.restore_left, "macro 4 (reads back different)");
+        let (ok, restored, dev) = run(&[]); // no reply
+        assert!(!ok && !restored);
+        assert_eq!(dev.restore_note, "Stopped; changes restored: 0");
+    }
+
+    /// #588: so is a key the board doesn't keep.
+    #[test]
+    fn a_key_the_keyboard_doesnt_keep_doesnt_stop_the_restore() {
+        let press = [Step::Key {
+            usage: 0x0007_0004,
+            down: true,
+        }];
+        let blob = encode_macro_steps(1, &press).unwrap();
+        let good = to_hex(&blob);
+        let mut backup = backup_of(&captured_state());
+        backup.layers[Layer::Base1.index()][60] = [0, 0, 0x44, 0];
+        backup.macros[3][..blob.len()].copy_from_slice(&blob);
+        let mut replies = restore_reads();
+        for page in [F10_PAGE, F10_PAGE, "", &good, "", "", ""] {
+            replies.extend(page_reads(page)); // F10 before and after, then macro 4
+        }
+        let mut dev = sim_loaded(&replies);
+        let dir = dev.reset_root.join(format!("{RESET_DIR}100"));
+        backup.save(&dir).unwrap();
+        let done = dev.set("factory_restore", &Value::Trigger);
+        let restored = dir.join(RESTORED).exists();
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
+        done.unwrap();
+        assert!(restored);
+        assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT, op::SET_MACRO]);
+        assert_eq!(dev.restore_note, "Changes restored: 1, refused: 1");
+        assert_eq!(dev.restore_left, "F10 (Layer 1) (reads back different)");
+    }
+
+    /// The restore reads the picture back after the lighting frame that shows it: the same one
+    /// isn't uploaded; one that differs is, and the page shows it under the colours painted but
+    /// not applied, which stay; a picture that can't be read stops the restore.
+    #[test]
+    fn a_restored_picture_goes_only_when_read_and_different() {
+        let state = captured_state();
+        let mut shown = state.clone();
+        shown.led.mode = 13;
+        let mut backup = ResetBackup {
+            settings: settings_frames(&shown)
+                .into_iter()
+                .map(|(n, f)| (n.to_string(), f.unwrap()))
+                .collect(),
+            ..backup_of(&state)
+        };
+        backup.picture = Some([[1, 2, 3]; 128]);
+        backup.layers[Layer::Base1.index()][60] = [0, 0, 0x43, 0]; // as the sim's F10
+        // the six raw 0x8C pages of a picture, each read twice after its sentinel
+        let pages = |rgb: [u8; 3]| -> Vec<String> {
+            rgb.repeat(128).chunks(REPORT_LEN).map(to_hex).collect()
+        };
+        let (same, other) = (pages([1, 2, 3]), pages([7, 7, 7]));
+        // `shows`: the 0x87 before the upload and the one after it
+        let run = |board: &[String], shows: &[&'static str]| {
+            let mut replies: Vec<&str> = restore_reads();
+            for page in board {
+                replies.extend(["80010d", page, page]);
+            }
+            replies.extend(shows);
+            let mut dev = sim_loaded(&replies);
+            backup
+                .save(&dev.reset_root.join(format!("{RESET_DIR}100")))
+                .unwrap();
+            dev.host.picture = vec![Some([9, 9, 9]); 128];
+            dev.set("keys", &Value::LedColor(5, [255, 0, 0])).unwrap();
+            dev.backup_dir = None;
+            let r = dev.set("factory_restore", &Value::Trigger);
+            let saved = dev.backup_dir.take().map(backups);
+            let _ = std::fs::remove_dir_all(&dev.reset_root);
+            (r, dev, saved)
+        };
+        let (r, dev, saved) = run(&same, &[PICTURE_1]);
+        r.unwrap();
+        assert_eq!(saved, None);
+        assert_eq!(sim_sets(&dev), [op::SET_LEDPARAM], "the same picture stays");
+        assert_eq!(dev.restore_note, "Changes restored: 1");
+        // one that differs is read twice, and stays if the two readings differ (#1083)
+        let unsure = [&other[..], &pages([0; 3])].concat();
+        let (r, dev, saved) = run(&unsure, &[PICTURE_1; 2]);
+        r.unwrap();
+        assert_eq!((sim_sets(&dev), saved), (vec![op::SET_LEDPARAM], None));
+        assert_eq!(dev.restore_note, "Changes restored: 1, refused: 1");
+        let other = [&other[..], &other].concat();
+        let (r, dev, saved) = run(&other, &[PICTURE_1; 2]);
+        r.unwrap();
+        let replaced = ("picture-1.bin".to_string(), [7; USERPIC_BYTES].to_vec());
+        assert_eq!(saved, Some(vec![replaced]), "what it replaced");
+        let mut sets = vec![op::SET_LEDPARAM];
+        sets.extend([op::SET_USERPIC; 7]);
+        assert_eq!(sim_sets(&dev), sets);
+        let mut page = vec![Some([1, 2, 3]); 128];
+        page[5] = Some([255, 0, 0]);
+        assert_eq!(dev.host.picture, page);
+        assert!(dev.host.unsaved() && dev.picture_read);
+        assert_eq!(dev.restore_note, "Changes restored: 2");
+        // #327: the board went to picture 2 before the upload, then during it
+        let mut sets = vec![op::SET_LEDPARAM];
+        let (r, dev, _) = run(&other, &[PICTURE_2]);
+        r.unwrap();
+        assert_eq!(sim_sets(&dev), sets, "not onto picture 2");
+        assert_eq!(dev.restore_note, "Changes restored: 1, refused: 1");
+        assert!(dev.host.unsaved());
+        let (r, dev, _) = run(&other, &[PICTURE_1, PICTURE_2]);
+        assert!(r.unwrap_err().to_string().contains("during the upload"));
+        sets.extend([op::SET_USERPIC; 7]);
+        assert_eq!(sim_sets(&dev), sets);
+        assert_eq!(dev.restore_note, "Stopped; changes restored: 1");
+        assert!(dev.host.unsaved());
+        let (r, dev, _) = run(&[], &[]); // no reply: unread, so nothing uploaded
+        assert!(r.is_err());
+        assert_eq!(sim_sets(&dev), [op::SET_LEDPARAM]);
+        assert_eq!(dev.restore_note, "Stopped; changes restored: 1");
+    }
+
+    /// A restore replaces many keys at once, so it saves a layer first, also one that is as our
+    /// own last write left it: no other file has the user's newer keys.
+    #[test]
+    fn a_restore_saves_the_keys_it_replaces() {
+        let f10 = |code: &str| format!("{}0000{code}00", "0".repeat(96));
+        let (now, back) = (f10("43"), f10("44"));
+        let mut replies = restore_reads();
+        replies.extend(page_reads(&now));
+        replies.extend(page_reads(&back));
+        let mut dev = sim_loaded(&replies);
+        dev.backup_dir = None;
+        let base = Layer::Base1.index();
+        dev.stored.left = dev.stored.layers;
+        let replaced = dev.stored.layers[base].unwrap();
+        let mut backup = backup_of(&captured_state());
+        backup.layers[base][60] = [0, 0, 0x44, 0];
+        let dir = dev.reset_root.join(format!("{RESET_DIR}100"));
+        backup.save(&dir).unwrap();
+        dev.set("factory_restore", &Value::Trigger).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT]);
+        let saved = backups(dev.backup_dir.take().expect("a backup"));
+        let layer = ("keymap_1.bin".to_string(), replaced.as_flattened().to_vec());
+        assert_eq!(saved, [layer]);
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
+    }
+
+    /// A few keys are named; of a longer list the readout says how many, and where the file is.
+    #[test]
+    fn a_long_not_restored_list_points_at_its_file() {
+        let left = vec!["right Shift (Layer 2)".to_string(); 384];
+        let dir = std::path::Path::new("/backup/ak820max-reset-100");
+        assert_eq!(
+            left_readout(&left, dir),
+            "384 items, listed in /backup/ak820max-reset-100/not-restored.txt"
+        );
+        let refused = ["F10 (Layer 1)", "F11 (Layer 1)", "F12 (Layer 2)"]
+            .map(|key| format!("{key} (reads back different)"));
+        assert_eq!(left_readout(&refused, dir), refused.join(", "));
+    }
+
+    /// A second reset before a restore would back up the factory state over the real backup:
+    /// refused, nothing read or sent, and the UI says why, until a restore runs to the end.
+    #[test]
+    fn a_reset_waits_until_the_last_backup_is_restored() {
+        let mut dev = sim_loaded(&[]);
+        let dir = dev.reset_root.join(format!("{RESET_DIR}100"));
+        backup_of(&captured_state()).save(&dir).unwrap();
+        let log =
+            |dev: &Ak820Max<Fake, FakeClock>| dev.link.as_ref().unwrap().0.transport.log.len();
+        let before = log(&dev);
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("hasn't been restored"), "{e}");
+        assert!(is_refusal(&e));
+        assert!(e.to_string().contains(&format!("{RESET_DIR}100")), "{e}");
+        assert_eq!(log(&dev), before, "nothing read or sent");
+        let c = reset_controls(true, Some(&dir), "", "");
+        let find = |id: &str| c.iter().find(|c| c.id == id).unwrap();
+        assert!(!find("factory_reset").enabled && find("factory_restore").enabled);
+        assert_eq!(
+            find("reset_unrestored").kind,
+            Kind::Readout("Restore the last backup first".into())
+        );
+        assert!(!c.iter().any(|c| c.id == "reset_wait"), "loaded");
+        let at = |c: &[Control], id: &str| c.iter().position(|c| c.id == id).unwrap();
+        assert!(at(&c, "reset_unrestored") < at(&c, "factory_reset"));
+        // right after a reset: unrestored and still loading, so both greyed, both say why
+        let fresh = reset_controls(false, Some(&dir), "", "");
+        let after = |id: &str| fresh.iter().find(|c| c.id == id);
+        assert!(!after("factory_reset").unwrap().enabled);
+        assert!(!after("factory_restore").unwrap().enabled);
+        for why in ["reset_wait", "reset_unrestored"] {
+            assert!(at(&fresh, why) < at(&fresh, "factory_reset"), "{why}");
+        }
+        let last = format!("{} (not restored)", backup_time(100));
+        assert_eq!(find("reset_backup").kind, Kind::Readout(last));
+        // restored: the reset goes ahead to its reads (none scripted here)
+        std::fs::write(dir.join(RESTORED), b"").unwrap();
+        assert!(
+            reset_controls(true, Some(&dir), "", "")
+                .iter()
+                .any(|c| c.id == "factory_reset" && c.enabled)
+        );
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        assert!(!e.to_string().contains("hasn't been restored"), "{e}");
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
+    }
+
+    /// The preset belongs to the layer the board is on when it's written: 0x85 is read fresh
+    /// first, so a board moved to key layer 2 since the plan refuses it; on layer 0 it goes.
+    #[test]
+    fn a_restored_preset_reads_the_layer_first() {
+        let state = captured_state();
+        let mut was = state.clone();
+        was.hall_preset = (state.hall_preset + 1) % 4;
+        let mut backup = ResetBackup {
+            settings: settings_frames(&was)
+                .into_iter()
+                .map(|(n, f)| (n.to_string(), f.unwrap()))
+                .collect(),
+            ..backup_of(&state)
+        };
+        backup.layers[Layer::Base1.index()][60] = [0, 0, 0x43, 0]; // as the sim's F10
+        let cases = [
+            ("8504", vec![], "preset"),
+            ("8500", vec![op::SET_HALL_PRESET], ""),
+        ];
+        for (profile, sets, left) in cases {
+            let mut replies = restore_reads();
+            replies.push(profile);
+            let mut dev = sim_loaded(&replies);
+            backup
+                .save(&dev.reset_root.join(format!("{RESET_DIR}100")))
+                .unwrap();
+            dev.set("factory_restore", &Value::Trigger).unwrap();
+            assert_eq!(sim_sets(&dev), sets, "{profile}");
+            assert_eq!(dev.restore_left, left, "{profile}");
+            let _ = std::fs::remove_dir_all(&dev.reset_root);
+        }
+    }
+
+    /// A clock set back can't file a new backup below the newest, which a restore picks.
+    #[test]
+    fn a_reset_backup_is_filed_above_the_newest() {
+        let mut replies = restore_reads();
+        replies.extend(extra_layers([""; 3]).repeat(2));
+        let mut dev = sim_loaded(&replies);
+        let future = dev.reset_root.join(format!("{RESET_DIR}99999999999"));
+        backup_of(&captured_state()).save(&future).unwrap();
+        std::fs::write(future.join(RESTORED), b"").unwrap();
+        dev.set("factory_reset", &Value::Trigger).unwrap();
+        let newest = latest_reset_backup(&dev.reset_root).unwrap();
+        assert_eq!(reset_secs(&newest), Some(100_000_000_000));
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
+    }
+
+    /// A backup of `state` with empty keymaps and macros.
+    fn backup_of(state: &State) -> ResetBackup {
+        ResetBackup {
+            layers: [[[0; 4]; 128]; 6],
+            extra: [[[0; 4]; 128]; 3],
+            macros: vec![vec![0; MACRO_BYTES]; usize::from(MACRO_SLOTS)],
+            settings: settings_frames(state)
+                .into_iter()
+                .map(|(n, f)| (n.to_string(), f.unwrap()))
+                .collect(),
+            picture: None,
+        }
+    }
+
+    /// With the link down and the caches full, a reset or a restore reopens first, which
+    /// empties the caches: both refuse as still loading, with nothing sent (#183's review).
+    #[test]
+    fn a_reopen_before_a_reset_or_restore_refuses_while_loading() {
+        let mut dev = sim_reopening(vec![Some(vec![]), Some(vec![]), Some(vec![])]);
+        dev.link().unwrap();
+        dev.reset_root =
+            std::env::temp_dir().join(format!("rgbgui-test-reopen-{}", std::process::id()));
+        let dir = dev.reset_root.join(format!("{RESET_DIR}100"));
+        backup_of(&captured_state()).save(&dir).unwrap();
+        std::fs::write(dir.join(RESTORED), b"").unwrap(); // so a reset may go ahead
+        for id in ["factory_reset", "factory_restore"] {
+            load_everything(&mut dev);
+            dev.drop_link(); // as a raw OS error does
+            let e = dev.set(id, &Value::Trigger).unwrap_err();
+            assert!(e.to_string().contains("still loading"), "{id}: {e}");
+            assert!(is_refusal(&e), "{id}");
+            assert!(sim_sets(&dev).is_empty(), "{id}");
+        }
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
+    }
+
+    #[test]
+    fn a_reset_backup_reads_back_and_refuses_damage() {
+        let state = captured_state();
+        let mut layers = [[[0; 4]; 128]; 6];
+        layers[Layer::Base1.index()][60] = [0, 0, 0x43, 0];
+        let backup = ResetBackup {
+            layers,
+            extra: [[[0; 4]; 128]; 3],
+            macros: vec![vec![0; MACRO_BYTES]; usize::from(MACRO_SLOTS)],
+            settings: settings_frames(&state)
+                .into_iter()
+                .map(|(n, f)| (n.to_string(), f.unwrap()))
+                .collect(),
+            picture: Some([[1, 2, 3]; 128]),
+        };
+        let root = std::env::temp_dir().join(format!("rgbgui-test-rbl-{}", std::process::id()));
+        let (old, new) = (
+            root.join(format!("{RESET_DIR}100")),
+            root.join(format!("{RESET_DIR}200")),
+        );
+        backup.save(&old).unwrap();
+        backup.save(&new).unwrap();
+        assert_eq!(latest_reset_backup(&root), Some(new.clone()));
+        assert_eq!(ResetBackup::load(&new).unwrap(), backup);
+        // a folder in the way: the save fails and leaves no partial folder behind
+        assert!(backup.save(&new).is_err());
+        let left: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+        // each damaged or missing part is named, one at a time, from a whole backup
+        let settings = std::fs::read_to_string(new.join("settings.txt")).unwrap();
+        let cut = settings.lines().take(6).collect::<Vec<_>>().join("\n") + "\n";
+        let damage: [(&str, &dyn Fn()); 7] = [
+            ("layer6.bin", &|| {
+                std::fs::write(new.join("layer6.bin"), [0; 10]).unwrap()
+            }),
+            ("macro-50.bin", &|| {
+                std::fs::remove_file(new.join("macro-50.bin")).unwrap()
+            }),
+            ("settings.txt", &|| {
+                std::fs::write(new.join("settings.txt"), "").unwrap()
+            }),
+            ("settings.txt", &|| {
+                std::fs::write(new.join("settings.txt"), &cut).unwrap()
+            }),
+            ("settings.txt", &|| {
+                let extra = settings.clone() + "debounce 1100\n";
+                std::fs::write(new.join("settings.txt"), extra).unwrap()
+            }),
+            ("picture.bin", &|| {
+                std::fs::remove_file(new.join("picture.bin")).unwrap()
+            }),
+            ("settings.txt", &|| {
+                // debounce's opcode flipped to a keymap write (0x13)
+                let flipped = settings.replace("debounce 11", "debounce 13");
+                std::fs::write(new.join("settings.txt"), flipped).unwrap()
+            }),
+        ];
+        for (part, harm) in damage {
+            let _ = std::fs::remove_dir_all(&new);
+            backup.save(&new).unwrap();
+            harm();
+            let e = ResetBackup::load(&new).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{part}");
+            assert!(e.to_string().contains(part), "{part}: {e}");
+        }
+        // without a picture, its line says so and no picture.bin is needed
+        let none = ResetBackup {
+            picture: None,
+            ..backup.clone()
+        };
+        let _ = std::fs::remove_dir_all(&new);
+        none.save(&new).unwrap();
+        assert!(!new.join("picture.bin").exists());
+        assert_eq!(ResetBackup::load(&new).unwrap(), none);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_restore_writes_only_what_differs_the_layer_before_the_preset() {
+        let state = captured_state();
+        let mut was = state.clone();
+        was.debounce = state.debounce + 1;
+        was.profile = 4;
+        let mut layers = [[[0; 4]; 128]; 6];
+        layers[Layer::Base1.index()][60] = [0, 0, 0x44, 0]; // F10 was F11
+        layers[Layer::Tap1.index()][60] = [0, 0, 0x43, 0]; // a mod-tap row
+        let blob = encode_macro_steps(
+            1,
+            &[Step::Key {
+                usage: 0x0007_0004,
+                down: true,
+            }],
+        )
+        .unwrap();
+        let mut macros = vec![vec![0; MACRO_BYTES]; usize::from(MACRO_SLOTS)];
+        macros[0][..blob.len()].copy_from_slice(&blob);
+        let backup = ResetBackup {
+            layers,
+            extra: [[[0; 4]; 128]; 3],
+            macros,
+            settings: settings_frames(&was)
+                .into_iter()
+                .map(|(n, f)| (n.to_string(), f.unwrap()))
+                .collect(),
+            picture: None,
+        };
+        let mut stored = Stored::new();
+        for layer in Layer::ALL {
+            stored.layers[layer.index()] = Some([[0; 4]; 128]);
+        }
+        stored.macros = vec![Some(vec![0; MACRO_BYTES]); usize::from(MACRO_SLOTS)];
+        let (writes, skipped) = plan_restore(&backup, &state, &stored);
+        let kinds: Vec<String> = writes
+            .iter()
+            .map(|w| match w {
+                RestoreWrite::Frame(n, _) => n.clone(),
+                RestoreWrite::Slot(l, s, _) => format!("{} {s}", l.id()),
+                RestoreWrite::Macro(s, ..) => format!("macro {s}"),
+                RestoreWrite::Picture(n, _) => format!("picture {n}"),
+            })
+            .collect();
+        assert_eq!(kinds, ["debounce", "layer", "keymap_1 60", "macro 0"]);
+        // a backup taken on key layer 2 holds layer 2's preset, which is never written
+        assert_eq!(
+            skipped,
+            [
+                "switch preset (was Comfort; it can only be set with Layer 1 active)",
+                "the extra actions of mod-tap and DKS keys"
+            ]
+        );
+        let names = |writes: &[RestoreWrite]| -> Vec<String> {
+            let frame = |w: &RestoreWrite| match w {
+                RestoreWrite::Frame(n, _) => Some(n.clone()),
+                _ => None,
+            };
+            writes.iter().filter_map(frame).collect()
+        };
+        let frames = |st: &State| -> Vec<(String, Report)> {
+            settings_frames(st)
+                .into_iter()
+                .map(|(n, f)| (n.to_string(), f.unwrap()))
+                .collect()
+        };
+        // on layer 0 in the backup, the board now on layer 2: the layer, then the preset,
+        // though the preset read on layer 2 looks the same
+        let mut on2 = state.clone();
+        on2.profile = 4;
+        let layer0 = ResetBackup {
+            settings: frames(&state),
+            ..backup_of(&state)
+        };
+        assert_eq!(
+            names(&plan_restore(&layer0, &on2, &stored).0),
+            ["layer", "preset"]
+        );
+        // both on layer 0: a changed preset goes alone
+        let mut comfort = state.clone();
+        comfort.hall_preset = (state.hall_preset + 1) % 4;
+        assert_eq!(
+            names(&plan_restore(&layer0, &comfort, &stored).0),
+            ["preset"]
+        );
+        // nothing differs: nothing to write
+        let mut same = backup.clone();
+        same.settings = settings_frames(&state)
+            .into_iter()
+            .map(|(n, f)| (n.to_string(), f.unwrap()))
+            .collect();
+        same.layers = [[[0; 4]; 128]; 6];
+        same.macros = vec![vec![0; MACRO_BYTES]; usize::from(MACRO_SLOTS)];
+        assert_eq!(plan_restore(&same, &state, &stored), (vec![], vec![]));
+        // the picture goes with the number its lighting frame selects
+        let mut second = state.clone();
+        (second.led.mode, second.led.flags) = (13, 0x10);
+        same.settings = frames(&second);
+        same.picture = Some([[1, 2, 3]; 128]);
+        let writes = plan_restore(&same, &state, &stored).0;
+        assert_eq!(names(&writes), ["lighting"]);
+        let picture = RestoreWrite::Picture(1, Box::new([[1, 2, 3]; 128]));
+        assert_eq!(writes[1..], [picture]);
+    }
+
+    /// Macros are planned as write_macro sends them, at least once: an empty slot with
+    /// repeat 0 equals one read back as 1, and repeat 0 with steps is written as 1. A blob this
+    /// driver can't read is listed, even when the board's can't be read either.
+    #[test]
+    fn a_restore_plans_macros_as_write_macro_sends_them() {
+        let press = [Step::Key {
+            usage: 0x0007_0004,
+            down: true,
+        }];
+        let mut backup = backup_of(&captured_state());
+        let mut twice = encode_macro_steps(1, &press).unwrap();
+        twice[0] = 0; // repeat 0
+        backup.macros[2][..twice.len()].copy_from_slice(&twice);
+        backup.macros[3][..4].copy_from_slice(&hex("0100ee80")[..4]);
+        let mut stored = Stored::new();
+        for layer in Layer::ALL {
+            stored.layers[layer.index()] = Some([[0; 4]; 128]);
+        }
+        stored.macros = vec![Some(vec![0; MACRO_BYTES]); usize::from(MACRO_SLOTS)];
+        stored.macros[1].as_mut().unwrap()[0] = 1; // empty, read back as repeat 1
+        let mut board = vec![0xFF; MACRO_BYTES];
+        board[..4].copy_from_slice(&hex("0100ee81")[..4]);
+        stored.macros[3] = Some(board); // unreadable on the board too
+        let (writes, skipped) = plan_restore(&backup, &captured_state(), &stored);
+        assert_eq!(writes, [RestoreWrite::Macro(2, 1, press.to_vec())]);
+        assert_eq!(skipped, ["macro 4"]);
+    }
+
+    #[test]
+    fn the_reset_controls_wait_for_a_load_and_a_backup() {
+        let c = reset_controls(false, None, "", "");
+        let enabled = |c: &[Control], id: &str| c.iter().find(|c| c.id == id).unwrap().enabled;
+        assert!(!enabled(&c, "factory_reset") && !enabled(&c, "factory_restore"));
+        assert!(
+            c.iter().any(|c| c.id == "reset_wait"),
+            "says why it's greyed"
+        );
+        // the reset never ships without its confirmation, and it names what goes for good
+        let reset = c.iter().find(|c| c.id == "factory_reset").unwrap();
+        let text = reset.confirm.as_deref().expect("a confirmation");
+        assert!(
+            text.contains("pairings") && text.contains("can't be undone"),
+            "{text}"
+        );
+        // closing waits for the running command, so it doesn't call the reset off
+        assert!(
+            text.contains("closing RGB GUI doesn't stop the reset"),
+            "{text}"
+        );
+        // the restore asks too, at any time: it replaces what was changed since the backup
+        let restore = c.iter().find(|c| c.id == "factory_restore").unwrap();
+        let text = restore.confirm.as_deref().expect("a confirmation");
+        assert!(text.contains("replace what is on the keyboard"), "{text}");
+        let root = std::env::temp_dir().join(format!("rgbgui-test-rc-{}", std::process::id()));
+        let dir = root.join(format!("{RESET_DIR}1797960000"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let made = backup_time(1_797_960_000); // 2026-12-22 17:20 UTC
+        assert!(made.starts_with("2026-12-2") && made.len() == 16, "{made}");
+        // unrestored, then restored: every readout but the wrapping lists fits its 52 characters
+        let left = left_readout(&vec!["macro 4".to_string(); 20], &dir);
+        let unrestored = reset_controls(true, Some(&dir), "Changes restored: 3", &left);
+        std::fs::write(dir.join(RESTORED), b"").unwrap();
+        let c = reset_controls(true, Some(&dir), "Changes restored: 3", &left);
+        assert!(enabled(&c, "factory_reset") && enabled(&c, "factory_restore"));
+        assert!(!c.iter().any(|c| c.id == "reset_wait"));
+        for c in c.iter().chain(&unrestored) {
+            if let Kind::Readout(t) = &c.kind {
+                let wraps = ["reset_lost", "restore_left"].contains(&&*c.id);
+                assert!(wraps || t.len() <= 52, "{}: {t}", c.id);
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -7307,10 +10545,11 @@ mod tests {
         );
         let start =
             sim_with_layers(&["8500", "9d03"]).set("hall_dks_start", &Value::KeyValue(60, 1.0));
+        let e = start.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
         assert_eq!(
-            start.unwrap_err().kind(),
-            io::ErrorKind::Unsupported,
-            "start point outside DKS"
+            e.to_string(),
+            "The \"F10\" key isn't in DKS mode: set its Key mode to DKS first"
         );
         // an action in layer 2 or 3 needs DKS
         let mut dev = sim_with_layers(&[]);
@@ -7324,7 +10563,7 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::Unsupported);
         assert_eq!(
             e.to_string(),
-            "this action needs the key in DKS mode (set with this app)"
+            "The \"F10\" key needs the DKS key mode for this action (set with this app)"
         );
     }
 
@@ -7340,7 +10579,84 @@ mod tests {
             frames.iter().all(|f| f[0] != op::GET_USERPIC),
             "read the picture"
         );
-        assert!(!dev.picture_read, "left for a plain refresh");
+        assert!(!dev.picture_read, "left for the next read");
+        // #787: that is the one after the first idle slice, not the refresh 30 s later. Once: the
+        // reads after the slices that follow take nothing from the board
+        let half = Duration::from_millis(500);
+        let feed = |dev: &mut Ak820Max<Fake, FakeClock>, replies: Vec<Report>| {
+            dev.link.as_mut().unwrap().0.transport.replies = replies;
+        };
+        let layer: Vec<Report> = layer_replies(1).iter().map(|r| hex(r)).collect();
+        feed(&mut dev, layer.clone());
+        assert!(dev.background(half, &|| false).unwrap());
+        let mut read: Vec<Report> = replies.iter().map(|r| hex(r)).collect();
+        read.extend(stored_picture([1, 2, 3]));
+        read.push(hex(replies[0]));
+        feed(&mut dev, read);
+        dev.controls().unwrap();
+        assert_eq!(dev.host.picture[5], Some([1, 2, 3]));
+        feed(&mut dev, layer);
+        assert!(dev.background(half, &|| false).unwrap());
+        let log =
+            |dev: &Ak820Max<Fake, FakeClock>| dev.link.as_ref().unwrap().0.transport.log.len();
+        let before = log(&dev);
+        dev.controls().unwrap();
+        assert_eq!(log(&dev), before);
+        assert_eq!(dev.stored.loaded(), (2, 0), "and the keymaps go on");
+    }
+
+    /// #837: a failed read of the picture is repeated by the next refresh, but not by each step of
+    /// loading the keymaps.
+    #[test]
+    fn a_picture_that_failed_to_read_is_read_again() {
+        let mut replies = PASS.to_vec();
+        replies[0] = "870d020400000000"; // picture mode, picture 1
+        let mut dev = sim(&replies);
+        let half = Duration::from_millis(500);
+        let feed = |dev: &mut Ak820Max<Fake, FakeClock>, replies: Vec<Report>| {
+            dev.link.as_mut().unwrap().0.transport.replies = replies;
+        };
+        let asked = |dev: &Ak820Max<Fake, FakeClock>| {
+            let frames = &dev.link.as_ref().unwrap().0.transport.frames;
+            frames.iter().filter(|f| f[0] == op::GET_USERPIC).count()
+        };
+        let state: Vec<Report> = replies.iter().map(|r| hex(r)).collect();
+        let layer: Vec<Report> = layer_replies(1).iter().map(|r| hex(r)).collect();
+        dev.controls().unwrap();
+        feed(&mut dev, layer.clone());
+        dev.background(half, &|| false).unwrap();
+        // the picture's first page reads different the second time, at each try
+        let mut fails = state.clone();
+        fails.extend([hex(IDENTIFY[1]), [1; 64], [2; 64]]);
+        feed(&mut dev, fails.clone());
+        dev.controls().unwrap();
+        assert_eq!((asked(&dev), dev.host.picture[5]), (2, None));
+        feed(&mut dev, layer);
+        dev.background(half, &|| false).unwrap();
+        dev.controls().unwrap();
+        assert_eq!(asked(&dev), 2, "a loading step");
+        let red = Value::LedColor(5, [255, 0, 0]);
+        dev.set("keys", &red).unwrap();
+        dev.controls().unwrap();
+        assert_eq!(asked(&dev), 2, "a painted key");
+        dev.host.edits.clear();
+        dev.host.picture[5] = None;
+        for refresh in 2..5 {
+            feed(&mut dev, fails.clone());
+            dev.controls().unwrap();
+            assert_eq!(asked(&dev), 2 * refresh, "one try each");
+        }
+        // this one works, and none after it asks again
+        let mut read = state;
+        read.extend(stored_picture([1, 2, 3]));
+        read.push(hex(replies[0]));
+        feed(&mut dev, read);
+        dev.controls().unwrap();
+        assert_eq!(dev.host.picture[5], Some([1, 2, 3]));
+        let all = asked(&dev);
+        feed(&mut dev, fails);
+        dev.controls().unwrap();
+        assert_eq!(asked(&dev), all);
     }
 
     /// A sim whose link can reopen: each open takes the next reply list (IDENTIFY first); a
@@ -7371,12 +10687,13 @@ mod tests {
         });
         let mut dev = Ak820Max::new("sim".into(), open, FakeClock(now));
         dev.state = Some(captured_state());
+        dev.reset_root = scratch_root();
         dev.detected = true;
         static SIMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = SIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         dev.modes_key = format!("reopening-{n}");
         dev.marks = load_marks(&dev.modes_key);
-        dev.values = load_values(&dev.modes_key);
+        dev.values = load_values(&dev.modes_key, 0);
         dev
     }
 
@@ -7416,6 +10733,10 @@ mod tests {
         let cached = dev.controls().unwrap();
         assert_eq!(log(&dev), before, "no transfer right after a slice");
         assert!(cached.iter().any(|c| c.id == "keymap_1"));
+        assert!(
+            cached.iter().any(|c| c.id == "factory_reset"),
+            "the reset's too"
+        );
         dev.controls().unwrap();
         assert!(log(&dev) > before, "the next refresh reads the board");
         // everything loaded: nothing to do, and the next refresh reads the board again
@@ -7565,7 +10886,7 @@ mod tests {
         let mut dev = Ak820Max::new("sim".into(), open, FakeClock(now));
         dev.modes_key = format!("refresh-during-{}", std::process::id());
         dev.marks = load_marks(&dev.modes_key);
-        dev.values = load_values(&dev.modes_key);
+        dev.values = load_values(&dev.modes_key, 0);
         let (tx, rx) = std::sync::mpsc::channel();
         let (utx, updates) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
@@ -7620,8 +10941,9 @@ mod tests {
         refresh_during_get(replies, 2 + PASS.len() + 17);
     }
 
-    /// A write ends the cache: the `controls()` after a set reads the board, even for a change
-    /// that sent nothing.
+    /// A set ends the cache: the `controls()` after it reads the board, even if it sent nothing.
+    /// Not after a painted key, which changes only what the page holds: "Fill all" is 81 of them,
+    /// and a read takes about a second (#712).
     #[test]
     fn a_set_ends_the_cached_controls() {
         let mut replies = PASS.to_vec();
@@ -7633,12 +10955,28 @@ mod tests {
             dev.background(Duration::from_millis(500), &|| false)
                 .unwrap()
         );
-        dev.set("keys", &Value::LedColor(0, [1, 2, 3])).unwrap();
         let log =
             |dev: &Ak820Max<Fake, FakeClock>| dev.link.as_ref().unwrap().0.transport.log.len();
         let before = log(&dev);
+        for key in 0..3 {
+            dev.set("keys", &Value::LedColor(key, [1, 2, 3])).unwrap();
+            let c = dev.controls().unwrap();
+            let shown = c.iter().find_map(|c| match &c.kind {
+                Kind::PerKey { colors, .. } => Some(colors[key]),
+                _ => None,
+            });
+            assert_eq!(shown, Some(Some([1, 2, 3])));
+        }
+        assert_eq!(log(&dev), before, "a painted key reads nothing");
+        // another change ends it, also with a painted key before the next read
+        dev.set("keys", &Value::Bool(true)).unwrap_err();
+        dev.set("keys", &Value::LedColor(0, [1, 2, 3])).unwrap();
         dev.controls().unwrap();
         assert!(log(&dev) > before, "read the board after a set");
+        // and so does a read that failed: the board has no answer left
+        dev.controls().unwrap_err();
+        dev.set("keys", &Value::LedColor(0, [1, 2, 3])).unwrap();
+        assert!(!dev.cached);
     }
 
     /// #270's review: a key whose layer our own write un-loaded (its read-back failed) loads that
@@ -7745,7 +11083,7 @@ mod tests {
         };
         assert!(text.starts_with("Loading stopped: "), "{text}");
         assert!(
-            text.ends_with("tries again after the next command"),
+            text.ends_with(". RGB GUI tries again within 30 seconds"),
             "{text}"
         );
         // and so does each layer that is off (#469)
@@ -7753,7 +11091,12 @@ mod tests {
         let off: Vec<_> = c.iter().filter(|c| c.id.starts_with("keymap_")).collect();
         for c in off.iter().filter(|c| c.id != "keymap_state") {
             let why = c.unavailable.as_deref().unwrap_or_default();
-            assert!(!c.enabled && why.starts_with("loading stopped: "), "{c:?}");
+            // the reason stands once, on the line above
+            assert_eq!(
+                why,
+                "loading stopped; RGB GUI tries again within 30 seconds"
+            );
+            assert!(!c.enabled);
         }
         // a change to a layer behind the one that failed says so too
         let e = dev.load_layer(Layer::Base2).unwrap_err().to_string();
@@ -7770,12 +11113,352 @@ mod tests {
         assert_eq!(dev2.load_error, None);
     }
 
+    /// The inline loads #270 added, pinned by its fix check: a batch after a refused pre-read
+    /// or a reopen, a used macro read and backed up inline, a failed inline read dropping
+    /// the link and backing up nothing, a mode change through an inline tap-layer read.
+    mod inline_loads {
+        use super::*;
+
+        const F10: [u8; 4] = [0, 0, 0x43, 0];
+        const F11: [u8; 4] = [0, 0, 0x44, 0];
+        const F12: [u8; 4] = [0, 0, 0x45, 0];
+
+        /// Page 3 (slots 48..64) as hex, with `entries` set.
+        fn page3(entries: &[(u8, [u8; 4])]) -> String {
+            let mut bytes = [0u8; 64];
+            for (slot, code) in entries {
+                let off = usize::from(slot - 48) * 4;
+                bytes[off..off + 4].copy_from_slice(code);
+            }
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        }
+
+        /// A whole layer read: the sentinel, then each page twice; page 3 is `p3`, page 0 is `p0`.
+        fn whole_layer<'a>(p0: &'a str, p3: &'a str) -> Vec<&'a str> {
+            let mut r = vec!["80010d"];
+            for page in 0..8 {
+                let p = match page {
+                    0 => p0,
+                    3 => p3,
+                    _ => "",
+                };
+                r.extend([p, p]);
+            }
+            r
+        }
+
+        /// Idle time after a batch: one layer or macro. A key change on a layer that isn't loaded
+        /// is refused before it (#445).
+        fn idle_loads_one(dev: &mut Ak820Max<Fake, FakeClock>) {
+            let b = dev.actions.decode(F12, Layer::Base1, 61);
+            let first = dev.stored.layers[Layer::Base1.index()].is_none();
+            if first {
+                let e = dev.set("keymap_1", &Value::Action(key(61), b)).unwrap_err();
+                assert!(e.to_string().contains("still loading"), "{e}");
+            }
+            assert!(dev.background(Duration::ZERO, &|| false).unwrap());
+        }
+
+        fn key(slot: u8) -> usize {
+            keymap_keys().iter().position(|(_, s)| *s == slot).unwrap()
+        }
+
+        /// Finding 2, the real sequence: key A's pre-read finds the page changed (layer 1 un-loaded),
+        /// the worker's read-back reads the board (and loads nothing), idle time loads it, then key B
+        /// is written.
+        #[test]
+        fn refused_pre_read_then_read_back_then_next_key_is_written() {
+            let changed = page3(&[(60, F10), (61, F11)]); // F11 appeared at 61 on the keyboard
+            let after_b = page3(&[(60, F10), (61, F12)]);
+            let mut replies: Vec<&str> = Vec::new();
+            replies.extend(page_reads(&changed)); // key A's pre-read: differs from the cache
+            replies.extend(PASS); // the worker's read-back after key A
+            replies.extend(whole_layer("", &changed)); // idle time: layer 1 read whole
+            replies.extend(page_reads(&changed)); // key B's pre-read
+            replies.extend(page_reads(&after_b)); // and its read-back
+            let mut dev = sim_with_layers(&replies);
+            std::fs::create_dir_all(dev.backup_dir.as_ref().unwrap()).unwrap();
+            let a = dev.actions.decode(F12, Layer::Base1, 60);
+            let e = dev.set("keymap_1", &Value::Action(key(60), a)).unwrap_err();
+            assert!(e.to_string().contains("reloading"), "{e}");
+            assert!(dev.stored.layers[Layer::Base1.index()].is_none());
+            dev.controls().unwrap();
+            assert!(
+                dev.stored.layers[Layer::Base1.index()].is_none(),
+                "a refresh never loads"
+            );
+            idle_loads_one(&mut dev);
+            let b = dev.actions.decode(F12, Layer::Base1, 61);
+            dev.set("keymap_1", &Value::Action(key(61), b)).unwrap();
+            assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT], "only key B's SET");
+            let map = dev.stored.layers[Layer::Base1.index()].unwrap();
+            assert_eq!((map[60], map[61]), (F10, F12));
+            let _ = std::fs::remove_dir_all(dev.backup_dir.as_ref().unwrap());
+        }
+
+        /// Finding 2 after a reopen: key A's SET fails with an OS error (link dropped), the read-back
+        /// reopens (caches emptied, backup folder forgotten), idle time loads layer 1, and key B backs it
+        /// up whole into a new folder under the sim's own data folder, and is written.
+        #[test]
+        fn a_reopen_mid_batch_then_the_next_key_is_written() {
+            let base_s: &'static str = Box::leak(page3(&[(60, F10)]).into_boxed_str());
+            let after_s: &'static str = Box::leak(page3(&[(60, F10), (61, F12)]).into_boxed_str());
+            let first: Vec<&'static str> = page_reads(base_s).to_vec(); // key A's pre-read, then its SET fails
+            let mut second: Vec<&'static str> = PASS.to_vec(); // the read-back after the reopen
+            second.extend(whole_layer("", base_s));
+            second.extend(page_reads(base_s));
+            second.extend(page_reads(after_s));
+            let mut dev = sim_reopening(vec![Some(first), Some(second)]);
+            dev.link().unwrap();
+            let mut map = [[0u8; 4]; 128];
+            map[60] = F10;
+            dev.stored.layers[Layer::Base1.index()] = Some(map);
+            let dir1 = dev.reset_root.join("first");
+            std::fs::create_dir_all(&dir1).unwrap();
+            dev.backup_dir = Some(dir1.clone());
+            FAIL_SET.with(|f| f.set(Some(op::SET_KEY_SLOT)));
+            let a = dev.actions.decode(F12, Layer::Base1, 60);
+            let e = dev.set("keymap_1", &Value::Action(key(60), a)).unwrap_err();
+            FAIL_SET.with(|f| f.set(None));
+            assert!(e.raw_os_error().is_some(), "{e}");
+            assert!(dev.link.is_none(), "an OS error drops the link");
+            dev.controls().unwrap(); // the read-back reopens
+            assert!(dev.backup_dir.is_none() && dev.stored.loaded() == (0, 0));
+            idle_loads_one(&mut dev);
+            let b = dev.actions.decode(F12, Layer::Base1, 61);
+            dev.set("keymap_1", &Value::Action(key(61), b)).unwrap();
+            assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT]);
+            let dir2 = dev.backup_dir.clone().unwrap();
+            assert!(dir2.starts_with(&dev.reset_root), "{}", dir2.display());
+            let saved = std::fs::read(dir2.join(format!("{}.bin", Layer::Base1.id()))).unwrap();
+            assert_eq!(saved.len(), 512, "the whole layer, as loaded");
+            assert_eq!(
+                &saved[240..244],
+                &F10,
+                "slot 60 as the board had it before key B"
+            );
+            let _ = std::fs::remove_dir_all(&dev.reset_root);
+        }
+
+        /// #335: a restore reads a used (four-page) macro right before it replaces it, and backs up
+        /// that one whole, not the one loaded before.
+        #[test]
+        fn a_restored_macro_backs_up_what_it_replaces() {
+            let used = format!("{:0<128}", "010004b2043200000000");
+            let zero = "00".repeat(64);
+            let press = |down| Step::Key {
+                usage: 0x0007_0004,
+                down,
+            };
+            let steps = vec![press(true), press(false)];
+            let blob = encode_macro_steps(1, &steps).unwrap();
+            let mut full = blob.clone();
+            full.resize(MACRO_BYTES, 0);
+            let pages: Vec<String> = (0..4)
+                .map(|p| {
+                    full[p * 64..p * 64 + 64]
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect()
+                })
+                .collect();
+            let mut replies: Vec<&str> = vec!["80010d", &used, &used, "80010d"];
+            replies.extend([zero.as_str(); 6]);
+            for p in &pages {
+                replies.extend(["80010d", p.as_str(), p.as_str()]);
+            }
+            let mut dev = sim_with_layers(&replies);
+            let dir = dev.backup_dir.clone().unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            dev.stored.macros[7] = Some(vec![0; MACRO_BYTES]); // empty when it was loaded
+            assert!(dev.restore_write(RestoreWrite::Macro(7, 1, steps)).unwrap());
+            assert!(
+                sim_sets(&dev).iter().all(|op| *op == op::SET_MACRO) && !sim_sets(&dev).is_empty()
+            );
+            let saved = std::fs::read(dir.join("macro-08.bin")).unwrap();
+            assert_eq!(saved.len(), MACRO_BYTES, "backed up whole");
+            assert_eq!(
+                &saved[..10],
+                &hex("010004b2043200000000")[..10],
+                "the old macro"
+            );
+            assert_eq!(
+                decode_macro_steps(dev.stored.macros[7].as_ref().unwrap())
+                    .unwrap()
+                    .1
+                    .len(),
+                2
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Finding 2, the macro write's inline read failing: refused, nothing sent or backed up, the
+        /// slot still not loaded.
+        #[test]
+        fn a_failed_inline_macro_read_writes_and_backs_up_nothing() {
+            let mut dev = sim_with_layers(&["80010d", "01", "02"]); // page 0 differs between reads
+            let dir = dev.backup_dir.clone().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let press = |down| Step::Key {
+                usage: 0x0007_0004,
+                down,
+            };
+            let m = Macro {
+                name: "Macro 8".into(),
+                repeat: Some(1),
+                steps: Some(vec![press(true), press(false)]),
+                bound: false,
+            };
+            let e = dev.set("macros", &Value::Macro(7, m)).unwrap_err();
+            assert!(e.to_string().contains("no reply to 0x8b"), "{e}");
+            assert!(sim_sets(&dev).is_empty(), "nothing sent");
+            assert!(dev.stored.macros[7].is_none());
+            assert_eq!(
+                std::fs::read_dir(&dir).unwrap().count(),
+                0,
+                "nothing backed up"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Finding 2 through `plan_bindings`: a mod-tap change after idle time has loaded the tap layer, the
+        /// binding write then using that read (no second read).
+        #[test]
+        fn a_mode_change_uses_the_tap_layer_idle_time_loaded() {
+            let tapped = format!("{}00004300", "0".repeat(96)); // page 3 with F10 at slot 60
+            let mut replies = whole_layer("", ""); // the tap layer, in idle time
+            replies.extend(["8500", "9d03"]);
+            replies.extend(page_reads(&tapped)); // layer 0: F10
+            for _ in 1..=3 {
+                replies.extend(page_reads("")); // the auxiliary slots, empty
+            }
+            replies.extend(page_reads("")); // the binding write's pre-read
+            replies.extend(page_reads(&tapped)); // and its read-back
+            let mut dev = sim_with_layers(&replies);
+            load_everything(&mut dev);
+            dev.stored.layers[Layer::Tap1.index()] = None;
+            std::fs::create_dir_all(dev.backup_dir.as_ref().unwrap()).unwrap();
+            idle_loads_one(&mut dev);
+            dev.set("hall_mode", &Value::KeyValue(60, 4.0)).unwrap();
+            assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT, op::SET_HALL_KEY]);
+            let mut want: Vec<_> = (0..KEYMAP_PAGES).flat_map(|p| [(1, p); 2]).collect();
+            want.extend(F10_LAYERS_0_TO_3);
+            want.extend([(1, 3); 4]);
+            assert_eq!(page_requests(&dev), want);
+            assert_eq!(dev.host.hall[60].map(|k| k.mode), Some(MOD_TAP));
+            assert_eq!(dev.stored.layers[Layer::Tap1.index()].unwrap()[60], F10);
+            let _ = std::fs::remove_dir_all(dev.backup_dir.as_ref().unwrap());
+        }
+
+        /// The load-error readout on the real path: a slice fails (link dropped), the next refresh
+        /// reopens and shows it, a slice that loads clears it.
+        #[test]
+        fn the_load_error_shows_after_a_reopen_and_clears_on_a_load() {
+            let mut second = PASS.to_vec();
+            second.extend(layer_replies(1));
+            let mut dev = sim_reopening(vec![Some(PASS.to_vec()), Some(second)]);
+            dev.controls().unwrap();
+            FAIL_SET.set(Some(op::GET_REV)); // the connection is lost
+            let lost = dev.background(Duration::from_millis(500), &|| false);
+            FAIL_SET.set(None);
+            assert!(lost.is_err() && dev.link.is_none());
+            let readout = |c: Vec<Control>| match c
+                .into_iter()
+                .find(|c| c.id == "keymap_state")
+                .unwrap()
+                .kind
+            {
+                Kind::Readout(t) => t,
+                k => panic!("{k:?}"),
+            };
+            let shown = readout(dev.controls().unwrap()); // reopens
+            eprintln!("readout after the error: {shown:?}");
+            assert!(shown.starts_with("Loading stopped: "), "{shown}");
+            assert!(
+                dev.background(Duration::from_millis(500), &|| false)
+                    .unwrap()
+            );
+            let shown = readout(dev.controls().unwrap()); // cached, after a slice that loaded
+            eprintln!("readout after a load: {shown:?}");
+            assert!(!shown.starts_with("Loading stopped"), "{shown}");
+        }
+
+        /// A slice cut mid-layer leaves nothing half-loaded: the next slice reads the layer
+        /// whole, and only that read lands in the cache and the backup.
+        #[test]
+        fn a_cut_slice_leaves_no_half_layer_for_a_write() {
+            let p0a = "aa".repeat(64);
+            let p0b = "bb".repeat(64);
+            let p3 = page3(&[(60, F10)]);
+            let after = page3(&[(60, F10), (61, F12)]);
+            let mut replies: Vec<&str> = vec!["80010d", &p0a, &p0a, "", ""]; // cut after page 1
+            replies.extend(whole_layer(&p0b, &p3));
+            replies.extend(page_reads(&p3));
+            replies.extend(page_reads(&after));
+            let mut dev = sim(&replies);
+            dev.link().unwrap();
+            let dir = std::env::temp_dir().join(format!(
+                "rgbgui-fixcheck-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            dev.backup_dir = Some(dir.clone());
+            let asked = std::cell::Cell::new(0);
+            let stop = || {
+                asked.set(asked.get() + 1);
+                asked.get() > 5
+            };
+            assert!(!dev.background(Duration::from_millis(500), &stop).unwrap());
+            assert_eq!(
+                dev.stored.loaded(),
+                (0, 0),
+                "the half-read layer is dropped"
+            );
+            idle_loads_one(&mut dev);
+            let b = dev.actions.decode(F12, Layer::Base1, 61);
+            dev.set("keymap_1", &Value::Action(key(61), b)).unwrap();
+            let map = dev.stored.layers[Layer::Base1.index()].unwrap();
+            assert_eq!(
+                map[0], [0xbb; 4],
+                "page 0 from the whole read, not the cut one"
+            );
+            let saved = std::fs::read(dir.join(format!("{}.bin", Layer::Base1.id()))).unwrap();
+            assert_eq!(&saved[..4], &[0xbb; 4]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     fn load_everything(dev: &mut Ak820Max<Fake, FakeClock>) {
         for layer in Layer::ALL {
             dev.stored.layers[layer.index()].get_or_insert([[0; 4]; 128]);
         }
         dev.stored.macros = vec![Some(vec![0; MACRO_BYTES]); usize::from(MACRO_SLOTS)];
         dev.shown_macros = dev.stored.macros.clone();
+    }
+
+    /// #574: what the last slice missed may have been read by a save since.
+    #[test]
+    fn a_load_error_goes_once_nothing_is_missing() {
+        let mut dev = sim(&[]);
+        load_everything(&mut dev);
+        dev.load_error = Some("no reliable reply".into());
+        let state = dev.state.clone().unwrap();
+        let mut shown = |missing: bool| {
+            if missing {
+                dev.stored.macros[3] = None;
+            }
+            let controls = dev.assemble("1.13", &state);
+            let row = controls.into_iter().find(|c| c.id == "keymap_state");
+            match row.map(|c| c.kind) {
+                Some(Kind::Readout(text)) => text,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(shown(false), "Loaded");
+        let text = shown(true);
+        assert!(text.starts_with("Loading stopped"), "{text}");
     }
 
     /// #243: the mark step reads the file fresh, and with the file unreadable a key this run
@@ -7875,7 +11558,8 @@ mod tests {
         let e = dev
             .set("keymap_1", &Value::Action(k, fn_named))
             .unwrap_err();
-        assert!(e.to_string().contains("toggle, mod-tap or DKS"), "{e}");
+        let named = "The \"F10\" key may be in a toggle, mod-tap or DKS mode: ";
+        assert!(e.to_string().starts_with(named), "{e}");
         let _ = restarted(&key, &[]).mark(60, Mark::default());
     }
 
@@ -7883,7 +11567,7 @@ mod tests {
     /// set doesn't reload it, the next idle slice does (#255).
     #[test]
     fn idle_time_reloads_a_macro_its_set_unloaded() {
-        let mut replies: Vec<&'static str> = vec!["80010d", "", ""]; // empty, as loaded
+        let mut replies = ["80010d", "", ""].repeat(2); // empty, as loaded: read twice
         replies.extend(["80010d", "01", "02"]); // the read-back: unreliable page 0
         replies.extend(PASS); // the set's read-back
         replies.extend(["80010d", "", ""]); // slot 4's page 0, empty: no more pages
@@ -7981,9 +11665,14 @@ mod tests {
         assert!(sim_sets(&dev).is_empty());
         assert_eq!(dev.state.as_ref().unwrap().profile, 4);
         // still on layer 1: the preset goes out
-        let mut dev = sim(&["850000000000007a"]);
+        let layer1 = "850000000000007a";
+        let mut dev = sim(&[layer1, IDENTIFY[1], layer1]);
         dev.set("hall_preset", &Value::Index(1)).unwrap();
         assert_eq!(sim_sets(&dev), [op::SET_HALL_PRESET]);
+        // on layer 2, but the first read got the request back (#575)
+        let mut dev = sim(&[layer1, IDENTIFY[1], "8504000000000076"]);
+        dev.set("hall_preset", &Value::Index(1)).unwrap_err();
+        assert!(sim_sets(&dev).is_empty());
     }
 
     #[test]
@@ -8005,7 +11694,46 @@ mod tests {
         let enabled = |id: &str| c.iter().find(|c| c.id == id).expect(id).enabled;
         assert!(enabled("backlight") && enabled("win_lock") && !enabled("hall_preset"));
         let note = &c.iter().find(|c| c.id == "layer_settings").unwrap().kind;
-        assert_eq!(note, &Kind::Readout("Switches: set on Layer 1".into()));
+        assert_eq!(
+            note,
+            &Kind::Readout("Preset, toggle, mod-tap and DKS: set on Layer 1".into())
+        );
+    }
+
+    /// #755: rows appear and go with neither the preset nor the key layer, nor do their help
+    /// texts, or the page would jump under the pointer once the keyboard has answered.
+    #[test]
+    fn the_switch_rows_keep_their_help() {
+        let helps = |hall_preset, profile| {
+            let state = State {
+                hall_preset,
+                profile,
+                ..captured_state()
+            };
+            let c = controls_for("1.13", &state, &Host::default());
+            c.into_iter()
+                .filter(|c| c.group.as_deref() == Some("Switches"))
+                .map(|c| (c.label, c.help))
+                .collect::<Vec<_>>()
+        };
+        let custom = helps(CUSTOM_PRESET, 0);
+        assert_eq!(custom, helps(0, 0));
+        assert_eq!(custom, helps(CUSTOM_PRESET, 4));
+        // the defaults they name are the ones a key's other values are set to
+        let k = HALL_DEFAULT;
+        for (label, mm) in [
+            ("Actuation point", k.actuation + 1),
+            ("Release point", k.release + 1),
+            ("Rapid trigger, press", k.rt_press),
+            ("Rapid trigger, release", k.rt_release),
+        ] {
+            let (_, help) = custom.iter().find(|(l, _)| l == label).unwrap();
+            let default = format!("Default: {:.1} mm.", f32::from(mm) / 10.0);
+            assert!(
+                help.as_ref().unwrap().ends_with(&default),
+                "{label}: {help:?}"
+            );
+        }
     }
 
     #[test]
@@ -8283,7 +12011,8 @@ mod tests {
         (good[16], good[25]) = (20, 36);
         assert!(payload_ok(&good));
         for (i, v, why) in [
-            (1, 4, "layer 4"),
+            (1, 1, "an auxiliary layer"),
+            (1, 5, "an auxiliary layer of key layer 2"),
             (2, 2, "another record type"),
             (3, 0x81, "mode bits beyond rapid trigger"),
             (4, 40, "actuation"),
@@ -8837,6 +12566,115 @@ mod tests {
         colors
     }
 
+    /// A device on the real keyboard, with its keymaps and macros all loaded (about 25 s).
+    fn live_device() -> Ak820Max<Hidraw, SystemClock> {
+        let node = hidraw::find(VID, PID)
+            .into_iter()
+            .find(|n| {
+                n.report_descriptor()
+                    .is_ok_and(|d| is_vendor_node(n.interface, &d))
+            })
+            .expect("the keyboard, on its cable");
+        let id = format!("live:{}", node.phys);
+        let open = Box::new(move || reopen(&node));
+        let mut dev = Ak820Max::new(id, open, SystemClock(Instant::now()));
+        // the user's backups, also for `check`, which only reads and so has no live opt-in (#371)
+        dev.reset_root = crate::devices::user_backup_root();
+        // a refresh opens the link and reads the state; keymaps and macros load in idle time
+        dev.controls().expect("read failed: stop");
+        while dev
+            .background(Duration::from_secs(5), &|| false)
+            .expect("load failed: stop")
+        {}
+        assert!(dev.all_loaded());
+        dev
+    }
+
+    /// Live #183, one step per run, named by `RGBGUI_AK820_STEP`:
+    /// - `reset`: the backup, then the factory reset (the Bluetooth and 2.4 GHz pairings go)
+    /// - `check`: reads only (it writes no frame), after the reset: is the board alive (layer 1's
+    ///   Esc and Fn, the Fn layer populated), and every planned restore frame, whole, into
+    ///   `restore-plan.txt` in the backup folder for the byte check; `restore` may skip some (a
+    ///   key already so, the same picture, a guard's refusal), never add or reorder any
+    /// - `restore`: those writes
+    ///
+    /// `reset` and `restore` run only when `RGBGUI_LIVE_WRITE` names this test.
+    #[test]
+    #[ignore = "resets the keyboard"]
+    fn ak820_live_reset_step() {
+        let step = std::env::var("RGBGUI_AK820_STEP").expect("set RGBGUI_AK820_STEP");
+        if step != "check"
+            && !crate::devices::live_write_opt_in(
+                "devices::ajazz_ak820_max::tests::ak820_live_reset_step",
+            )
+        {
+            return;
+        }
+        let mut dev = live_device();
+        match step.as_str() {
+            "reset" => {
+                dev.set("factory_reset", &Value::Trigger)
+                    .expect("reset failed: stop");
+                let dir = latest_reset_backup(&dev.reset_root).expect("a backup");
+                eprintln!("reset sent; backup in {}", dir.display());
+            }
+            "check" => {
+                let base = dev.stored.layers[Layer::Base1.index()].unwrap();
+                let fn_layer = dev.stored.layers[Layer::Fn.index()].unwrap();
+                let set = fn_layer.iter().filter(|a| **a != [0; 4]).count();
+                eprintln!(
+                    "layer 1: Esc {:02x?}, Fn {:02x?}; Fn layer: {set} keys set",
+                    base[0], base[65]
+                );
+                let dir = latest_reset_backup(&dev.reset_root).expect("a backup");
+                let backup = ResetBackup::load(&dir).unwrap();
+                let (link, _) = dev.link().unwrap();
+                let now = read_state(link).unwrap();
+                eprintln!("now: {now:?}");
+                let (writes, skipped) = plan_restore(&backup, &now, &dev.stored);
+                // every frame whole, one per line, for the byte check: `name hex64`
+                let mut lines = Vec::new();
+                for write in &writes {
+                    match write {
+                        RestoreWrite::Frame(name, f) => lines.push(format!("{name} {}", to_hex(f))),
+                        RestoreWrite::Slot(layer, slot, code) => {
+                            let f = layer.write(*slot, *code).expect("encodes");
+                            lines.push(format!("{} slot {slot} {}", layer.id(), to_hex(&f)));
+                        }
+                        RestoreWrite::Macro(slot, repeat, steps) => {
+                            let blob = encode_macro_steps(*repeat, steps).unwrap();
+                            for page in encode_macro(*slot, &blob).unwrap() {
+                                lines.push(format!("macro-{:02} {}", slot + 1, to_hex(&page)));
+                            }
+                        }
+                        RestoreWrite::Picture(_, colors) => {
+                            for page in encode_userpic(colors) {
+                                lines.push(format!("picture {}", to_hex(&page)));
+                            }
+                        }
+                    }
+                }
+                let plan = dir.join("restore-plan.txt");
+                std::fs::write(&plan, lines.join("\n") + "\n").unwrap();
+                for line in &lines {
+                    eprintln!("{}", &line[..line.len().min(60)]);
+                }
+                eprintln!(
+                    "{} writes, {} frames in {}; not restored: {skipped:?}",
+                    writes.len(),
+                    lines.len(),
+                    plan.display()
+                );
+            }
+            "restore" => {
+                dev.set("factory_restore", &Value::Trigger)
+                    .expect("restore stopped");
+                eprintln!("{}; not restored: {}", dev.restore_note, dev.restore_left);
+            }
+            other => panic!("unknown step {other}"),
+        }
+    }
+
     fn live_link() -> Link<Hidraw, SystemClock> {
         let nodes: Vec<_> = hidraw::find(VID, PID)
             .into_iter()
@@ -9109,9 +12947,11 @@ mod tests {
         );
         assert_eq!(a.decode(fn_map[0], Layer::Fn, 0), Action::Named(BASE_LAYER));
         assert_eq!(a, actions, "nothing new appended on a second decode");
-        let options = actions.options();
+        let options = actions.options(Layer::Fn);
         assert!(
-            options.iter().any(|o| o == "System 0D 02 01 00"),
+            options
+                .iter()
+                .any(|o| o == "Fn + Up function (0D 02 01 00)"),
             "brightness up keeps its code"
         );
         assert_eq!(
@@ -9119,6 +12959,93 @@ mod tests {
             NAMED.len() + MACRO_OPTIONS + actions.unnamed.len()
         );
         assert_eq!(options[NAMED.len()], "Macro 1 (repeat)");
+    }
+
+    /// #946: on key layers 1 and 2, for every key and the knob, what the vendor's defaults have.
+    #[test]
+    fn a_keys_own_function_is_the_factory_code() {
+        let mut a = Actions::default();
+        let base = dump_map(LAYER0_DUMP);
+        let own = Action::Named(BASE_LAYER);
+        assert_eq!(keymap_keys().len(), 84);
+        for layer in [Layer::Base1, Layer::Base2] {
+            for (key, slot) in keymap_keys() {
+                let code = a.encode(&own, layer, slot).unwrap();
+                assert_eq!(code, base[usize::from(slot)], "{layer:?} {}", key.label);
+                assert!(
+                    layer
+                        .write(slot, code)
+                        .is_some_and(|r| layer.write_ok(&r).is_ok())
+                );
+                // the map shows the key again, not the option
+                assert_ne!(a.decode(code, layer, slot), own);
+            }
+            assert!(a.encode(&own, layer, 10).is_err(), "no key there");
+            assert_eq!(a.options(layer)[BASE_LAYER], OWN_FUNCTION);
+            assert!(!a.options(layer).contains(&"Base layer".into()));
+        }
+        assert_eq!(a.options(Layer::Fn)[BASE_LAYER], "Base layer");
+        assert_eq!(a.encode(&own, Layer::Fn, 8).unwrap(), [0; 4]);
+    }
+
+    /// #1059: an action without a name isn't listed. Those are the ones a layer never takes.
+    #[test]
+    fn only_what_a_layer_always_refuses_has_no_name() {
+        let mut a = Actions::default();
+        // as `link` does: the Fn layer's own functions belong to that layer only (#1154)
+        for (slot, code) in FN_FACTORY {
+            a.decode(code, Layer::Fn, slot);
+        }
+        for layer in [
+            Layer::Base1,
+            Layer::Base2,
+            Layer::Fn,
+            Layer::Tap1,
+            Layer::Dks3,
+            Layer::Dks4,
+        ] {
+            for (i, name) in a.options(layer).iter().enumerate() {
+                let no = |(_, slot): &(_, u8)| a.encode(&Action::Named(i), layer, *slot).is_err();
+                let refused = keymap_keys().iter().all(no);
+                assert_eq!(name.is_empty(), refused, "{layer:?} {i} {name}");
+            }
+        }
+    }
+
+    /// "Select all" with one key changed: only that one is written, Esc and Fn stop nothing.
+    #[test]
+    fn own_function_writes_only_the_keys_that_changed() {
+        let base = dump_map(LAYER0_DUMP);
+        let mut changed = base;
+        changed[14] = [0, 0, 0x04, 0]; // W types A
+        let page = |map: &Keymap, slot: u8| -> String {
+            let page = usize::from(slot / 16) * 16;
+            let bytes = map[page..page + 16].as_flattened();
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        };
+        let mut pages = Vec::new();
+        let mut now = changed;
+        for (_, slot) in keymap_keys() {
+            pages.push(page(&now, slot));
+            if slot == 14 {
+                now = base;
+                pages.push(page(&now, slot)); // the read-back
+            }
+        }
+        let replies: Vec<&str> = pages.iter().flat_map(|p| page_reads(p)).collect();
+        let mut dev = sim_with_layers(&replies);
+        let dir = dev.backup_dir.clone().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        dev.stored.layers[Layer::Base2.index()] = Some(changed);
+        for i in 0..keymap_keys().len() {
+            let own = Value::Action(i, Action::Named(BASE_LAYER));
+            dev.set("keymap_2", &own).unwrap();
+        }
+        let frames = &dev.link.as_ref().unwrap().0.transport.frames;
+        let sets: Vec<_> = frames.iter().filter(|f| f[0] == op::SET_KEY_SLOT).collect();
+        assert_eq!(sets, [&hex("13040e00000000da00001a00")]);
+        assert_eq!(dev.stored.layers[Layer::Base2.index()], Some(base));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -9141,17 +13068,15 @@ mod tests {
         );
         for (action, layer) in [
             (Action::Named(DISABLED), Layer::Fn),
-            (Action::Named(BASE_LAYER), Layer::Base2),
+            (Action::Named(BASE_LAYER), Layer::Tap1),
             (Action::Keys(vec![0x0007_00E0, 0x000C_00E9]), Layer::Base1),
             (Action::Keys(vec![0x000C_00E9, 0x000C_00EA]), Layer::Base1),
             (Action::Keys(vec![0x0007_0004; 4]), Layer::Base1),
             (Action::Keys(vec![0x0007_00F0]), Layer::Base1),
             (Action::Named(NAMED.len() + MACRO_OPTIONS), Layer::Base1),
         ] {
-            assert!(
-                a.encode(&action, layer, 60).is_err(),
-                "{action:?} on {layer:?}"
-            );
+            let e = a.encode(&action, layer, 60).unwrap_err().to_string();
+            assert!(!e.contains("Named(") && !e.contains("Keys("), "{e}");
         }
     }
 
@@ -9356,7 +13281,14 @@ mod tests {
         let mut stored = Stored::new();
         stored.layers[0] = Some(base);
         let mut l = link(&[rev, &before, &before, rev, &before, &before]);
-        assert!(write_key_slot(&mut l, &mut stored, Layer::Base1, 60, [0, 0, 0x73, 0]).is_err());
+        let e = write_key_slot(&mut l, &mut stored, Layer::Base1, 60, [0, 0, 0x73, 0]);
+        let e = e.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "a restore goes on");
+        assert!(
+            e.to_string()
+                .starts_with("The \"F10\" key didn't keep its new action on \"Layer 1\";"),
+            "{e}"
+        );
         assert_eq!(
             stored.layers[0].unwrap()[60],
             base[60],
@@ -9378,7 +13310,11 @@ mod tests {
         let mut l = link(&[rev, &before, &before, rev, &both, &both]);
         let err =
             write_key_slot(&mut l, &mut stored, Layer::Base1, 60, [0, 0, 0x73, 0]).unwrap_err();
-        assert!(err.to_string().contains("[61]"), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "Layer 1 changed on the keyboard; reloading"
+        );
+        assert!(!is_refusal(&err), "the key itself was written");
         assert_eq!(stored.layers[0], None, "61 isn't replaced unseen (#445)");
     }
 
@@ -9445,7 +13381,12 @@ mod tests {
             replies.extend([rev, p.as_str(), p.as_str()]);
         }
         let mut l = link(&replies);
-        assert!(write_macro(&mut l, &mut Stored::new(), 49, 1, &steps).is_err());
+        // without its steps: they can be something private, and a screen reader reads it out
+        let e = write_macro(&mut l, &mut Stored::new(), 49, 1, &steps).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "macro 50 wasn't stored as it was sent; check its steps, then save it again"
+        );
     }
 
     #[test]
@@ -9486,12 +13427,124 @@ mod tests {
             a.encode(&factory, Layer::Base1, 41).is_err(),
             "not onto a base layer"
         );
+        // #786: named by what it does; one nobody has tried keeps its code
+        assert_eq!(a.options(Layer::Fn).last().unwrap(), "Factory reset (hold)");
+        a.decode([0x0A, 0x22, 0, 0], Layer::Fn, 46);
+        assert_eq!(
+            a.options(Layer::Fn).last().unwrap(),
+            "Fn + N function (0A 22 00 00)"
+        );
         let bt = a.decode([0x0E, 0, 0, 0], Layer::Fn, 8);
         assert!(a.encode(&bt, Layer::Base2, 8).is_err());
         // the same code read from a second slot may go back to either
         let again = a.decode([0x0E, 0, 0, 0], Layer::Fn, 14);
         assert_eq!(again, bt);
         assert!(a.encode(&bt, Layer::Fn, 14).is_ok() && a.encode(&bt, Layer::Fn, 8).is_ok());
+        // so it's no single key's, and neither is one from a base layer
+        assert_eq!(a.options(Layer::Fn).last().unwrap(), "System 0E 00 00 00");
+        a.decode([0x0A, 0x20, 0, 0], Layer::Base1, 34);
+        assert_eq!(
+            a.options(Layer::Base1).last().unwrap(),
+            "System 0A 20 00 00"
+        );
+        assert_eq!(a.options(Layer::Fn).last().unwrap(), "", "not this layer's");
+    }
+
+    /// #913: a damaged file that is deleted, and its .bak put in its place a moment later. In a
+    /// process of its own, as the tests share the file.
+    #[test]
+    fn a_refresh_doesnt_take_a_missing_file_for_an_empty_one() {
+        const CHILD: &str = "RGBGUI_TEST_MISSING_KEY_MODES";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "a_refresh_doesnt_take_a_missing_file_for_an_empty_one";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("devices::ajazz_ak820_max::tests::{name}"),
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let tapped = Mark {
+            mode: MOD_TAP,
+            landed: true,
+        };
+        let mut dev = sim(&[]);
+        dev.mark(60, tapped).unwrap();
+        dev.marks = None; // the file was damaged
+        let path = crate::config::file_path(KEY_MODES).unwrap();
+        let away = path.with_extension("away");
+        std::fs::rename(&path, &away).unwrap();
+        dev.assemble("1.13", &captured_state());
+        assert_eq!(dev.marks, None);
+        std::fs::rename(&away, &path).unwrap();
+        dev.assemble("1.13", &captured_state());
+        assert_eq!(dev.marks.unwrap()[60], tapped);
+        // removed on purpose: the next change goes on without it
+        dev.marks = None;
+        std::fs::remove_file(&path).unwrap();
+        dev.reload_marks();
+        assert_eq!(dev.marks, Some([Mark::default(); 128]));
+    }
+
+    /// #852: the Fn layer's own functions can be put back after a restart, though the keyboard no
+    /// longer holds them, each only on its own key.
+    #[test]
+    fn factory_fn_functions_are_offered_after_a_restart() {
+        // the whole table is what the board held
+        let mut read = Actions::default();
+        for (slot, code) in dump_map(FN_DUMP).iter().enumerate() {
+            read.decode(*code, Layer::Fn, slot as u8);
+        }
+        let mut dev = sim(&[]);
+        dev.link().unwrap();
+        assert_eq!(dev.actions, read);
+
+        // only the Fn layer's map names them by their key: elsewhere a search for the key must
+        // find nothing, so that the page says where keys are (#781)
+        let (on_fn, on_1) = (
+            dev.actions.options(Layer::Fn),
+            dev.actions.options(Layer::Base1),
+        );
+        assert_eq!(on_fn.len(), on_1.len(), "an action is a position in both");
+        for key in ["space", "backspace", "q", "v", "-", "=", "`", "\\"] {
+            let found = on_1.iter().find(|o| o.to_lowercase().contains(key));
+            assert_eq!(found, None, "{key}");
+        }
+        assert!(on_fn.iter().any(|o| o == "Fn + Q function (0E 00 00 00)"));
+        let options = on_fn;
+        for (name, code, slot) in [
+            ("Win key lock", [0x0A, 0x03, 0, 0], 17),
+            ("Fn + W function (0E 00 01 00)", [0x0E, 0, 1, 0], 14),
+        ] {
+            let action = Action::Named(options.iter().position(|o| o == name).expect(name));
+            let on = |layer, slot| dev.actions.encode(&action, layer, slot);
+            assert_eq!(on(Layer::Fn, slot).unwrap(), code);
+            let e = on(Layer::Fn, slot + 1).unwrap_err().to_string(); // another key
+            assert!(e.contains("A key combination"), "{e}");
+            assert!(on(Layer::Base1, slot).is_err(), "Layer 1");
+        }
+        // read from the keyboard as well: still there once
+        dev.actions.decode([0x0A, 0x03, 0, 0], Layer::Fn, 17);
+        assert_eq!(dev.actions, read);
+
+        // another firmware may use other codes: only what it holds
+        let mut other = sim(&[]);
+        let open = Fake {
+            replies: vec![hex(IDENTIFY[0]), hex("801401000000007e")],
+            log: vec![],
+            frames: vec![],
+            board_led: None,
+            now: Now::default(),
+        };
+        let mut once = Some(open);
+        other.open = Box::new(move || once.take().ok_or_else(|| io::Error::other("reopened")));
+        assert_eq!(other.link().unwrap().1, "1.14");
+        assert_eq!(other.actions, Actions::default());
     }
 
     #[test]
@@ -10056,6 +14109,17 @@ mod tests {
                 },
             ),
             "rt_off" => encode_hall_key(0, 60, &HALL_DEFAULT),
+            // press at 1.0 mm, release at 0.5 mm: near the bottom only rapid trigger lets go
+            "rt_shallow_off" | "rt_shallow_on" => encode_hall_key(
+                0,
+                60,
+                &HallKey {
+                    mode: if step == "rt_shallow_on" { 0x80 } else { 0 },
+                    actuation: 9,
+                    release: 4,
+                    ..HALL_DEFAULT
+                },
+            ),
             "speed_fast" => led(0x13, 0, 0x01, orange),
             "speed_restore" => led(0x13, 2, 0x01, orange),
             "picture_mode" => led(0x0D, 2, 0x00, cyan),
@@ -10100,6 +14164,19 @@ mod tests {
                 .replace(' ', "")
                 .as_str())[..26]
         );
+        for (step, bytes) in [
+            (
+                "rt_shallow_off",
+                "1a000100 09003c9f 04020200 00000000 14000000 00000000 0024",
+            ),
+            (
+                "rt_shallow_on",
+                "1a000180 09003c1f 04020200 00000000 14000000 00000000 0024",
+            ),
+        ] {
+            let want = hex(&bytes.replace(' ', ""));
+            assert_eq!(&part2_frame(step).unwrap()[..], &want[..], "{step}");
+        }
         let off = part2_frame("rt_off").unwrap();
         assert_eq!(
             &off[..26],

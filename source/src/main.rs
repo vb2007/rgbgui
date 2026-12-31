@@ -1,18 +1,17 @@
-// Prevent console window in addition to Slint window in Windows release builds when, e.g., starting the app via file manager. Ignored on other platforms.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-
 #[cfg(not(test))]
 #[macro_use(eprintln)] // the one that can't panic (#408)
 extern crate rgbgui;
 
 use rgbgui::instance::{self, Request};
 use rgbgui::scene::SceneArg;
+use rgbgui::tray_host;
 use rgbgui::worker::Command;
 use std::error::Error;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // needs Slint debug info, which only debug builds carry (build.rs)
+mod animation;
 #[cfg(all(test, debug_assertions))]
 mod e2e;
 mod glue;
@@ -20,6 +19,7 @@ mod grid;
 mod keymap;
 mod macros;
 mod picture;
+mod record;
 
 slint::include_modules!();
 
@@ -43,20 +43,28 @@ static PRIVATE_TEST_ENV: extern "C" fn() = {
     set
 };
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() {
+    // not returned: Rust would print the error's debug form (#718)
+    if let Err(e) = run() {
+        eprintln!("rgbgui: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mock = std::env::var_os("RGBGUI_MOCK").is_some();
     // `--scene=off` and other near misses get the usage line, not the window
     if args
         .iter()
         .any(|a| a.to_string_lossy().starts_with("--scene"))
     {
-        std::process::exit(scene_command(&args, instance::runtime_dir));
+        std::process::exit(scene_command(&args, mock, instance::runtime_dir));
     }
     if args
         .iter()
         .any(|a| a.to_string_lossy().starts_with("--apply"))
     {
-        let mock = std::env::var_os("RGBGUI_MOCK").is_some();
         let stop = Arc::new(AtomicBool::new(false));
         let hurry = stop.clone();
         // the process ends by itself once the restore is done
@@ -70,7 +78,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     // One instance per user (#105). Mock runs drive no hardware, so they skip the guard and
     // never meet a real instance or each other.
-    let guard = if std::env::var_os("RGBGUI_MOCK").is_some() {
+    let guard = if mock {
         None
     } else {
         match instance::start(&instance::runtime_dir()?, "rgbgui")? {
@@ -84,6 +92,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let ui = AppWindow::new()?;
     // Matches the installed .desktop file, so desktops show its name and icon for the window.
     slint::set_xdg_app_id("io.github.vb2007.rgbgui")?;
+    let weak = ui.as_weak();
+    let text_size = rgbgui::text_size::watch(move |size| {
+        let _ = weak.upgrade_in_event_loop(move |ui| ui.set_text_size(size));
+    });
     let closer = guard.as_ref().map(|g| g.closer());
     let connection = glue::connect(&ui);
     connection.finish_at_exit(closer.clone());
@@ -96,6 +108,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             ui.as_weak(),
             guard.closer(),
             connection.sender(),
+            connection.icon_there(),
         ))?;
         // after a suspend, the saved settings come back as at a power-on (#82)
         let send = connection.sender();
@@ -123,12 +136,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         &connection,
         move || {
             let tray = close_to_tray.as_ref().and_then(|t| t.upgrade());
-            // and a host still shows the icon (#231): if it went away (waybar quit), hiding
-            // the window would leave the app running invisibly, so close quits as usual
-            tray.is_some_and(|t| t.get_close_to_tray()) && glue::tray_host_ready()
+            tray.is_some_and(|t| glue::hides_to_tray(&t, || tray_host::ready(tray_host::CLOSING)))
         },
         quit,
     );
+    ui.set_text_size(text_size());
     let run = ui.run();
     // shortcut: a launch whose show is already queued when the loop stops some other way (the
     // last window closed by something other than the close button) waits out the 2 s ack
@@ -138,11 +150,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     // no live menu while the queued writes drain
     drop(tray);
-    let ended = end(run, connection, guard);
-    // About gives the focus back to a field when it goes; with the window going too, Slint 1.19
-    // panics over the field's size in rem (#470). After the writes, so nothing here can cost one.
-    glue::close_popups(&ui);
-    ended
+    end(run, connection, guard)
 }
 
 /// After the event loop: lets the queued device writes finish, also when the loop ended with
@@ -166,11 +174,12 @@ fn end_on_signals(ended: impl FnOnce() + Send + 'static, hurry: impl FnOnce() + 
 
 /// Answers the instance socket's requests (#105, #143, #82): a later launch brings the
 /// window forward, a scene or a restore is queued through the Link. Once `closer` is set,
-/// they all hear that rgbgui is closing.
+/// they all hear that rgbgui is closing. For `may_hide` see `glue::insist`.
 fn request_handler(
     window: slint::Weak<AppWindow>,
     closer: instance::Closer,
     send: impl Fn(Command) -> bool + Send + Sync + 'static,
+    may_hide: impl Fn() -> bool + Clone + Send + Sync + 'static,
 ) -> impl Fn(Request) + Send + Sync + 'static {
     move |request| {
         let ack = match request {
@@ -183,7 +192,7 @@ fn request_handler(
             Request::Apply(ack) => return queue(&send, Command::Restore, ack),
         };
         let window = window.clone();
-        let closer = closer.clone();
+        let (closer, may_hide) = (closer.clone(), may_hide.clone());
         // If the event loop has stopped, this never runs and the ack goes unsent: the
         // launch then waits for this instance to exit instead of being told it worked.
         let _ = slint::invoke_from_event_loop(move || {
@@ -194,12 +203,16 @@ fn request_handler(
             }
             if let Some(ui) = window.upgrade() {
                 eprintln!("rgbgui: another launch asked for the window");
+                let shown = ui.window().is_visible();
                 if let Err(e) = glue::bring_forward(&ui) {
                     // no ack: the launch waits for this instance instead of trusting it
                     eprintln!("rgbgui: couldn't show the window: {e}");
                     return;
                 }
                 ack.shown();
+                if shown {
+                    glue::insist(&ui, may_hide);
+                }
             }
         });
     }
@@ -237,10 +250,12 @@ fn queue(send: &impl Fn(Command) -> bool, command: Command, ack: instance::Ack) 
     }
 }
 
-/// `rgbgui --apply` (#82): restores the saved settings of each device whose "Restore on
-/// reconnect" is on, and returns the exit code. A running instance is asked to, so no second
+/// `rgbgui --apply` (#82): restores the saved settings of each device whose restore switch
+/// is on, and returns the exit code. A running instance is asked to, so no second
 /// worker starts beside it; with none, `here` restores them in this process, holding the
 /// instance lock meanwhile. Mock runs drive no hardware and skip the lock, as the window does.
+/// A second `--apply` meanwhile, as from an autostart entry beside the systemd user unit
+/// (#756), leaves the work to this one.
 fn apply_command(
     args: &[std::ffi::OsString],
     mock: bool,
@@ -262,30 +277,43 @@ fn apply_command(
             return 1;
         }
     };
-    match instance::try_start(&dir, "rgbgui") {
-        Ok(Some(guard)) => {
-            // a launch meanwhile hears that rgbgui is closing, and waits for the lock
-            guard.closing();
-            if let Err(e) = guard.on_request(drop) {
-                eprintln!("rgbgui: {e}");
+    let started = std::time::Instant::now();
+    loop {
+        match instance::try_start(&dir, "rgbgui") {
+            Ok(Some(guard)) => {
+                // a launch meanwhile hears that rgbgui is closing, and waits for the lock
+                let answer = |request| match request {
+                    Request::Apply(ack) => ack.queued(),
+                    Request::Show(ack) | Request::Scene(_, ack) => ack.closing(),
+                };
+                if let Err(e) = guard.on_request(answer) {
+                    eprintln!("rgbgui: {e}");
+                }
+                here();
+                // too late to leave it to this one
+                guard.closing();
+                return 0;
             }
-            here();
-            0
-        }
-        Ok(None) => match instance::send(&dir, "rgbgui", "apply\n") {
-            Ok(()) => {
-                eprintln!("rgbgui: asked the running rgbgui to restore the saved settings");
-                0
-            }
-            // these messages already name rgbgui
+            Ok(None) => match instance::send(&dir, "rgbgui", "apply\n") {
+                Ok(()) => {
+                    eprintln!("rgbgui: asked the running rgbgui to restore the saved settings");
+                    return 0;
+                }
+                // one that only just took the lock isn't listening yet, or it has just ended; one
+                // that hangs has used up the time with its first try
+                Err(_) if started.elapsed().as_millis() < 200 => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                // these messages already name rgbgui
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            },
             Err(e) => {
-                eprintln!("{e}");
-                1
+                eprintln!("rgbgui: {e}");
+                return 1;
             }
-        },
-        Err(e) => {
-            eprintln!("rgbgui: {e}");
-            1
         }
     }
 }
@@ -301,8 +329,8 @@ Without an option, rgbgui opens the app.
   --scene <scene>  show a scene on every device through the running app:
                    {},
                    or {}
-  --apply          write back the saved settings of each device whose \"Restore on
-                   reconnect\" switch is on
+  --apply          write back the saved settings of each device whose restore switch
+                   is on
   --version        print the version
   --help           print this text",
         rgbgui::scene::FORMS,
@@ -323,9 +351,11 @@ Without an option, rgbgui opens the app.
 }
 
 /// `rgbgui --scene <scene>` (#143): hands the scene to the running instance in `runtime_dir`
-/// and returns the exit code. It never starts a worker of its own.
+/// and returns the exit code. It never starts a worker of its own. In demo mode it sends nothing:
+/// the running instance would show the scene on the real devices (#584).
 fn scene_command(
     args: &[std::ffi::OsString],
+    mock: bool,
     runtime_dir: impl FnOnce() -> std::io::Result<std::path::PathBuf>,
 ) -> i32 {
     let arg = match args {
@@ -343,6 +373,10 @@ fn scene_command(
     if let Err(e) = rgbgui::scene::parse_arg(arg) {
         eprintln!("rgbgui: {e}");
         return 2;
+    }
+    if mock {
+        eprintln!("rgbgui: demo mode takes no scenes from the command line");
+        return 1;
     }
     let sent = runtime_dir()
         .map_err(|e| e.to_string())
@@ -411,14 +445,21 @@ mod tests {
             &["--scene", "Off"],
             &["--scene", "static:#ff0000"],
         ] {
-            assert_eq!(scene_command(&args(bad), never), 2, "{bad:?}");
+            assert_eq!(scene_command(&args(bad), false, never), 2, "{bad:?}");
+            assert_eq!(scene_command(&args(bad), true, never), 2, "{bad:?}");
         }
         let off = args(&["--scene", "off"]);
+        // demo mode: 1, and the instance that drives the real devices isn't asked (#584)
+        assert_eq!(scene_command(&off, true, never), 1);
         // no runtime dir, or nothing running in it: 1
         let no_dir = || Err(std::io::Error::other("no runtime dir"));
-        assert_eq!(scene_command(&off, no_dir), 1);
+        assert_eq!(scene_command(&off, false, no_dir), 1);
         let dir = temp_dir("exit-codes");
-        assert_eq!(scene_command(&off, || Ok(dir.clone())), 1, "not running");
+        assert_eq!(
+            scene_command(&off, false, || Ok(dir.clone())),
+            1,
+            "not running"
+        );
         // queued: 0
         let guard = running(&dir);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -429,14 +470,14 @@ mod tests {
             })
             .unwrap();
         let rainbow = args(&["--scene", "rainbow"]);
-        assert_eq!(scene_command(&rainbow, || Ok(dir.clone())), 0);
+        assert_eq!(scene_command(&rainbow, false, || Ok(dir.clone())), 0);
         assert_eq!(
             rx.try_recv().unwrap(),
             Command::Scene(rgbgui::model::Scene::Rainbow)
         );
         // closing: 1
         guard.closing();
-        assert_eq!(scene_command(&off, || Ok(dir.clone())), 1, "closing");
+        assert_eq!(scene_command(&off, false, || Ok(dir.clone())), 1, "closing");
         drop(guard);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -455,6 +496,10 @@ mod tests {
         let dir = temp_dir("apply");
         let here = || {
             assert!(instance::try_start(&dir, "rgbgui").unwrap().is_none());
+            // a second one meanwhile leaves it to this one (#756); a scene hears it's closing
+            let second = || panic!("restored twice at once");
+            assert_eq!(apply_command(&apply, false, || Ok(dir.clone()), second), 0);
+            assert!(instance::send(&dir, "rgbgui", "scene white\n").is_err());
             ran.set(true);
         };
         assert_eq!(apply_command(&apply, false, || Ok(dir.clone()), here), 0);
@@ -468,11 +513,12 @@ mod tests {
         let (window_closer, closer) = (guard.closer(), guard.closer());
         let send = move |c| tx.send(c).is_ok();
         guard
-            .on_request(move |request| match request {
-                Request::Apply(ack) if closer.is_closing() => ack.closing(),
-                Request::Apply(ack) => queue(&send, Command::Restore, ack),
-                _ => panic!("not the apply expected"),
-            })
+            .on_request(request_handler(
+                slint::Weak::default(),
+                closer,
+                send,
+                || false,
+            ))
             .unwrap();
         let here = || panic!("restored beside a running instance");
         assert_eq!(apply_command(&apply, false, || Ok(dir.clone()), here), 0);
@@ -481,6 +527,23 @@ mod tests {
         window_closer.close();
         assert_eq!(apply_command(&apply, false, || Ok(dir.clone()), here), 1);
         drop(guard);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #841: each try waits 2 s for an answer. The connections are counted, not the time, so a
+    /// slow machine changes nothing.
+    #[test]
+    fn apply_command_asks_an_app_that_hangs_once() {
+        let dir = temp_dir("apply-hangs");
+        let lock = std::fs::File::create(dir.join("rgbgui.lock")).unwrap();
+        lock.lock().unwrap();
+        // never accepted while it runs: the connections wait in the listener, as with a hung app
+        let app = std::os::unix::net::UnixListener::bind(dir.join("rgbgui.sock")).unwrap();
+        let here = || panic!("restored beside a running instance");
+        let code = apply_command(&args(&["--apply"]), false, || Ok(dir.clone()), here);
+        app.set_nonblocking(true).unwrap();
+        let asked = std::iter::from_fn(|| app.accept().ok()).count();
+        assert_eq!((asked, code), (1, 1));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

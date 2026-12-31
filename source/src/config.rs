@@ -65,6 +65,8 @@ struct Unread {
 pub type Settings = BTreeMap<String, String>;
 type Sections = BTreeMap<String, Settings>;
 
+/// The first line of every file a save writes (#1061). Each release's `parse` skips it.
+const HEADER: &str = "# Written by RGB GUI. Comments you add here aren't kept.\n";
 const CALIBRATION: &str = "calibration.conf";
 /// The settings restored on reconnect (#82).
 pub const SETTINGS: &str = "settings.conf";
@@ -217,7 +219,9 @@ fn dir() -> Option<PathBuf> {
 /// `rgbgui-demo-config-<pid>-<start>/rgbgui`. Process numbers come round again, and an older
 /// run's files would be found, so the process's start time is in it too. Not the clock: a
 /// script can read the start time from `/proc/$$/stat`, prepare the directory, and `exec` the
-/// program, which keeps both numbers.
+/// program, which keeps both numbers. Another account can read them too, so the program ends
+/// when that one made the directory first: its links would lead a save to the user's own files
+/// (#612). Never `None` then: that means the user's directory.
 pub(crate) fn private_dir(what: &str) -> Option<PathBuf> {
     let private = match () {
         _ if cfg!(test) => "test",
@@ -232,7 +236,24 @@ pub(crate) fn private_dir(what: &str) -> Option<PathBuf> {
             start_time(&stat).unwrap_or("0")
         )
     });
-    Some(std::env::temp_dir().join(format!("rgbgui-{private}-{what}-{}/rgbgui", *RUN)))
+    let dir = std::env::temp_dir().join(format!("rgbgui-{private}-{what}-{}", *RUN));
+    // at each call: something may have cleaned /tmp since the last one
+    if let Err(e) = private_or_refuse(&dir) {
+        eprintln!("rgbgui: {e}");
+        std::process::exit(1);
+    }
+    Some(dir.join("rgbgui"))
+}
+
+/// Others may look into a directory that a script prepared, but not write.
+fn private_or_refuse(dir: &Path) -> io::Result<()> {
+    match crate::instance::own_dir(dir, crate::instance::uid(), 0o022)? {
+        true => Ok(()),
+        false => Err(io::Error::other(format!(
+            "{} is another user's, or others can write to it; not used",
+            dir.display()
+        ))),
+    }
 }
 
 /// The start time in `/proc/<pid>/stat`: field 22. Field 2, the program's name in brackets, can
@@ -306,7 +327,11 @@ fn write_section(path: &Path, device_id: &str, settings: &Settings) -> io::Resul
     remove_leftovers(file);
     // The new file is whole on the disk before anything is replaced, and the old one stays
     // until the last rename: a crash or a full disk loses neither it nor its .bak.
-    let new = write_temp(file, path, format(&sections).as_bytes())?;
+    let new = write_temp(
+        file,
+        path,
+        (HEADER.to_owned() + &format(&sections)).as_bytes(),
+    )?;
     let copy = copy.filter(|_| path.exists());
     let copied = match &copy {
         Some(copy) => fs::read(path).and_then(|old| {
@@ -675,6 +700,21 @@ mod tests {
     }
 
     #[test]
+    fn each_save_says_once_that_comments_arent_kept() {
+        let path = dir("header").join(SCENES);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "# mine\n[scenes]\nday=rainbow\n").unwrap();
+        let bak = || fs::read_to_string(backup_path(&path)).unwrap();
+        for (n, was) in [("1", "# mine\n"), ("2", HEADER), ("3", HEADER)] {
+            save_to(&path, "scenes", &settings(&[("n", n)])).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert_eq!(text, format!("{HEADER}[scenes]\nn={n}\n\n"));
+            assert!(bak().starts_with(was) && bak().matches('#').count() == 1);
+        }
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn parse_tolerates_comments_blank_lines_and_spaces() {
         let s = parse("# saved by rgbgui\n\n[z790:048d:5702]\n dled1.count = 60 \n").unwrap();
         assert_eq!(s["z790:048d:5702"], settings(&[("dled1.count", "60")]));
@@ -690,6 +730,33 @@ mod tests {
         let run = format!("-{}-{}", std::process::id(), start_time(&own).unwrap());
         let dir = private_dir("config").unwrap();
         assert!(dir.parent().unwrap().to_str().unwrap().ends_with(&run));
+    }
+
+    #[test]
+    fn a_directory_someone_else_can_write_to_is_refused() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let base = dir("planted");
+        let mode = |d: &Path, m| fs::set_permissions(d, fs::Permissions::from_mode(m)).unwrap();
+        let demo = base.join("demo");
+        private_or_refuse(&demo).unwrap();
+        let made = fs::metadata(&demo).unwrap().permissions().mode();
+        assert_eq!(made & 0o777, 0o700);
+        private_or_refuse(&demo).unwrap();
+        // a script's own `mkdir`
+        mode(&demo, 0o755);
+        private_or_refuse(&demo).unwrap();
+        for planted in [0o777, 0o775, 0o1777] {
+            mode(&demo, planted);
+            let e = private_or_refuse(&demo).unwrap_err().to_string();
+            assert!(e.contains(demo.to_str().unwrap()), "{e}");
+        }
+        // a link, even to a private directory
+        mode(&demo, 0o700);
+        let link = base.join("link");
+        symlink(&demo, &link).unwrap();
+        assert!(private_or_refuse(&link).is_err());
+        // nobody's directory to use, and none can be made
+        assert!(private_or_refuse(&base.join("missing/demo")).is_err());
     }
 
     #[test]
@@ -1111,7 +1178,7 @@ mod tests {
         let good = settings(&[("logo.effect", "choice:Static")]);
         save_to(&path, "dev", &good).unwrap();
         save_to(&path, "dev", &Settings::new()).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+        assert_eq!(fs::read_to_string(&path).unwrap(), HEADER);
         assert_eq!(load_from(&path, "dev"), Settings::new());
         save_to(&path, "app", &settings(&[("a", "1")])).unwrap();
         assert_eq!(load_from(&path, "dev"), Settings::new());

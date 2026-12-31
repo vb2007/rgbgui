@@ -1,4 +1,5 @@
-//! One app instance per user, so two workers never drive the same devices at once (#105).
+//! One app instance per user, so two workers of one user never drive the same devices at once
+//! (#105). Another user's instance isn't noticed.
 //!
 //! The first instance holds an exclusive lock on `<name>.lock` in the runtime directory and
 //! listens on `<name>.sock` beside it. A later launch finds the lock taken and connects: the
@@ -171,33 +172,60 @@ fn read_bytes(stream: &UnixStream) -> Option<Vec<u8>> {
     (eof || buf.is_empty()).then_some(buf)
 }
 
-/// `$XDG_RUNTIME_DIR`, or else a private `/tmp/rgbgui-<uid>` directory.
-/// shortcut: a launch with XDG_RUNTIME_DIR set and one without get different locks; desktop
-/// sessions always set it, so both launches see the same one.
+/// `$XDG_RUNTIME_DIR`, or else `/run/user/<uid>`, or else a private `/tmp/rgbgui-<uid>` directory.
+/// A cron job can lack the variable, and has to find the app a desktop session started (#707).
+/// shortcut: a launch with XDG_RUNTIME_DIR set to another place and one without get different
+/// locks; a login session sets it to `/run/user/<uid>`, so both launches see the same one.
 pub fn runtime_dir() -> io::Result<PathBuf> {
-    // SAFETY: getuid has no preconditions and can't fail.
-    let uid = unsafe { libc::getuid() };
-    runtime_dir_from(std::env::var_os("XDG_RUNTIME_DIR"), Path::new("/tmp"), uid)
+    runtime_dir_from(
+        std::env::var_os("XDG_RUNTIME_DIR"),
+        Path::new("/run/user"),
+        Path::new("/tmp"),
+        uid(),
+    )
 }
 
-fn runtime_dir_from(xdg: Option<OsString>, base: &Path, uid: u32) -> io::Result<PathBuf> {
+pub(crate) fn uid() -> u32 {
+    // SAFETY: getuid has no preconditions and can't fail.
+    unsafe { libc::getuid() }
+}
+
+fn runtime_dir_from(
+    xdg: Option<OsString>,
+    run_user: &Path,
+    base: &Path,
+    uid: u32,
+) -> io::Result<PathBuf> {
     if let Some(dir) = xdg.map(PathBuf::from).filter(|p| p.is_absolute()) {
         return Ok(dir);
     }
-    let dir = base.join(format!("rgbgui-{uid}"));
-    match fs::DirBuilder::new().mode(0o700).create(&dir) {
-        Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(at(&dir, e)),
-        _ => {}
+    let dir = run_user.join(uid.to_string());
+    if is_own(&dir, uid, 0o077).unwrap_or(false) {
+        return Ok(dir);
     }
-    // /tmp is shared: refuse a directory (or link) someone else planted there
-    let meta = fs::symlink_metadata(&dir).map_err(|e| at(&dir, e))?;
-    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
-        return Err(io::Error::other(format!(
+    let dir = base.join(format!("rgbgui-{uid}"));
+    match own_dir(&dir, uid, 0o077)? {
+        true => Ok(dir),
+        false => Err(io::Error::other(format!(
             "{} is not a private directory of this user; set XDG_RUNTIME_DIR",
             dir.display()
-        )));
+        ))),
     }
-    Ok(dir)
+}
+
+/// Makes `dir`, open to nobody else, unless it is there. /tmp is shared, so `false` for one (or
+/// a link) that someone else planted there: not `uid`'s, or with any of the rights in `refused`.
+pub(crate) fn own_dir(dir: &Path, uid: u32, refused: u32) -> io::Result<bool> {
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(at(dir, e)),
+        _ => {}
+    }
+    is_own(dir, uid, refused)
+}
+
+fn is_own(dir: &Path, uid: u32, refused: u32) -> io::Result<bool> {
+    let meta = fs::symlink_metadata(dir).map_err(|e| at(dir, e))?;
+    Ok(meta.is_dir() && meta.uid() == uid && meta.mode() & refused == 0)
 }
 
 /// Takes `<name>.lock` in `dir`, or asks the instance that holds it to come forward.
@@ -279,7 +307,7 @@ fn start_within(dir: &Path, name: &str, wait: Duration) -> io::Result<Start> {
         let why = why.unwrap_or_else(|closing| closing);
         if Instant::now() >= deadline {
             return Err(io::Error::other(format!(
-                "rgbgui is already running, but it neither came forward nor exited within {} s \
+                "already running, but it neither came forward nor exited within {} s \
                  ({}: {why})",
                 wait.as_secs(),
                 socket.display()
@@ -291,14 +319,22 @@ fn start_within(dir: &Path, name: &str, wait: Duration) -> io::Result<Start> {
 
 /// Connects (the connection is the request) and returns the running instance's one-byte answer.
 fn ask(socket: &Path) -> io::Result<u8> {
-    let mut stream = UnixStream::connect(socket)?;
+    let stream = UnixStream::connect(socket)?;
     // an empty request: newer instances read EOF and show at once; older ones never read.
     // Not fatal: a closing instance may have answered already.
     let _ = stream.shutdown(Shutdown::Write);
+    answer(stream)
+}
+
+/// The running instance's one-byte answer. A reset means that it ended with the connection still
+/// unanswered, so it counts as closing (#565).
+fn answer(mut stream: UnixStream) -> io::Result<u8> {
     stream.set_read_timeout(Some(ACK_TIMEOUT))?;
     let mut answer = [0u8; 1];
-    stream.read_exact(&mut answer)?;
-    Ok(answer[0])
+    match stream.read_exact(&mut answer) {
+        Err(e) if e.kind() == ErrorKind::ConnectionReset => Ok(CLOSING),
+        read => read.map(|()| answer[0]),
+    }
 }
 
 /// Sends one request line (`line`, ending in its newline) to the running instance and waits for
@@ -318,13 +354,7 @@ pub fn send(dir: &Path, name: &str, line: &str) -> Result<(), String> {
     // already waiting: only the read decides.
     let _ = stream.write_all(line.as_bytes());
     let _ = stream.shutdown(Shutdown::Write);
-    let answer = (|| {
-        stream.set_read_timeout(Some(ACK_TIMEOUT))?;
-        let mut answer = [0u8; 1];
-        stream.read_exact(&mut answer)?;
-        io::Result::Ok(answer[0])
-    })();
-    match answer {
+    match answer(stream) {
         Ok(QUEUED) => Ok(()),
         // an instance from before #143 took it for a show request
         Ok(SHOWN) => Err("the running rgbgui is too old for this; restart it".into()),
@@ -338,6 +368,12 @@ pub fn send(dir: &Path, name: &str, line: &str) -> Result<(), String> {
             Err(format!("rgbgui has no saved scene {name:?}"))
         }
         Ok(other) => Err(format!("rgbgui answered {other:#04x}")),
+        // a read that ran into its time limit
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Err(format!(
+            "the running rgbgui didn't answer within {} seconds (it may still do it later); quit \
+             it, or end it if it hangs, and start it again",
+            ACK_TIMEOUT.as_secs()
+        )),
         Err(e) => Err(format!("rgbgui didn't answer: {e}")),
     }
 }
@@ -622,29 +658,56 @@ mod tests {
     fn the_fallback_runtime_dir_must_be_private() {
         use std::os::unix::fs::PermissionsExt;
         let base = temp_dir();
+        let none = base.join("no-run-user");
         let uid = unsafe { libc::getuid() };
         let xdg = Some(OsString::from("/run/user/x"));
         assert_eq!(
-            runtime_dir_from(xdg, &base, uid).unwrap(),
+            runtime_dir_from(xdg, &none, &base, uid).unwrap(),
             PathBuf::from("/run/user/x")
         );
         // relative XDG_RUNTIME_DIR is ignored; the fallback is created 0700
-        let dir = runtime_dir_from(Some("rel".into()), &base, uid).unwrap();
+        let dir = runtime_dir_from(Some("rel".into()), &none, &base, uid).unwrap();
         assert_eq!(dir, base.join(format!("rgbgui-{uid}")));
         assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
         // planted with group/other access: refused
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(runtime_dir_from(None, &base, uid).is_err());
+        assert!(runtime_dir_from(None, &none, &base, uid).is_err());
         fs::remove_dir(&dir).unwrap();
         // a link to a private directory: refused too
         let real = base.join("real");
         fs::DirBuilder::new().mode(0o700).create(&real).unwrap();
         std::os::unix::fs::symlink(&real, &dir).unwrap();
-        assert!(runtime_dir_from(None, &base, uid).is_err());
+        assert!(runtime_dir_from(None, &none, &base, uid).is_err());
         // another user's uid: refused
         fs::remove_file(&dir).unwrap();
-        runtime_dir_from(None, &base, uid).unwrap();
-        assert!(runtime_dir_from(None, &base, uid + 1).is_err());
+        runtime_dir_from(None, &none, &base, uid).unwrap();
+        assert!(runtime_dir_from(None, &none, &base, uid + 1).is_err());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Without XDG_RUNTIME_DIR (#707): the login session's own directory, if it's surely that.
+    #[test]
+    fn without_the_variable_the_sessions_directory_is_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = temp_dir();
+        let uid = uid();
+        let run_user = base.join("run-user");
+        let session = run_user.join(uid.to_string());
+        let tmp = base.join(format!("rgbgui-{uid}"));
+        let found = || runtime_dir_from(None, &run_user, &base, uid).unwrap();
+        assert_eq!(found(), tmp, "missing");
+        assert!(!session.exists(), "it isn't ours to make");
+        fs::create_dir_all(&session).unwrap();
+        fs::set_permissions(&session, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(found(), tmp, "open to others");
+        fs::set_permissions(&session, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(found(), session);
+        let xdg = runtime_dir_from(Some("/run/user/x".into()), &run_user, &base, uid);
+        assert_eq!(xdg.unwrap(), PathBuf::from("/run/user/x"));
+        let real = base.join("real");
+        fs::rename(&session, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &session).unwrap();
+        assert_eq!(found(), tmp, "a link");
         fs::remove_dir_all(base).unwrap();
     }
 
@@ -872,6 +935,15 @@ mod tests {
         guard.on_request(drop).unwrap();
         assert!(send(&dir, "t", line).unwrap_err().contains("didn't answer"));
         drop(guard);
+        // one that hangs: in words, without the system's own (#885)
+        let _ = fs::remove_file(dir.join("t.sock"));
+        let hangs = UnixListener::bind(dir.join("t.sock")).unwrap();
+        let e = send(&dir, "t", line).unwrap_err();
+        assert!(
+            e.contains("within 2 seconds") && !e.contains("os error"),
+            "{e}"
+        );
+        drop(hangs);
         // a socket this user may not open
         use std::os::unix::fs::PermissionsExt;
         let socket = dir.join("t.sock");
@@ -892,6 +964,37 @@ mod tests {
         let e = send(&dir, "t", line).unwrap_err();
         assert!(e.contains("answered 0x78"), "{e}");
         server.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #565: a connection the ending instance never took is reset by the kernel.
+    #[test]
+    fn a_request_the_ending_instance_never_took_is_reported_as_closing() {
+        let dir = temp_dir();
+        let sent = |ask: fn(&Path) -> Result<u8, String>| {
+            let guard = first(&dir); // takes no connections
+            let client = std::thread::spawn({
+                let dir = dir.clone();
+                move || ask(&dir)
+            });
+            let mut waiting = libc::pollfd {
+                fd: std::os::fd::AsRawFd::as_raw_fd(&guard.listener),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd, whose listener outlives the call.
+            assert_eq!(unsafe { libc::poll(&mut waiting, 1, 10_000) }, 1);
+            drop(guard);
+            client.join().unwrap()
+        };
+        assert_eq!(
+            sent(|dir| send(dir, "t", "scene off\n").map(|()| QUEUED)),
+            Err("rgbgui is closing".into())
+        );
+        assert_eq!(
+            sent(|dir| ask(&dir.join("t.sock")).map_err(|e| e.to_string())),
+            Ok(CLOSING)
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -129,20 +129,158 @@ export component SideThumb inherits Rectangle {
     }
 }
 
-// A ScrollView with the thumb above.
+// A ScrollView with the thumb above. Page Up and Page Down scroll it from anywhere inside.
 export component ScrollPane inherits Rectangle {
+    in-out property <length> content-y <=> view.content-y;
+    in-out property <length> content-x <=> view.content-x;
+    // Pages turned from outside, for a pane that isn't in reach of a call: a change scrolls it by
+    // as many, down when it grows.
+    in property <int> turns;
+    private property <int> turned;
+    // Where the content stops when it's scrolled to its end. Slint 1.19 puts it back there when it
+    // stands beyond, but not while content-y is bound to something else, and at once: also when
+    // rows were taken out and the ones in their place aren't made yet. So it waits a little here.
+    private property <length> end: min(0px, view.visible-height - view.content-height);
+    changed end => {
+        settle.running = true;
+    }
+    // Fluent's own test for its horizontal bar
+    private property <bool> wide: view.content-width > view.visible-width;
+    private property <length> right-end: min(0px, view.visible-width - view.content-width);
+    changed right-end => {
+        settle.running = true;
+    }
+
+    // The app puts the page back after a resize (glue.rs, keep_place), also beyond its new end.
+    changed content-y => {
+        if root.content-y < root.end - 0.5px {
+            settle.running = true;
+        }
+    }
+    changed content-x => {
+        if root.content-x < root.right-end - 0.5px {
+            settle.running = true;
+        }
+    }
+
+    settle := Timer {
+        interval: 50ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.shift(0px);
+        }
+    }
+
     horizontal-stretch: 1;
     vertical-stretch: 1;
 
-    view := ScrollView {
-        @children
+    init => {
+        self.turned = self.turns;
+    }
+    changed turns => {
+        self.turn(self.turns - self.turned);
+        self.turned = self.turns;
+    }
+
+    // Moves the content down by `by`, no further than it goes.
+    public function shift(by: length) {
+        view.content-y = clamp(view.content-y + by, root.end, 0px);
+        view.content-x = clamp(view.content-x, root.right-end, 0px);
+    }
+
+    // Whether any of what stands at `y` in the content is in sight.
+    public pure function shows(y: length, height: length) -> bool {
+        y + height > -view.content-y && y < view.visible-height - view.content-y
+    }
+
+    // Right after a focus() in here: puts the content back to `at`, where it was before. Slint
+    // scrolls smoothly to what gains the focus, and that goes on past an assignment. Only a jump
+    // ends it, so the content jumps by a pixel first.
+    public function back-to(at: length) {
+        if view.content-y < 0px {
+            above.ensure-visible(ScrollBehavior.instant);
+        } else {
+            below.ensure-visible(ScrollBehavior.instant);
+        }
+        view.content-y = at;
+        self.shift(0px); // the content may have become shorter
+    }
+
+    // a little of the last page stays, to read on from
+    function turn(pages: int) {
+        self.shift(-pages * 0.9 * view.visible-height);
+    }
+
+    // For the keys pressed beside the pane: its own come here by themselves.
+    public function page-key(key: string) -> EventResult {
+        if key == Key.PageDown {
+            self.turn(1);
+        } else if key == Key.PageUp {
+            self.turn(-1);
+        } else {
+            return reject;
+        }
+        accept
+    }
+
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        // captured, as a text field would keep them, with nothing to do for them
+        capture-key-pressed(e) => {
+            root.page-key(e.text)
+        }
+
+        // (a layout, as it passes the view's smallest size on)
+        VerticalLayout {
+            padding-bottom: root.wide ? 14px : 0px;
+
+            view := ScrollView {
+                horizontal-scrollbar-policy: always-off;
+                @children
+
+                // a pixel out of sight, for back-to
+                above := Rectangle {
+                    x: -view.content-x;
+                    y: -view.content-y - 1px;
+                    width: 0;
+                    height: 0;
+                }
+
+                below := Rectangle {
+                    x: -view.content-x;
+                    y: view.visible-height - view.content-y + 1px;
+                    width: 0;
+                    height: 0;
+                }
+            }
+        }
+    }
+
+    // The std bar lies over the end of the page, so also over the control that has the focus
+    // (#1094): this empty view under the page has the bar instead.
+    if root.wide: ScrollView {
+        x: 0;
+        y: parent.height - self.height;
+        width: 100%;
+        height: 14px;
+        content-width: view.content-width;
+        content-height: self.height;
+        content-x <=> view.content-x;
     }
 
     ScrollThumb {
         visible-height: view.visible-height;
         content-height: view.content-height;
         content-y: view.content-y;
-        // Fluent's own test for its horizontal bar
-        h-bar: view.content-width > view.visible-width;
+        h-bar: root.wide;
+    }
+
+    SideThumb {
+        y: parent.height - self.height;
+        visible-width: view.visible-width;
+        content-width: view.content-width;
+        content-x: view.content-x;
     }
 }

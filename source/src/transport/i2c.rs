@@ -6,8 +6,7 @@
 //!   so an address that a kernel driver owns fails with EBUSY.
 //! - No transaction of any kind reaches 0x18–0x1F (DIMM thermal sensors), 0x30–0x37 (DDR4 SPD
 //!   commands) or 0x50–0x57 (SPD EEPROMs). An SMBus read sends its command byte as a write first, so reads are refused too.
-//! - The fd stays private, and only byte, byte-data, I2C-block and plain read/write transfers
-//!   exist: no quick, no process call, no `I2C_RDWR`.
+//! - The fd stays private, and only byte-data and plain read/write transfers exist.
 
 use super::ioctl;
 use std::fs::{self, File, OpenOptions};
@@ -18,12 +17,10 @@ const I2C_SLAVE: u32 = 0x0703;
 const I2C_SMBUS: u32 = 0x0720;
 const I2C_SMBUS_READ: u8 = 1;
 const I2C_SMBUS_WRITE: u8 = 0;
-const I2C_SMBUS_BYTE: u32 = 1;
 const I2C_SMBUS_BYTE_DATA: u32 = 2;
-const I2C_SMBUS_I2C_BLOCK_DATA: u32 = 8;
 const BLOCK_MAX: usize = 32;
 
-/// `union i2c_smbus_data`: byte at [0], block length at [0] and data from [1].
+/// `union i2c_smbus_data`: a byte at [0]. The union also has room for a block.
 type SmbusData = [u8; BLOCK_MAX + 2];
 
 /// `struct i2c_smbus_ioctl_data`
@@ -130,21 +127,6 @@ impl I2c {
         Ok(Self { file, addr })
     }
 
-    pub fn read_byte(&self) -> io::Result<u8> {
-        let mut d = [0; BLOCK_MAX + 2];
-        self.smbus(I2C_SMBUS_READ, 0, I2C_SMBUS_BYTE, &mut d)?;
-        Ok(d[0])
-    }
-
-    pub fn write_byte(&self, value: u8) -> io::Result<()> {
-        self.smbus(
-            I2C_SMBUS_WRITE,
-            value,
-            I2C_SMBUS_BYTE,
-            &mut [0; BLOCK_MAX + 2],
-        )
-    }
-
     pub fn read_byte_data(&self, reg: u8) -> io::Result<u8> {
         let mut d = [0; BLOCK_MAX + 2];
         self.smbus(I2C_SMBUS_READ, reg, I2C_SMBUS_BYTE_DATA, &mut d)?;
@@ -155,22 +137,6 @@ impl I2c {
         let mut d = [0; BLOCK_MAX + 2];
         d[0] = value;
         self.smbus(I2C_SMBUS_WRITE, reg, I2C_SMBUS_BYTE_DATA, &mut d)
-    }
-
-    pub fn read_i2c_block_data(&self, reg: u8, len: usize) -> io::Result<Vec<u8>> {
-        let mut d = block(&vec![0; len])?;
-        self.smbus(I2C_SMBUS_READ, reg, I2C_SMBUS_I2C_BLOCK_DATA, &mut d)?;
-        let n = (d[0] as usize).min(BLOCK_MAX);
-        Ok(d[1..=n].to_vec())
-    }
-
-    pub fn write_i2c_block_data(&self, reg: u8, data: &[u8]) -> io::Result<()> {
-        self.smbus(
-            I2C_SMBUS_WRITE,
-            reg,
-            I2C_SMBUS_I2C_BLOCK_DATA,
-            &mut block(data)?,
-        )
     }
 
     /// A plain read with no command byte: `S addr+R d0..dn P`, 1 to 32 bytes.
@@ -187,7 +153,7 @@ impl I2c {
         if n != buf.len() {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                format!("short i2c read: {n} of {}", buf.len()),
+                format!("the device sent only {n} of {} bytes", buf.len()),
             ));
         }
         Ok(())
@@ -207,7 +173,7 @@ impl I2c {
         if n != data.len() {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
-                format!("short i2c write: {n} of {}", data.len()),
+                format!("the device took only {n} of {} bytes", data.len()),
             ));
         }
         Ok(())
@@ -230,20 +196,6 @@ impl I2c {
         };
         ioctl(&self.file, I2C_SMBUS, &mut args).map(drop)
     }
-}
-
-/// Block framing: length in byte 0, then the data.
-fn block(data: &[u8]) -> io::Result<SmbusData> {
-    if data.is_empty() || data.len() > BLOCK_MAX {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("block length {} not in 1..=32", data.len()),
-        ));
-    }
-    let mut d = [0; BLOCK_MAX + 2];
-    d[0] = data.len() as u8;
-    d[1..=data.len()].copy_from_slice(data);
-    Ok(d)
 }
 
 #[cfg(test)]
@@ -291,12 +243,8 @@ mod tests {
                 file: File::open("/dev/null").unwrap(),
                 addr,
             };
-            assert!(denied(bus.read_byte().map(drop)));
-            assert!(denied(bus.write_byte(0)));
             assert!(denied(bus.read_byte_data(0).map(drop)));
             assert!(denied(bus.write_byte_data(0, 0)));
-            assert!(denied(bus.read_i2c_block_data(0, 4).map(drop)));
-            assert!(denied(bus.write_i2c_block_data(0, &[1, 2])));
             assert!(denied(bus.read(&mut [0; 4])));
             assert!(denied(bus.write(&[1, 2, 3, 4])));
         }
@@ -329,10 +277,7 @@ mod tests {
     }
 
     #[test]
-    fn block_framing() {
-        assert_eq!(&block(&[0xAA, 0xBB]).unwrap()[..4], &[2, 0xAA, 0xBB, 0]);
-        assert!(block(&[]).is_err());
-        assert!(block(&[0; 33]).is_err());
+    fn the_ioctl_struct_has_the_kernels_size() {
         assert_eq!(std::mem::size_of::<SmbusIoctl>(), 16);
     }
 

@@ -1,29 +1,29 @@
-import { Slider, Switch, Button } from "std-widgets.slint";
+import { Slider, Switch, Button, Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Backend, Control, ControlKind } from "model.slint";
 import { ColorSwatch } from "color-picker.slint";
 import { FocusRing } from "focus-ring.slint";
 import { ConfirmBody } from "confirm-popup.slint";
-import { Rail } from "edge.slint";
+import { Rail, ScrollPane } from "edge.slint";
 import { KeyboardEditor } from "widgets/keyboard.slint";
 import { StripEditor } from "widgets/strip.slint";
-import { ButtonMapEditor } from "widgets/button-map.slint";
 import { PicturePicker } from "widgets/picture-picker.slint";
+import { AnimationPicker } from "widgets/animation-picker.slint";
 import { MacroEditor } from "widgets/macro-editor.slint";
 import { KeyGridEditor } from "widgets/key-grid.slint";
-import { FitComboBox } from "widgets/fit-combobox.slint";
+import { FitComboBox, DropDowns } from "widgets/fit-combobox.slint";
 
 // Renders any driver control: a label on the left, the matching widget on the right.
 // The large widgets (per-key, strip, button map) take the full width under their label.
 export component ControlRow inherits VerticalLayout {
     in property <string> device;
     in property <Control> control;
-    private property <bool> wide: control.kind == ControlKind.per-key || control.kind == ControlKind.per-key-value || control.kind == ControlKind.key-map || control.kind == ControlKind.strip || control.kind == ControlKind.button-map || control.kind == ControlKind.picture || control.kind == ControlKind.macros || control.kind == ControlKind.key-grid;
+    private property <bool> wide: control.kind == ControlKind.per-key || control.kind == ControlKind.per-key-value || control.kind == ControlKind.key-map || control.kind == ControlKind.strip || control.kind == ControlKind.picture || control.kind == ControlKind.animation || control.kind == ControlKind.macros || control.kind == ControlKind.key-grid;
     private property <bool> enabled: !control.disabled;
     private property <string> aid: device + "/" + control.id; // accessible-id, used by e2e tests
     // The label column stays short: a screen reader hears why a control is off with its name,
     // as the page shows that only once, at the top of the group.
-    private property <string> name: control.disabled && control.unavailable != "" ? control.label + " (unavailable: " + control.unavailable + ")" : control.label;
+    private property <string> name: control.disabled && control.unavailable != "" ? control.spoken + " (unavailable: " + control.unavailable + ")" : control.spoken;
     // Widgets below mirror their control value in `current`: a user edit replaces the widget's
     // own binding, so a `changed` handler puts the device's value back.
 
@@ -34,8 +34,9 @@ export component ControlRow inherits VerticalLayout {
     pure function snap(v: float) -> float {
         control.step > 0 ? min(control.max, control.min + round((v - control.min) / control.step) * control.step) : v
     }
+    // A device's value above max is shown as it is, not as max (#1095).
     pure function fixed(v: float) -> string {
-        snap(v).to-fixed(control.step >= 1 || control.step <= 0 ? 0 : control.step >= 0.1 ? 1 : 2)
+        (v > control.max ? v : snap(v)).to-fixed(control.step >= 1 || control.step <= 0 ? 0 : control.step >= 0.1 ? 1 : 2)
     }
 
     // A widget's accessible description: its value, where it has one to tell, and the help.
@@ -57,7 +58,7 @@ export component ControlRow inherits VerticalLayout {
 
         // Long labels wrap: the reason a control is off is often at the end.
         Text {
-            width: Theme.label-width;
+            width: max(Theme.label-width, 6.5rem); // rem: no word breaks at a large font
             text: control.label;
             vertical-alignment: center;
             color: Theme.text;
@@ -117,8 +118,11 @@ export component ControlRow inherits VerticalLayout {
                     drop();
                     return;
                 }
+                // an unknown one stands at its lowest value, so Home and Left there move nothing (#664)
+                let lowest = by-key && control.unknown && !touched;
                 by-key = false;
-                if moved {
+                if moved || lowest {
+                    touched = true;
                     moved = false;
                     slider.value = root.snap(slider.value);
                     Backend.set-value(device, control.id, slider.value);
@@ -142,6 +146,7 @@ export component ControlRow inherits VerticalLayout {
 
             // The std Slider shows focus only as a slightly smaller thumb dot; ring it.
             Rectangle {
+                min-width: 4rem; // else a narrow tile leaves only the thumb (#1115)
                 min-height: slider.min-height;
                 preferred-height: slider.preferred-height;
                 horizontal-stretch: 1;
@@ -156,6 +161,12 @@ export component ControlRow inherits VerticalLayout {
                     capture-key-pressed(e) => {
                         if e.text == Key.LeftArrow || e.text == Key.RightArrow || e.text == Key.Home || e.text == Key.End {
                             by-key = true;
+                        }
+                        reject
+                    }
+                    capture-key-released(e) => {
+                        if Backend.tabbed(e) {
+                            ring.ensure-visible(ScrollBehavior.instant);
                         }
                         reject
                     }
@@ -174,7 +185,7 @@ export component ControlRow inherits VerticalLayout {
                             accessible-id: root.aid;
                             accessible-label: root.name;
                             accessible-value: control.unknown && !touched ? "unknown" : root.fixed(self.value);
-                            accessible-description: root.described(control.unknown && !touched ? "unknown" : ""); // as for toggles
+                            accessible-description: root.described(control.unknown && !touched ? "unknown" : control.unit); // as for toggles
                             changed => {
                                 touched = true;
                                 moved = true;
@@ -187,7 +198,23 @@ export component ControlRow inherits VerticalLayout {
                             released => {
                                 send();
                             }
+                            init => {
+                                if Backend.take-focus(root.aid) {
+                                    self.focus();
+                                }
+                            }
+                            // the std Slider's own drops a value it has already: here the lowest
+                            // one of an unknown control (#664)
+                            accessible-action-set-value(v) => {
+                                let to = clamp(v.to-float(), control.min, control.max);
+                                if v.is-float() && root.enabled && (self.value != to || (control.unknown && !touched)) {
+                                    self.value = to;
+                                    moved = true;
+                                    send();
+                                }
+                            }
                             changed has-focus => {
+                                Backend.note-focus(root.aid, self.has-focus);
                                 if !self.has-focus && by-key {
                                     send();
                                 } else if !self.has-focus && !pointer.has-hover {
@@ -200,7 +227,8 @@ export component ControlRow inherits VerticalLayout {
                     }
                 }
 
-                if slider.has-focus: FocusRing {
+                ring := FocusRing {
+                    visible: slider.has-focus;
                     x: -2px;
                     y: -2px;
                     width: parent.width + 4px;
@@ -227,10 +255,13 @@ export component ControlRow inherits VerticalLayout {
             // A known toggle is a plain Switch.
             if !control.unknown: Switch {
                 init => {
-                    if refocus {
+                    if refocus || Backend.take-focus(root.aid) {
                         refocus = false;
                         self.focus();
                     }
+                }
+                changed has-focus => {
+                    Backend.note-focus(root.aid, self.has-focus);
                 }
                 // A toggle replaces the Switch's own binding; follow the device's value again.
                 property <bool> current: control.on;
@@ -265,7 +296,13 @@ export component ControlRow inherits VerticalLayout {
                 // Hand focus over only if it is here when the switch becomes known, by a
                 // toggle's reply or a refresh: a user who tabbed on keeps their place. (The
                 // focus loss caused by the swap itself comes after control.unknown is false.)
+init => {
+                    if Backend.take-focus(root.aid) {
+                        self.focus();
+                    }
+                }
                 changed has-focus => {
+                    Backend.note-focus(root.aid, self.has-focus);
                     if control.unknown {
                         refocus = self.has-focus;
                     }
@@ -282,11 +319,45 @@ export component ControlRow inherits VerticalLayout {
                 color: Theme.muted;
             }
         }
-        if control.kind == ControlKind.readout: Text {
+        // a command to run: the same look, but it can be selected and copied
+        if control.kind == ControlKind.readout && control.copyable: Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0;
+
+            FocusRing {
+                visible: commands.has-focus;
+                x: -6px;
+                y: -4px;
+                width: parent.width + 12px;
+                height: parent.height + 8px;
+                border-radius: 6px;
+            }
+
+            VerticalLayout {
+                alignment: center;
+
+                commands := TextInput {
+                    accessible-id: root.aid;
+                    accessible-label: control.spoken + ": " + control.text;
+                    accessible-description: control.help;
+                    accessible-read-only: true;
+                    text: control.text;
+                    read-only: true;
+                    single-line: false;
+                    color: Theme.text;
+                    font-weight: 600;
+                    selection-background-color: Palette.selection-background;
+                    selection-foreground-color: Palette.selection-foreground;
+                    wrap: word-wrap;
+                    min-width: 0;
+                }
+            }
+        }
+        if control.kind == ControlKind.readout && !control.copyable: Text {
             accessible-id: root.aid;
             // The name says which value this is: AT-SPI drops string values and names a Text by
             // its value or text, which would be only "85 %".
-            accessible-label: control.label + ": " + control.text;
+            accessible-label: control.spoken + ": " + control.text;
             accessible-description: control.help;
             text: control.text;
             vertical-alignment: center;
@@ -307,7 +378,7 @@ export component ControlRow inherits VerticalLayout {
         min-height: 32px;
 
         Text {
-            width: Theme.label-width;
+            width: max(Theme.label-width, 6.5rem); // rem: no word breaks at a large font
             text: control.label;
             vertical-alignment: center;
             color: Theme.text;
@@ -349,18 +420,30 @@ export component ControlRow inherits VerticalLayout {
                 alignment: start;
 
                 action := Button {
+                    init => {
+                        if Backend.take-focus(root.aid) {
+                            self.focus();
+                        }
+                    }
+                    changed has-focus => {
+                        Backend.note-focus(root.aid, self.has-focus);
+                    }
                     accessible-id: root.aid;
                     // the caption may be short; the name is the whole label
                     accessible-label: root.name;
-                    accessible-description: control.help;
+                    accessible-description: control.running ? self.text : control.help;
                     enabled: root.enabled;
-                    text: control.text == "" ? control.label : control.text;
+                    text: control.running ? "Working…" : control.text == "" ? control.label : control.text;
                     clicked => {
-                        if control.confirm == "" {
+                        // a click doesn't give a std Button the focus; for the question it has to
+                        // come from this row (see fit-combobox.slint, show-list)
+                        action.focus();
+                        if control.running {
+                            // on, though, as an off button would lose the focus
+                        } else if control.confirm == "" {
                             Backend.trigger(device, control.id);
                         } else {
-                            // the focus comes from this row: see fit-combobox.slint, show-list
-                            action.focus();
+                            action.ensure-visible(ScrollBehavior.instant);
                             ask.show();
                         }
                     }
@@ -369,50 +452,79 @@ export component ControlRow inherits VerticalLayout {
                 // An action that can't be undone asks first. Cancel has the focus, so Return or a
                 // stray Space cancels, and so does Escape or a click outside.
                 ask := PopupWindow {
-                    width: max(26rem, ask-body.min-width);
-                    height: ask-body.preferred-height;
+                    width: min(DropDowns.room-x, max(26rem, ask-body.min-width));
+                    height: min(ask-body.preferred-height, DropDowns.window-height > 0 ? DropDowns.window-height - 20px : 1000000px);
                     close-policy: close-on-click-outside;
                     forward-focus: cancel;
 
-                    ask-body := ConfirmBody {
-                        Text {
-                            text: action.text + "?";
-                            font-weight: 700;
-                            wrap: word-wrap;
-                            color: Theme.text;
+                    // the page keys pressed on a button scroll the text
+                    FocusScope {
+                        focus-on-click: false;
+                        focus-on-tab-navigation: false;
+                        capture-key-pressed(e) => {
+                            why.page-key(e.text)
                         }
 
-                        Text {
-                            text: control.confirm;
-                            wrap: word-wrap;
-                            color: Theme.text;
-                        }
+                        ask-body := ConfirmBody {
+                            Text {
+                                text: action.text + "?";
+                                font-weight: 700;
+                                wrap: word-wrap;
+                                color: Theme.text;
+                            }
 
-                        HorizontalLayout {
-                            spacing: Theme.gap;
-                            alignment: end;
+                            // Too long for a low window with a large font, it scrolls: Slint moves a
+                            // popup that is higher than the window to its top and cuts off the buttons.
+                            Rectangle {
+                                min-height: 0;
+                                preferred-height: why-text.preferred-height;
 
-                            // the question and the consequence again, so a screen reader says them
-                            // with the focus
-                            cancel := Button {
-                                text: "Cancel";
-                                accessible-id: root.aid + "/cancel";
-                                accessible-description: action.text + "? " + control.confirm;
-                                clicked => {
-                                    ask.close();
-                                    action.focus();
+                                why := ScrollPane {
+                                    x: 0;
+                                    // its thumb stands in the padding
+                                    width: parent.width + 14px;
+
+                                    why-text := VerticalLayout {
+                                        min-height: self.preferred-height;
+                                        padding-right: 14px;
+
+                                        Text {
+                                            text: control.confirm;
+                                            wrap: word-wrap;
+                                            color: Theme.text;
+                                        }
+                                    }
                                 }
                             }
 
-                            Button {
-                                text: action.text;
-                                accessible-id: root.aid + "/confirm";
-                                accessible-label: "Confirm: " + action.text;
-                                enabled: root.enabled;
-                                clicked => {
-                                    Backend.trigger(device, control.id);
-                                    ask.close();
-                                    action.focus();
+                            HorizontalLayout {
+                                spacing: Theme.gap;
+                                alignment: end;
+
+                                // the question and the consequence again, so a screen reader says them
+                                // with the focus
+                                cancel := Button {
+                                    text: "Cancel";
+                                    accessible-id: root.aid + "/cancel";
+                                    accessible-description: action.text + "? " + control.confirm;
+                                    clicked => {
+                                        DropDowns.clicked = true;
+                                        ask.close();
+                                        action.focus();
+                                    }
+                                }
+
+                                Button {
+                                    text: action.text;
+                                    accessible-id: root.aid + "/confirm";
+                                    accessible-label: "Confirm: " + action.text;
+                                    enabled: root.enabled;
+                                    clicked => {
+                                        Backend.trigger(device, control.id);
+                                        DropDowns.clicked = true;
+                                        ask.close();
+                                        action.focus();
+                                    }
                                 }
                             }
                         }
@@ -430,7 +542,7 @@ export component ControlRow inherits VerticalLayout {
         rows: control.rows;
         value-mode: control.kind == ControlKind.per-key-value;
         action-mode: control.kind == ControlKind.key-map;
-        unavailable: control.kind == ControlKind.key-map && control.disabled ? control.unavailable : "";
+        unavailable: control.kind != ControlKind.per-key && control.disabled ? control.unavailable : "";
         noun: control.of-buttons ? "button" : "key";
         max-keys: control.kind == ControlKind.key-map ? control.max : 0;
         apply-action(named, chord) => {
@@ -460,7 +572,7 @@ export component ControlRow inherits VerticalLayout {
     }
     if control.kind == ControlKind.strip: StripEditor {
         aid: root.aid;
-        label: control.label;
+        label: control.spoken;
         enabled: root.enabled;
         colors: control.colors;
         count: control.value;
@@ -494,26 +606,36 @@ export component ControlRow inherits VerticalLayout {
         options: control.options;
         unavailable: control.unavailable;
     }
-    if control.kind == ControlKind.picture: PicturePicker {
-        aid: root.aid;
-        enabled: root.enabled;
-        device: root.device;
-        control: control.id;
-        label: control.label;
-        slots: control.options;
-        pic-width: control.cols;
-        pic-height: control.rows;
-    }
-    if control.kind == ControlKind.button-map: ButtonMapEditor {
-        aid: root.aid;
-        enabled: root.enabled;
-        bindings: control.bindings;
-        actions: control.options;
-        binding-edited(b, a) => {
-            Backend.set-binding(device, control.id, b, a);
+    // in a row of its own, like the macros below: its height is then worked out for the width it gets
+    // shortcut: a Slint 1.19 layout bug (#277); recheck on a Slint upgrade.
+    if control.kind == ControlKind.picture: HorizontalLayout {
+        PicturePicker {
+            aid: root.aid;
+            enabled: root.enabled;
+            device: root.device;
+            control: control.id;
+            label: control.label;
+            slots: control.options;
+            pic-width: control.cols;
+            pic-height: control.rows;
         }
-        binding-text(b, t) => {
-            Backend.set-text(device, control.id, b, t);
+    }
+    // in a row of its own, for the same reason
+    // shortcut: a Slint 1.19 layout bug (#277); recheck on a Slint upgrade.
+    if control.kind == ControlKind.animation: HorizontalLayout {
+        AnimationPicker {
+            aid: root.aid;
+            enabled: root.enabled;
+            device: root.device;
+            control: control.id;
+            label: control.label;
+            pic-width: control.cols;
+            pic-height: control.rows;
+            max-frames: control.max;
+            running: control.on;
+            progress: control.value;
+            status: control.text;
+            consequence: control.confirm;
         }
     }
     // In a row of its own, which it fills up to its max-width: as a conditional child of this

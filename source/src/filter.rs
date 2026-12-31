@@ -31,6 +31,10 @@ struct State {
     failures: Vec<Instant>,
     /// Why `replace` killed it.
     reason: Option<String>,
+    /// `renew` killed it.
+    renew: bool,
+    /// The last start had to wait: its `command` was `NotConnected`.
+    away: bool,
     error: Option<String>,
     /// Something changed that the page shows.
     news: bool,
@@ -55,6 +59,8 @@ pub struct Filter(Arc<Shared>);
 impl Filter {
     /// Starts the process `command` makes and keeps it running. Does nothing while it runs.
     /// `why` reads the reason after a failure, such as the process's log.
+    /// A `command` that ends with `NotConnected`, as what the process needs isn't there yet, is
+    /// no failure: it's asked again until it is.
     pub fn start(
         &self,
         command: impl Fn() -> io::Result<Command> + Send + 'static,
@@ -131,6 +137,21 @@ impl Filter {
         }
     }
 
+    /// `replace`, when the process isn't at fault: it doesn't count as a failure.
+    pub fn renew(&self, pid: u32) {
+        let mut state = self.0.lock();
+        if state.pid == Some(pid) {
+            state.renew = true;
+            kill(state.pid);
+        }
+    }
+
+    /// It waits for what the process needs (see `start`).
+    pub fn away(&self) -> bool {
+        let state = self.0.lock();
+        state.running && state.away
+    }
+
     /// Wakes `wait_news`.
     pub fn tell(&self) {
         self.0.lock().news = true;
@@ -160,11 +181,17 @@ fn supervise(
     window: Duration,
 ) {
     loop {
+        if !shared.lock().want {
+            break;
+        }
+        // not locked: it may take a while, and the page asks for the state meanwhile
+        let command = command();
         let mut state = shared.lock();
         if !state.want {
             break;
         }
-        let failure = match command().and_then(spawn) {
+        state.away = matches!(&command, Err(e) if e.kind() == io::ErrorKind::NotConnected);
+        let failure = match command.and_then(spawn) {
             Ok(mut child) => {
                 state.pid = Some(child.id());
                 drop(state);
@@ -186,15 +213,18 @@ fn supervise(
         if !state.want {
             break;
         }
-        state.failures.retain(|t| t.elapsed() < window);
-        state.failures.push(Instant::now());
-        let failures = state.failures.len();
-        eprintln!("rgbgui: a sound filter ended ({failures} of {TRIES}): {failure}");
-        if failures >= TRIES {
-            state.error = Some(failure);
-            break;
+        let mut wait = retry;
+        if !std::mem::take(&mut state.renew) && !state.away {
+            state.failures.retain(|t| t.elapsed() < window);
+            state.failures.push(Instant::now());
+            let failures = state.failures.len();
+            eprintln!("rgbgui: a sound filter ended ({failures} of {TRIES}): {failure}");
+            if failures >= TRIES {
+                state.error = Some(failure);
+                break;
+            }
+            wait = retry * failures as u32;
         }
-        let wait = retry * failures as u32;
         drop(
             shared
                 .changed
@@ -260,8 +290,10 @@ pub fn run(program: &str, args: &[&str], limit: Duration) -> io::Result<String> 
     let mut out = child.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = tx.send(io::Read::read_to_string(&mut out, &mut text).map(|_| text));
+        let mut bytes = Vec::new();
+        let read = io::Read::read_to_end(&mut out, &mut bytes);
+        // another program's name in PipeWire's list needn't be UTF-8
+        let _ = tx.send(read.map(|_| String::from_utf8_lossy(&bytes).into_owned()));
     });
     let Ok(text) = rx.recv_timeout(limit) else {
         let _ = child.kill();
@@ -281,7 +313,7 @@ pub fn run(program: &str, args: &[&str], limit: Duration) -> io::Result<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     fn sh(script: &'static str) -> impl Fn() -> io::Result<Command> + Send {
         move || {
@@ -358,6 +390,39 @@ mod tests {
         .unwrap();
         f.wait_news();
         assert!(f.error().unwrap().contains("didn't start"));
+    }
+
+    #[test]
+    fn what_isnt_its_fault_doesnt_count() {
+        let f = Filter::default();
+        let asked = Arc::new(AtomicU32::new(0));
+        let there = Arc::new(AtomicBool::new(false));
+        let (count, ready) = (asked.clone(), there.clone());
+        let command = move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            match ready.load(Ordering::Relaxed) {
+                false => Err(io::ErrorKind::NotConnected.into()),
+                true => sh("exec sleep 60")(),
+            }
+        };
+        f.start_with(command, || None, Duration::from_millis(20), WINDOW)
+            .unwrap();
+        // more often than a fault may happen
+        until("waiting", || {
+            f.away() && asked.load(Ordering::Relaxed) > TRIES as u32
+        });
+        there.store(true, Ordering::Relaxed);
+        until("started", || f.pid().is_some());
+        assert!(!f.away());
+        for _ in 0..2 * TRIES {
+            until("running", || f.pid().is_some());
+            let pid = f.pid().unwrap();
+            f.renew(pid);
+            until("renewed", || f.pid() != Some(pid));
+        }
+        until("running", || f.pid().is_some());
+        assert!(f.error().is_none() && f.0.lock().failures.is_empty());
+        f.stop();
     }
 
     #[test]
@@ -453,6 +518,8 @@ mod tests {
     fn a_tool_has_a_deadline() {
         let limit = Duration::from_millis(200);
         assert_eq!(run("echo", &["a b"], limit * 20).unwrap(), "a b\n");
+        let odd = run("printf", &[r"a\377b"], limit * 20).unwrap();
+        assert_eq!(odd, "a\u{fffd}b", "not UTF-8");
         assert!(run("false", &[], limit * 20).is_err());
         let hung = run("sleep", &["60"], limit).unwrap_err();
         assert_eq!(hung.kind(), io::ErrorKind::TimedOut);

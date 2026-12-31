@@ -2,6 +2,7 @@ import { AboutSlint, Button } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { ScrollPane } from "edge.slint";
 import { Backend } from "model.slint";
+import { DropDowns } from "widgets/fit-combobox.slint";
 
 // The About dialog's content: the app, its licence, the icon's credit that Tux's terms ask
 // for (#204), and the "Made with Slint" badge that the Slint Royalty-free License asks
@@ -22,77 +23,87 @@ export component AboutPanel inherits Rectangle {
     border-width: 1px;
     border-color: Theme.border;
 
-    layout := VerticalLayout {
-        padding: 20px;
-        padding-right: 6px; // the scroll thumb's place, inside the 20 px
-        spacing: 10px;
-
-        ScrollPane {
-            preferred-height: content.preferred-height;
-
-            content := VerticalLayout {
-                min-height: self.preferred-height;
-                padding-right: 14px;
-                spacing: 10px;
-
-                Text {
-                    text: "RGB GUI";
-                    font-size: 1.65rem;
-                    font-weight: 700;
-                    color: Theme.text;
-                }
-
-                Text {
-                    text: "Version " + Backend.version;
-                    color: Theme.muted;
-                    wrap: word-wrap;
-                }
-
-                Text {
-                    text: "Controls the lighting and settings of this PC's devices with its own drivers. Its own code is MIT-licensed.";
-                    wrap: word-wrap;
-                    color: Theme.text;
-                }
-
-                Text {
-                    text: "Its icon is based on Tux by Larry Ewing (lewing@isc.tamu.edu) and The GIMP.";
-                    wrap: word-wrap;
-                    color: Theme.text;
-                }
-
-                // its own line, so the button beside it can't squeeze it short
-                Text {
-                    text: root.repository;
-                    color: Theme.text;
-                    wrap: word-wrap;
-                    min-width: 0;
-                }
-
-                HorizontalLayout {
-                    alignment: start;
-
-                    Button {
-                        text: "Open repository";
-                        clicked => {
-                            Platform.open-url(root.repository);
-                        }
-                    }
-                }
-
-                AboutSlint {
-                    height: 150px;
-                }
-            }
+    // the page keys pressed on Close scroll the text too
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(e) => {
+            pane.page-key(e.text)
         }
 
-        HorizontalLayout {
-            alignment: end;
-            padding-right: 14px;
+        layout := VerticalLayout {
+            padding: 20px;
+            padding-right: 6px; // the scroll thumb's place, inside the 20 px
+        spacing: 10px;
 
-            close-button := Button {
-                text: "Close";
-                clicked => {
-                    root.close();
+            pane := ScrollPane {
+                preferred-height: content.preferred-height;
+
+                content := VerticalLayout {
+                    min-height: self.preferred-height;
+                    padding-right: 14px;
+                    spacing: 10px;
+
+                    Text {
+                        text: "RGB GUI";
+                        font-size: 1.65rem;
+                        font-weight: 700;
+                        color: Theme.text;
+                    }
+
+                    Text {
+                        text: "Version " + Backend.version;
+                        color: Theme.muted;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        text: "Controls the lighting and settings of this PC's devices with its own drivers. Its own code is MIT-licensed.";
+                        wrap: word-wrap;
+                        color: Theme.text;
+                    }
+
+                    Text {
+                        text: "Its icon is based on Tux by Larry Ewing (lewing@isc.tamu.edu) and The GIMP.";
+                        wrap: word-wrap;
+                        color: Theme.text;
+                    }
+
+                    // its own line, so the button beside it can't squeeze it short
+                Text {
+                        text: root.repository;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                        min-width: 0;
+                    }
+
+                    HorizontalLayout {
+                        alignment: start;
+
+                        Button {
+                            text: "Open repository";
+                            clicked => {
+                                Platform.open-url(root.repository);
+                            }
+                        }
+                    }
+
+                    AboutSlint {
+                        height: 150px;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                padding-right: 14px;
+
+                close-button := Button {
+                    text: "Close";
+                    clicked => {
+                        DropDowns.clicked = true;
+                        root.close();
+                    }
                 }
             }
         }

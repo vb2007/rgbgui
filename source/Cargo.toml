@@ -1,6 +1,6 @@
 [package]
 name = "rgbgui"
-version = "1.3.0-rc.4"
+version = "1.4.0-rc.1"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -12,20 +12,29 @@ libc = "0.2"
 # unstable-winit-030 brings a running window forward on Wayland (#105); its API may change in
 # a minor release, hence the ~1.19 pin
 slint = { version = "~1.19", features = ["unstable-winit-030"] }
+# internal crate, already in the graph through Slint: the box of the focused control (#1052). Its
+# version must be slint's exactly, so both go up together. The tests set the desktop's font size
+# with it.
+i-slint-core = "=1.19.1"
 # Already in the graph through Slint (same version and features): picture files for screens,
 # decoded with size limits and EXIF orientation.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
 # Already in the graph through accesskit, atspi and ksni: desktop notifications over D-Bus,
 # and the tray-host check before Slint registers the tray.
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+# Not used here, only held back for zbus: 1.7.0 keeps idle threads for ever, each waking twice a
+# second (smol-rs/blocking#83, repaired there but not released yet). Drop this line once a
+# later version is out (#611).
+blocking = ">=1.6.2, <1.7.0"
 
+# Already in the graph through winit (same version): one message to X11 window managers (#1037).
+x11rb = "0.13"
 # Already in the graph through Slint: the fan helper's JSON-lines socket (#186).
 serde_json = "1"
 
 [dev-dependencies]
 # internal crate: must match the slint version exactly
 i-slint-backend-testing = "=1.19.1"
-i-slint-core = "=1.19.1" # sets the desktop's font size, as the winit backend does
 
 [build-dependencies]
 slint-build = "1.19.0"
@@ -37,3 +46,8 @@ lto = true
 [profile.dev]
 # Line tables keep backtraces with file:line but drop variable info: a much smaller target dir.
 debug = "line-tables-only"
+
+# The window test draws a lot, and Slint's drawing is slow without any optimisation: 80 s with
+# this, 300 s without. The app's own code stays as it is.
+[profile.dev.package."*"]
+opt-level = 1
