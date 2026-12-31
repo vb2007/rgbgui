@@ -3010,6 +3010,33 @@ async fn popups_keep_the_page(ui: &AppWindow) {
         assert_ne!(resize(width, height), at, "Slint left the page alone");
         assert_eq!(page_y(), at, "{width}x{height} scrolled the page");
     }
+    // a slider has its focus in a corner without a size: the whole of it stays in sight (#1052),
+    // also where the lines above it wrap anew, but not in a window lower than itself
+    ui.global::<Backend>().set_page_y(0.0);
+    resize(1100.0, 900.0);
+    let brightness = "mock:keyboard/brightness";
+    single_click(ui, brightness).await;
+    let end = || {
+        let e = element(ui, brightness);
+        e.absolute_position().y + e.size().height
+    };
+    let pane = 24.0; // under the page
+    resize(1100.0, end() + pane + 2.0);
+    assert_eq!(page_y(), 0.0, "in sight, it scrolled the page");
+    resize(1100.0, end() + pane - 30.0);
+    let low = ui.window().size().height as f32;
+    assert!(
+        end() <= low - pane + 0.5,
+        "{} of {low}: the slider is cut off",
+        end()
+    );
+    resize(1100.0, 600.0);
+    ui.global::<Backend>().set_page_y(0.0);
+    single_click(ui, MODE).await;
+    until("the list", || list().is_some()).await;
+    key(ui, "\u{1b}");
+    until("no list", || list().is_none()).await;
+    let at = away().await;
     // nor does showing the window, also when a second click comes before the first frame
     let shown = || {
         let (was, _) = crate::glue::PLACE.take().unwrap();

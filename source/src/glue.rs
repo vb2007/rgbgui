@@ -10,6 +10,9 @@ use crate::record;
 use crate::{
     AppWindow, Backend, Control, ControlKind, Device, DeviceState, Key, SavedScene, SceneRow, Tray,
 };
+use i_slint_core::item_tree::{ItemRc, ParentItemTraversalMode};
+use i_slint_core::items::ScrollBehavior;
+use i_slint_core::lengths::LogicalRect;
 use rgbgui::config;
 use rgbgui::model::Fit;
 use rgbgui::model::{self, Kind, Rgb, Scene, Value};
@@ -231,7 +234,9 @@ fn present(ui: &AppWindow) -> Result<(), slint::PlatformError> {
     // a place still waiting is the right one: Slint has moved the page since
     let mut was = PLACE.take().map(|(p, _)| p).or_else(|| place(ui));
     if let Some(p) = was.as_mut().filter(|_| maximize) {
-        p.window = [size.width, size.height]; // only a step: the window becomes no lower
+        // only a step: the window becomes no lower, and what's out of sight in it stays there
+        p.window = [size.width, size.height];
+        p.whole = false;
     }
     // two redraws: on X11 the resize comes only inside the first
     PLACE.set(was.map(|p| (p, 2)));
@@ -327,6 +332,40 @@ pub struct Place {
     window: [f32; 2],
     /// the control's top left corner, in the window
     control: [f32; 2],
+    /// all of the control was in sight
+    whole: bool,
+}
+
+/// The focused control's box: Slint 1.19's slider has the focus on an item without a size, in its
+/// top left corner (#1052).
+fn focused_box(ui: &AppWindow) -> Option<ItemRc> {
+    let window = slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window());
+    let item = window.focus_item.borrow().upgrade()?;
+    if item.geometry().is_empty() {
+        return item.parent_item(ParentItemTraversalMode::StopAtPopups);
+    }
+    Some(item)
+}
+
+/// Whether `item` is wholly in sight; `None` when there's no room for all of it.
+fn whole(item: &ItemRc) -> Option<bool> {
+    let in_window = |i: &ItemRc| {
+        let geometry = i.geometry();
+        LogicalRect::new(i.map_to_window(geometry.origin), geometry.size)
+    };
+    let own = in_window(item);
+    let mut fits = !own.is_empty();
+    let mut inside = true;
+    let mut next = item.parent_item(ParentItemTraversalMode::StopAtPopups);
+    while let Some(parent) = next {
+        if parent.borrow().as_ref().clips_children() {
+            let pane = in_window(&parent).inflate(0.5, 0.5); // for rounded sizes
+            fits &= own.width() <= pane.width() && own.height() <= pane.height();
+            inside &= pane.contains_rect(&own);
+        }
+        next = parent.parent_item(ParentItemTraversalMode::StopAtPopups);
+    }
+    fits.then_some(inside)
 }
 
 /// `None` without a control that has the focus.
@@ -340,6 +379,7 @@ pub fn place(ui: &AppWindow) -> Option<Place> {
         page: [backend.get_page_x(), backend.get_page_y()],
         window: [size.width, size.height],
         control: [control.x, control.y],
+        whole: focused_box(ui).and_then(|b| whole(&b)) == Some(true),
     })
 }
 
@@ -358,7 +398,8 @@ pub fn before_resize(ui: &AppWindow, width: u32, height: u32) -> Option<Place> {
 /// (#1022). That's right for one that was wholly in sight: it stays so. That moves the page no
 /// further than the window became smaller and the control moved within the page. Any other goes
 /// back out of sight, and the page to where it was, also sideways (a tile can be narrower than the
-/// page).
+/// page). Slint scrolls too little for a slider, and before the lines above a control wrap anew: the
+/// rest of the way comes here (#1052).
 pub fn keep_place(ui: &AppWindow, was: Place) {
     let Some(now) = place(ui) else { return };
     let too_far = |i: usize| {
@@ -370,6 +411,9 @@ pub fn keep_place(ui: &AppWindow, was: Place) {
     if too_far(0) || too_far(1) {
         ui.global::<Backend>().set_page_x(was.page[0]);
         ui.global::<Backend>().set_page_y(was.page[1]);
+    }
+    if let Some(control) = focused_box(ui).filter(|b| was.whole && whole(b) == Some(false)) {
+        control.try_scroll_into_visible(ScrollBehavior::Instant);
     }
 }
 
