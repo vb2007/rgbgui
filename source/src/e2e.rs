@@ -982,6 +982,23 @@ async fn controls_and_macros_steps() {
     let item = element(&ui, "device:mock:keyboard").accessible_description();
     assert_eq!(item.unwrap(), "Ready, mock:keyboard");
     assert_eq!(action(fn_key), fn_before);
+    // Fn alone, refused again: the banner stays as it is, so it's said (#1147)
+    press(&ui, &format!("mock:keyboard/layer1/{menu}"));
+    let message = || {
+        let all = devices(&ui);
+        let keyboard = all.iter().find(|d| d.id == "mock:keyboard").unwrap();
+        keyboard.message.clone()
+    };
+    apply().invoke_accessible_default_action();
+    until("Fn's own refusal", || {
+        message().contains("Fn") && !message().contains("changes made")
+    })
+    .await;
+    apply().invoke_accessible_default_action();
+    until("the refusal again, said", || {
+        ui.global::<Backend>().get_applied() == message()
+    })
+    .await;
 
     // A layer that isn't loaded can't be changed, also not with keys selected before (#469).
     // They stay selected, and the page and screen readers say why.
@@ -6452,12 +6469,15 @@ async fn animation(ui: &AppWindow) {
     ask();
     send();
     until("an upload", || now().on).await;
+    // its end is said on every page (#1147)
+    select(ui, "mock:mouse").await;
     until("the upload to finish", || !now().on).await;
     assert_eq!(now().text, "Sent 3 frames in the last upload.");
     until("the animation upload said", || {
         backend.get_applied() == now().text
     })
     .await;
+    select(ui, "mock:keyboard").await;
 
     // the rest needs an upload that still runs on a slow machine (#770); which frame is shown
     // depends on how old the first progress is
@@ -6485,6 +6505,13 @@ async fn animation(ui: &AppWindow) {
         now().text,
         "Upload stopped. The animation on the keyboard is incomplete. Upload again to replace it."
     );
+    // on its own page too, and only once (#1147)
+    let said = || backend.get_applied() == now().text;
+    until("the end said", said).await;
+    backend.set_applied("".into());
+    barrier(ui).await;
+    sleep(Duration::from_millis(200)).await;
+    assert!(!said(), "said twice");
 }
 
 /// The macro editor's number boxes (#300), with Macro 1 open and unedited: the mouse wheel
