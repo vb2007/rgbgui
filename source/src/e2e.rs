@@ -1317,7 +1317,6 @@ async fn recording_and_refusals_steps() {
     .await;
     for _ in 0..2 {
         by_label(&ui, "D_LED1: increase LED count by 1").invoke_accessible_default_action();
-        sleep(Duration::from_millis(150)).await;
         assert_eq!(heard(), "Save to device: done", "not for each step");
     }
     until("the count, said", || heard() == "LED count: 42").await;
