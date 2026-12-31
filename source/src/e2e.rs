@@ -2878,6 +2878,7 @@ async fn cursor_and_sliders_steps() {
     refusal_keeps_cursor(&ui).await;
     long_banner_scrolls(&ui).await;
     pressed_button_stays(&ui).await;
+    message_keeps_focus_in_sight(&ui).await;
     sliders(&ui).await;
     crate::glue::bring_forward(&ui).unwrap();
     select(&ui, "mock:motherboard").await;
@@ -3840,6 +3841,81 @@ async fn page_keeps_its_end(ui: &AppWindow) {
     crate::glue::keep_place(ui, was);
     assert_eq!(backend.get_page_y(), end);
     assert_eq!(settled().await, taller, "an empty strip under the page");
+    backend.set_page_y(0.0);
+    ui.window().set_size(size);
+}
+
+/// The message of a refusal takes its height from the page: a focused control that was wholly in
+/// sight stays so (#1126), with its row kept or built anew, and the page stays for any other.
+async fn message_keeps_focus_in_sight(ui: &AppWindow) {
+    use slint::platform::Key;
+    const LOW: f32 = 670.0;
+    let backend = ui.global::<Backend>();
+    let size = ui.window().size();
+    let height = |h: f32| ui.window().set_size(slint::LogicalSize::new(1100.0, h));
+    backend.invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
+    backend.invoke_macro_insert(0, 3);
+    for (id, control) in [("macros/save", "macros"), ("save", "save"), ("save", "")] {
+        let id = format!("mock:keyboard/{id}");
+        let end = || {
+            let e = element(ui, &id);
+            e.absolute_position().y + e.size().height
+        };
+        height(6000.0);
+        backend.set_page_y(0.0);
+        frame(ui);
+        // the button takes the focus from a click, "Save macro" from Tab
+        let clicked = if control == "macros" {
+            "mock:keyboard/macros/add-kind"
+        } else {
+            &id
+        };
+        single_click(ui, clicked).await;
+        key(ui, &slint::SharedString::from(Key::Escape));
+        if control == "macros" {
+            for _ in 0..3 {
+                key(ui, &slint::SharedString::from(Key::Tab)); // Add step, Repeat, Save
+            }
+        }
+        sleep(PAUSE).await;
+        assert_eq!(backend.get_focused(), id);
+        for (low, in_sight) in [(LOW - 30.0, true), (LOW + 200.0, false)] {
+            height(6000.0);
+            backend.set_page_y(0.0);
+            frame(ui);
+            let page = low - end();
+            height(LOW);
+            sleep(PAUSE).await;
+            backend.set_page_y(page);
+            frame(ui);
+            crate::glue::PLACE.take(); // an earlier step's
+            match control {
+                "" => refuse(ui).await, // another control's: this row stays
+                own => refuse_own(ui, own).await,
+            }
+            // as the redraws do
+            let (was, times) = crate::glue::PLACE.take().expect("no redraw was asked for");
+            for _ in 0..times {
+                crate::glue::keep_place(ui, was);
+                frame(ui);
+                sleep(PAUSE).await;
+            }
+            assert_eq!(backend.get_focused(), id);
+            let now = backend.get_page_y();
+            if in_sight {
+                assert!(end() <= LOW, "{id} ends at {}", end());
+                assert!(
+                    now < page && now > page - 200.0,
+                    "{id}: from {page} to {now}"
+                );
+            } else {
+                assert_eq!(now, page, "{id}: out of sight, it moved the page");
+            }
+            accepted(ui).await;
+        }
+    }
+    crate::glue::PLACE.take();
+    backend.invoke_macro_discard();
     backend.set_page_y(0.0);
     ui.window().set_size(size);
 }
