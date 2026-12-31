@@ -394,11 +394,17 @@ if [ -n "$late" ]; then
     if [ "$user" = root ]; then as="SUDO_USER=<your user name> "; fi
     # uninstall.sh removes the login autostart
     case $autostart in yes | keep) option=" --autostart" ;; *) option= ;; esac
+    way="Install RGB GUI in /usr instead:
+${as}./uninstall.sh
+${as}./install.sh --prefix /usr$option"
+    # openSUSE MicroOS and Kalpa: root can't write there either
+    if [ ! -w /usr ]; then
+        way="For the devices, copy the two rule files to /etc: see \"Device permissions\" in the README."
+    fi
     cat >&2 <<MSG
 
 warning: this system (openSUSE, for example) mounts /usr/local too late at boot. After a reboot,
-devices can be missing and the fan helper doesn't run. Install RGB GUI in /usr instead:
-${as}./uninstall.sh
-${as}./install.sh --prefix /usr$option
+devices can be missing and the fan helper doesn't run.
+$way
 MSG
 fi
