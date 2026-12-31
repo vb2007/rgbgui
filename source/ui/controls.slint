@@ -146,6 +146,7 @@ export component ControlRow inherits VerticalLayout {
 
             // The std Slider shows focus only as a slightly smaller thumb dot; ring it.
             Rectangle {
+                min-width: 4rem; // else a narrow tile leaves only the thumb (#1115)
                 min-height: slider.min-height;
                 preferred-height: slider.preferred-height;
                 horizontal-stretch: 1;

@@ -3640,6 +3640,9 @@ async fn page_starts_at_top(ui: &AppWindow, refresh: impl Fn()) {
         .await;
     }
     select(ui, "mock:mouse").await;
+    // the label and the value leave a slider some room there (#1115)
+    let width = element(ui, "mock:mouse/dpi").size().width;
+    assert!(width > 40.0, "the slider is {width} px wide");
     ui.window().set_size(size);
 }
 
