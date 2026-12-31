@@ -1,5 +1,6 @@
 //! GNOME's text size ("Large Text" in its accessibility settings), from the desktop portal.
-//! Slint 1.19 follows the font's own size there, but not this factor (#989).
+//! Slint 1.19 follows the font's own size there, but not this factor (#989). Only on Wayland: on
+//! X11 the desktop puts it into the screen's scale (`Xft.dpi`), which enlarges the whole window.
 
 use std::sync::mpsc;
 use std::thread;
@@ -23,12 +24,18 @@ pub fn watch(changed: impl Fn(f32) + Send + 'static) -> impl FnOnce() -> f32 {
             changed(size);
         }
     };
-    // without a bus there is no such setting, and the wait ends at once
-    let watching = thread::Builder::new()
-        .name("text-size".into())
-        .spawn(move || Connection::session().and_then(|bus| follow(&bus, tell)));
-    if let Err(e) = watching {
-        eprintln!("rgbgui: the desktop's text size isn't followed: {e}");
+    // as winit chooses
+    let wayland = ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()));
+    // on X11, or without a bus, `tell` is dropped and the wait ends at once
+    if wayland {
+        let watching = thread::Builder::new()
+            .name("text-size".into())
+            .spawn(move || Connection::session().and_then(|bus| follow(&bus, tell)));
+        if let Err(e) = watching {
+            eprintln!("rgbgui: the desktop's text size isn't followed: {e}");
+        }
     }
     move || first.recv_timeout(FIRST).unwrap_or(0.0)
 }
