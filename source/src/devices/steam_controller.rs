@@ -2939,7 +2939,7 @@ mod tests {
         let mut r = Rig::new("rig-buzz-twice", "Y");
         r.d.poll().unwrap();
         r.d.set("buzz", &Value::Trigger).unwrap();
-        r.battery(false); // hid-steam is reconnecting after our open and close
+        r.battery(false); // hid-steam is re-registering after our open and close
         r.d.poll().unwrap();
         assert_eq!(
             r.d.status.connected,
