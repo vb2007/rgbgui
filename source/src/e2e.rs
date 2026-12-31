@@ -2354,6 +2354,11 @@ async fn closing(ui: AppWindow, connection: crate::glue::Connection) {
     assert!(backend.get_unsaved().is_empty() && uploading());
     close();
     assert!(cut_short(), "asked once only");
+    // the tray may hide and show the window to bring it forward (#986): the question stays, with
+    // the keys, and so does the upload
+    crate::glue::show_again(&ui);
+    assert!(ui.window().is_visible() && cut_short() && uploading() && !backend.get_finishing());
+    assert!(!backend.get_out_of_sight() && quits.get() == 4);
     key(&ui, "\u{1b}");
     assert!(
         backend.get_unsaved().is_empty() && quits.get() == 4,
