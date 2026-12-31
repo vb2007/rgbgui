@@ -1130,6 +1130,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
             return;
         };
         let ended = restore_ended(&model, target.as_deref(), &update);
+        let done = action_done(target.as_deref(), &update);
         let before = outcomes(&ui);
         let running: Vec<SharedString> = devices.iter().filter(uploading).map(|d| d.id).collect();
         match update {
@@ -1187,7 +1188,12 @@ pub fn connect(ui: &AppWindow) -> Connection {
         let batch = Some(std::mem::take(&mut link.applied)).filter(|s| !s.is_empty());
         // one sentence for each reply: what the user did last says more than the lines it changed
         let said = batch.map(SharedString::from).or(ended).or(saved);
-        if let Some(said) = said.or_else(|| new_outcomes(before?, outcomes(&ui)?)) {
+        let said = said.or_else(|| {
+            let after = outcomes(&ui)?;
+            let done = done.filter(|(device, _)| *device == after.0.as_str());
+            new_outcomes(before?, after).or(done.map(|(_, said)| said))
+        });
+        if let Some(said) = said {
             let backend = ui.global::<Backend>();
             if backend.get_applied() == said {
                 backend.invoke_say(said); // or the same words again would stay silent
@@ -1348,16 +1354,21 @@ pub fn connect(ui: &AppWindow) -> Connection {
         (0..keys.row_count()).filter(selected).count() as i32
     });
     let weak = ui.as_weak();
+    let pause = Timer::default(); // one for all: a text put there meanwhile takes this one's place
     backend.on_say(move |text| {
         let Some(ui) = weak.upgrade() else { return };
         // empty for a moment, or the same words again would stay silent
         ui.global::<Backend>().set_applied("".into());
         let weak = weak.clone();
-        Timer::single_shot(Duration::from_millis(50), move || {
-            if let Some(ui) = weak.upgrade() {
-                ui.global::<Backend>().set_applied(text);
-            }
-        });
+        pause.start(
+            TimerMode::SingleShot,
+            Duration::from_millis(50),
+            move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.global::<Backend>().set_applied(text.clone());
+                }
+            },
+        );
     });
     backend.on_neighbour(|keys, i, dx, dy| neighbour(&keys.iter().collect::<Vec<_>>(), i, dx, dy));
 
@@ -1477,8 +1488,20 @@ fn close_when_drained(ui: &AppWindow, link: &Arc<Mutex<Link>>) {
     }
 }
 
+/// The device whose action this reply answers, and what a screen reader hears if the reply shows
+/// no other result: nothing after a refusal, which the banner says. An action's reply comes when
+/// it has ended; uploads, whose reply only says that they started, aren't of this kind.
+fn action_done(target: Option<&str>, update: &Update) -> Option<(String, SharedString)> {
+    let Update::Device(d) = update else {
+        return None;
+    };
+    let mut controls = d.controls.iter();
+    let c = controls.find(|c| Some(c.id.as_str()) == target && c.kind == Kind::Action)?;
+    (d.status == Status::Ok).then(|| (d.id.clone(), format!("{}: done", c.label).into()))
+}
+
 /// What a screen reader hears once the device has a saved macro: nothing after a refusal, which
-/// the banner says, nor on the mouse, whose Status line says that it isn't saved yet.
+/// the banner says.
 fn macro_saved(
     before: &crate::MacroEdit,
     after: &crate::MacroEdit,
@@ -1488,8 +1511,7 @@ fn macro_saved(
         return None;
     };
     let taken = before.saving && !after.saving && !after.dirty;
-    let theirs = before.device == d.id.as_str() && d.kind != model::DeviceKind::Mouse;
-    (taken && theirs).then(|| format!("{}: saved", before.name).into())
+    (taken && before.device == d.id.as_str()).then(|| format!("{}: saved", before.name).into())
 }
 
 /// What a screen reader hears when a restore has ended: its result, also the same one as before,
@@ -3278,8 +3300,9 @@ mod tests {
         let refused = shown(false, true);
         assert_eq!(said(&sent, &refused, reply("d", Keyboard)), None);
         assert_eq!(said(&done, &done, reply("d", Keyboard)), None);
-        // the mouse's Status line says "Unsaved changes"
-        assert_eq!(said(&sent, &done, reply("d", Mouse)), None);
+        // the mouse has it at once, and its Status line says nothing about it (#1104)
+        let saved = said(&sent, &done, reply("d", Mouse));
+        assert_eq!(saved.as_deref(), Some("Macro 2: saved"));
         assert_eq!(said(&sent, &done, reply("other", Keyboard)), None);
     }
 
@@ -3333,6 +3356,30 @@ mod tests {
         // the reply to another control, or to none that's known
         assert_eq!(said(Some("effect"), reply("d", ok(), &same)), None);
         assert_eq!(said(None, reply("d", ok(), &same)), None);
+    }
+
+    #[test]
+    fn an_action_that_ended_is_said_unless_it_was_refused() {
+        let reply = |status| worker::DeviceState {
+            id: "d".into(),
+            name: "D".into(),
+            kind: model::DeviceKind::Ram,
+            status,
+            unsaved: None,
+            controls: vec![
+                model::Control::new("reset", "Reset", Kind::Action),
+                model::Control::new("on", "On", Kind::Toggle(None)),
+            ],
+            seq: 1,
+            version: 0,
+        };
+        let said = |target, status| action_done(target, &Update::Device(reply(status)));
+        let done = Some(("d".to_string(), "Reset: done".into()));
+        assert_eq!(said(Some("reset"), Status::Ok), done);
+        assert_eq!(said(Some("on"), Status::Ok), None, "no action");
+        assert_eq!(said(None, Status::Ok), None, "a refresh");
+        assert_eq!(said(Some("reset"), Status::Refused("no".into())), None);
+        assert_eq!(said(Some("reset"), Status::Disconnected), None);
     }
 
     #[test]

@@ -1308,6 +1308,21 @@ async fn recording_and_refusals_steps() {
         control(&ui, "mock:motherboard", "dled1").colors.row_count() == 40
     })
     .await;
+    // an action without a Status line, and two quick steps of the count, are said once (#1104)
+    let heard = || ui.global::<Backend>().get_applied();
+    press(&ui, "mock:motherboard/save");
+    until("the action's end, said", || {
+        heard() == "Save to device: done"
+    })
+    .await;
+    for _ in 0..2 {
+        by_label(&ui, "D_LED1: increase LED count by 1").invoke_accessible_default_action();
+        sleep(Duration::from_millis(150)).await;
+        assert_eq!(heard(), "Save to device: done", "not for each step");
+    }
+    until("the count, said", || heard() == "LED count: 42").await;
+    set(&ui, "mock:motherboard/dled1/count", "40");
+    until("40 again, said", || heard() == "LED count: 40").await;
     assert!(
         control(&ui, "mock:motherboard", "enabled").on,
         "Space after Tab flipped the switch"
@@ -5464,6 +5479,8 @@ async fn recording(ui: &AppWindow, connection: &crate::glue::Connection) {
     press(ui, &id("record"));
     assert!(edit().recording);
     assert!(note().contains("hold Escape for 2 seconds"), "{}", note());
+    let heard = || ui.global::<Backend>().get_applied();
+    until("how to stop, said (#1104)", || heard() == note().as_str()).await;
     // the steps stay where they are, but nothing edits them
     let delete = || element(ui, &id("step/0/delete")).accessible_enabled();
     assert_eq!(delete(), Some(false));
@@ -5481,6 +5498,7 @@ async fn recording(ui: &AppWindow, connection: &crate::glue::Connection) {
         .collect();
     assert_eq!(added, [(0x0007_002B, true), (0x0007_002B, false)]);
     assert!(note().contains("2 steps were added"), "{}", note());
+    until("the end, said", || heard() == note().as_str()).await;
     let key_of = element(ui, &id(&format!("step/{before}/key")));
     assert_eq!(key_of.accessible_description().as_deref(), Some("Tab"));
     assert_eq!(delete(), Some(true));
@@ -5499,6 +5517,7 @@ async fn recording(ui: &AppWindow, connection: &crate::glue::Connection) {
     assert_eq!(pauses, Some(false), "on again after another page (#769)");
     by_label(ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
     assert!(!edit().dirty && edit().record_note.is_empty());
+    until("discarded, said", || heard() == "Changes discarded").await;
     // About does, too, and gets the keys (#769)
     sleep(Duration::from_millis(100)).await; // the page change above also ends one, a turn later
     press(ui, &id("record"));

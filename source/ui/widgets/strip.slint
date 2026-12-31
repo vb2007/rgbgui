@@ -27,8 +27,20 @@ component CountRow inherits FlexboxLayout {
     function commit(n: float) {
         if root.enabled {
             root.edited(clamp(round(n), 0, root.max-count));
+            said.start();
+            said.restart(); // a second press while it runs
         }
         count-edit.text = root.count;
+    }
+
+    // once for several quick presses
+    said := Timer {
+        interval: 400ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            Backend.say("LED count: " + root.count);
+        }
     }
 
     spacing-horizontal: Theme.gap;

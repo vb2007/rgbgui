@@ -374,6 +374,14 @@ export component MacroEditor inherits VerticalLayout {
     // keeps ↑ ↓ ✕ near the steps, and in view at the 960 px minimum window
     max-width: 640px;
     private property <bool> recording: editing && Backend.macro-edit.recording;
+    // From here because a live region that is scrolled out of sight stays silent (#1104). Without
+    // a note the slot was left, not the recording ended.
+    changed recording => {
+        if root.recording || Backend.macro-edit.record-note != "" {
+            Backend.say(root.recording ? root.how-to-stop : Backend.macro-edit.record-note);
+        }
+    }
+    private property <string> what-it-records: "Adds the keys you press to the end of the steps.";
     private property <string> how-to-stop: "Recording the keys you press in this window. To stop, click the button or hold Escape for 2 seconds.";
     private property <bool> can-edit: enabled && !Backend.macro-edit.saving && !recording && Backend.macro-edit.kept == "";
     spacing: Theme.gap;
@@ -478,6 +486,7 @@ export component MacroEditor inherits VerticalLayout {
                     text: root.recording ? "Stop recording" : "Record keys";
                     accessible-label: root.recording ? "Stop recording " + Backend.macro-edit.name : "Record keys into " + Backend.macro-edit.name;
                     accessible-id: root.aid + "/record";
+                    accessible-description: root.what-it-records;
                     enabled: root.can-edit || root.recording;
                     clicked => {
                         record.focus(); // out of a number field, where an input method takes keys
@@ -510,17 +519,15 @@ export component MacroEditor inherits VerticalLayout {
                     wrap: word-wrap;
                 }
 
-                // always there, so a screen reader announces the change
                 note := Text {
                     y: Theme.gap;
                     width: parent.width;
-                    text: root.recording ? root.how-to-stop : Backend.macro-edit.record-note != "" ? Backend.macro-edit.record-note : "Adds the keys you press to the end of the steps.";
+                    text: root.recording ? root.how-to-stop : Backend.macro-edit.record-note != "" ? Backend.macro-edit.record-note : root.what-it-records;
                     wrap: word-wrap;
                     color: root.recording ? Theme.text : Theme.muted;
                     accessible-role: text;
                     accessible-id: root.aid + "/record-note";
                     accessible-label: self.text;
-                    accessible-live-region: polite;
                 }
             }
         }
@@ -565,8 +572,11 @@ export component MacroEditor inherits VerticalLayout {
                 property <bool> added;
                 property <int> count: Backend.macro-edit.steps.length;
                 changed count => {
-                    if self.added && self.has-focus {
-                        self.ensure-visible(ScrollBehavior.instant);
+                    if self.added {
+                        Backend.say("Step " + self.count + " added");
+                        if self.has-focus {
+                            self.ensure-visible(ScrollBehavior.instant);
+                        }
                     }
                     self.added = false;
                 }
@@ -658,6 +668,7 @@ export component MacroEditor inherits VerticalLayout {
                 enabled: Backend.macro-edit.dirty && !Backend.macro-edit.saving && !root.recording;
                 clicked => {
                     Backend.macro-discard();
+                    Backend.say("Changes discarded");
                 }
             }
         }
