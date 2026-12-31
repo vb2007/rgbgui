@@ -3353,7 +3353,7 @@ fn reset_controls(
             "Pairings, switch values, key modes, other per-key pictures and effect colours".into(),
         ),
         action("factory_reset", "Factory reset", loaded && !unrestored).confirm(
-            // no longer than this: at a 29 px font, one line more fills the smallest window
+            // no longer than this: at a 29 px font it already scrolls in the smallest window
             "This erases the keyboard's Bluetooth and 2.4 GHz pairings, and it can't be undone. \
              Keymaps, macros, settings and the current lighting are backed up first, for \
              \"Restore from backup\". That takes about a minute, and closing RGB GUI doesn't stop \
