@@ -391,7 +391,7 @@ Then reboot, or log out and back in. A reboot is [surest](#install-from-a-releas
 
 ### Files the app writes
 
-Each save of a `.conf` file first copies the old one to `<file>.bak`. If a file is damaged or can't be read, the app uses its `.bak` instead (`key-modes.conf` is different, see below), and the window says so and where the file is. The next save keeps a damaged file as `<file>.bad.<number>`. An empty file is not damaged: it means nothing is saved. A file can be a link, into a dotfiles folder for example: a save then replaces the link's target, and `.bak` stays beside the link. If the target is missing or can't be written, nothing is saved, and the app says why. If `settings.conf` can't be saved, the window says why, and the switch goes back to what the next start will use.
+Each save of a `.conf` file first copies the old one to `<file>.bak`, and doesn't keep comments you added. If a file is damaged or can't be read, the app uses its `.bak` instead (`key-modes.conf` is different, see below), and the window says so and where the file is. The next save keeps a damaged file as `<file>.bad.<number>`. An empty file, or one with only comments, is not damaged: it means nothing is saved. A file can be a link, into a dotfiles folder for example: a save then replaces the link's target, and `.bak` stays beside the link. If the target is missing or can't be written, nothing is saved, and the app says why. If `settings.conf` can't be saved, the window says why, and the switch goes back to what the next start will use.
 
 The app reads `calibration.conf`, `settings.conf` and `sound.conf` only when it starts. Quit it before you edit or restore one of them, or the next change of such a setting in the app replaces that device's section.
 
