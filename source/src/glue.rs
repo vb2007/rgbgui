@@ -1132,6 +1132,14 @@ pub fn connect(ui: &AppWindow) -> Connection {
         let ended = restore_ended(&model, target.as_deref(), &update);
         let done = action_done(target.as_deref(), &update);
         let before = outcomes(&ui);
+        // the device whose change this reply refuses, and the banner it has
+        let refused_by = match &update {
+            Update::Device(d) if refused.as_ref().is_some_and(|c| !c.is_empty()) => {
+                Some(d.id.clone())
+            }
+            _ => None,
+        };
+        let banner = message_shown(&ui);
         let running: Vec<SharedString> = devices.iter().filter(uploading).map(|d| d.id).collect();
         match update {
             Update::Devices(list) => {
@@ -1192,6 +1200,13 @@ pub fn connect(ui: &AppWindow) -> Connection {
             let after = outcomes(&ui)?;
             let done = done.filter(|(device, _)| *device == after.0.as_str());
             new_outcomes(before?, after).or(done.map(|(_, said)| said))
+        });
+        // The banner is silent when it stays the same: the same refusal once more is said here. Not
+        // each of a batch's, whose banner says at the end how many there were.
+        let said = said.or_else(|| {
+            let id = refused_by.filter(|id| !link.batches.contains_key(id))?;
+            let (device, message) = message_shown(&ui).filter(|b| Some(b) == banner.as_ref())?;
+            (device == id.as_str() && !message.is_empty()).then_some(message)
         });
         if let Some(said) = said {
             let backend = ui.global::<Backend>();
@@ -1486,6 +1501,14 @@ fn close_when_drained(ui: &AppWindow, link: &Arc<Mutex<Link>>) {
         ui.window()
             .dispatch_event(slint::platform::WindowEvent::CloseRequested);
     }
+}
+
+/// The device on the page and its banner's message.
+fn message_shown(ui: &AppWindow) -> Option<(SharedString, SharedString)> {
+    let backend = ui.global::<Backend>();
+    let selected = index(backend.get_selected());
+    let d = backend.get_devices().row_data(selected)?;
+    (!backend.get_scenes_page()).then_some((d.id, d.message))
 }
 
 /// The device whose action this reply answers, and what a screen reader hears if the reply shows

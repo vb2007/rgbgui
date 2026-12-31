@@ -5536,6 +5536,18 @@ async fn recording(ui: &AppWindow, connection: &crate::glue::Connection) {
     backend.set_page_y(0.0);
     ui.window().set_size(size);
     assert!(edit().recording);
+    // the same refusal once more leaves the banner as it is, so it's said from here (#1104)
+    let message = || {
+        let all = devices(ui);
+        let keyboard = all.iter().find(|d| d.id == "mock:keyboard").unwrap();
+        keyboard.message.clone()
+    };
+    assert_ne!(heard(), message(), "the banner says the first one");
+    for _ in 0..2 {
+        backend.set_applied("".into());
+        send_wrong(ui, "macros");
+        until("the refusal again, said", || heard() == message()).await;
+    }
     by_label(ui, "About RGB GUI").invoke_accessible_default_action();
     until("About to stop it", || !edit().recording).await;
     assert!(!key(Escape, true) && !key(Escape, false));
