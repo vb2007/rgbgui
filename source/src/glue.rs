@@ -236,6 +236,14 @@ fn present(ui: &AppWindow) -> Result<(), slint::PlatformError> {
     // two redraws: on X11 the resize comes only inside the first
     PLACE.set(was.map(|p| (p, 2)));
     if hidden {
+        // on Wayland hiding makes Slint 1.19.1 forget which layouts a text belongs to, and a text
+        // that changes later keeps its old room (#1050). A new scale has them all measured again.
+        // Not needed once Slint has its commit 984bee0a9 (#15414 there).
+        let scale_factor = window.scale_factor();
+        for scale_factor in [scale_factor * 2.0, scale_factor] {
+            window
+                .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor });
+        }
         window.set_size(size);
         MAXIMIZE.set(maximize);
     }
