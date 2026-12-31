@@ -21,7 +21,8 @@ ExecStart=/usr/lib/rgbgui/rgbgui-fand
 ExecStopPost=/usr/lib/rgbgui/rgbgui-fand --restore
 # The loop pings after every whole cycle (1 s); a hung loop is killed within 5 s. Temperatures
 # are read on a thread per chip, so a read stuck in the kernel (an NVMe SMART fetch can wait
-# 60 s) only makes those values stale. Fan reads and NVML calls still run on the loop (#195).
+# 60 s) only makes those values stale. fans.conf is saved on a thread too: a request waits half a
+# second for it at most (#930). Fan reads, NVML calls and its loading still run on the loop (#195).
 WatchdogSec=5s
 Restart=on-failure
 RuntimeDirectory=rgbgui-fand
