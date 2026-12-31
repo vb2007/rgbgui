@@ -5265,7 +5265,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                     self.host.picture[*i] = Some(*c);
                     // painted back: nothing to apply any more (#1197), if the colours are from
                     // this connection (#1213)
-                    let fresh = self.picture_read && !self.picture_failed;
+                    let fresh = self.link.is_some() && self.picture_read && !self.picture_failed;
                     let stored = self.host.picture_stored.as_ref().filter(|_| fresh);
                     if stored.is_some_and(|s| {
                         edits.iter().zip(s).all(|(e, s)| e.is_none_or(|e| e == *s))
@@ -7301,6 +7301,10 @@ mod tests {
             dev.host.edits.clear();
         }
         (dev.picture_read, dev.picture_failed) = (true, false);
+        let link = dev.link.take();
+        assert!(paint(&mut dev, 5, old), "unplugged");
+        dev.host.edits.clear();
+        dev.link = link;
         assert!(!paint(&mut dev, 5, old));
         assert!(paint(&mut dev, 5, [255, 0, 0]));
         assert!(paint(&mut dev, 6, [255, 0, 0]));
