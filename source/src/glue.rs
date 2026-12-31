@@ -404,10 +404,10 @@ pub fn before_resize(ui: &AppWindow, width: u32, height: u32) -> Option<Place> {
 }
 
 /// Slint 1.19 scrolls to the focused control at every resize, also when a window is shown again
-/// (#1022): to one that was out of sight too, before the lines of the page wrap anew, and only to the
-/// corner of a slider or button. So the page goes back to where it was, also sideways (a tile can be narrower
-/// than the page), and then only as far as a control that was wholly in sight needs to stay so
-/// (#1052).
+/// (#1022): to one that was out of sight too, before the lines of the page wrap anew, and only to
+/// the corner of a slider or button. So the page goes back to where it was, also sideways (a tile
+/// can be narrower than the page), and then only as far as a control that was wholly in sight
+/// needs to stay so (#1052).
 pub fn keep_place(ui: &AppWindow, was: Place) {
     let to = |page: [f32; 2]| {
         ui.global::<Backend>().set_page_x(page[0]);
