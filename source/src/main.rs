@@ -150,11 +150,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     // no live menu while the queued writes drain
     drop(tray);
-    let ended = end(run, connection, guard);
-    // About gives the focus back to a field when it goes; with the window going too, Slint 1.19
-    // panics over the field's size in rem (#470). After the writes, so nothing here can cost one.
-    glue::close_popups(&ui);
-    ended
+    end(run, connection, guard)
 }
 
 /// After the event loop: lets the queued device writes finish, also when the loop ended with

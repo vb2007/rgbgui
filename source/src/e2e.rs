@@ -2759,20 +2759,16 @@ async fn cursor_and_sliders_steps() {
     set(&ui, "mock:motherboard/dled1/count", "300");
     assert_eq!(field().0, "300");
     until("the refusal", || field() == shows(3.0)).await;
-    // the end of the app with a question open over a text field: no panic (#470, see main)
+    // the end of the app with About open over a text field: no panic (#470). About gives the focus
+    // back when it goes with the window. To a field in the page, which goes later, Slint 1.19
+    // panics over the size in rem; so About takes it to its button first (app-window.slint).
     press(&ui, "scenes");
     until("Scenes", || find(&ui, "scenes/save-name").is_some()).await;
-    set(&ui, "scenes/save-name", "saved");
-    press(&ui, "scenes/save");
-    until("saved", || find(&ui, "scenes/saved/0/apply").is_some()).await;
-    let saved = ui.global::<Backend>().get_saved_scenes().row_data(0);
-    set(&ui, "scenes/save-name", &saved.unwrap().name);
-    sleep(PAUSE).await;
     single_click(&ui, "scenes/save-name").await;
-    key(&ui, "\n");
-    until("Replace?", || find(&ui, "scenes/confirm").is_some()).await;
+    let button = by_label(&ui, "About RGB GUI");
+    button.single_click(PointerEventButton::Left).await;
+    until("About", || about(&ui).is_some()).await;
     ui.hide().unwrap();
-    crate::glue::close_popups(&ui);
     let window = ui.as_weak();
     drop(ui);
     assert!(
