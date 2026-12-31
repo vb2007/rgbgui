@@ -102,17 +102,17 @@ mod tests {
             eprintln!("skipped: needs dbus-daemon, and an account for this user");
             return;
         };
+        let app = bus.connect();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || follow(&app, |size| tx.send(size).unwrap()));
+        let next = || rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(next(), 0.0, "no portal: the start needn't wait");
         const PATH: &str = "/org/freedesktop/portal/desktop";
         let desktop = bus.connect();
         desktop.object_server().at(PATH, Portal(1.0)).unwrap();
         desktop
             .request_name("org.freedesktop.portal.Desktop")
             .unwrap();
-        let app = bus.connect();
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || follow(&app, |size| tx.send(size).unwrap()));
-        let next = || rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(next(), 0.0, "the desktop's own");
         for (factor, size) in [(1.5, 24.0), (1.25, 20.0), (1.0, 0.0)] {
             let portal = desktop
                 .object_server()
