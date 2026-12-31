@@ -1405,8 +1405,8 @@ fn macro_callbacks(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<Ma
 }
 
 /// Maximizes a window that a small or scaled screen has no room for (#987). `None` while the
-/// window doesn't have the focus, and with it, on Wayland, its screen and state. Call it once
-/// after that: later the size is the user's.
+/// window doesn't know its screen. Call it once, when it's known whether the window is maximized
+/// already: later the size is the user's.
 fn fit_screen(ui: &AppWindow) -> Option<()> {
     const TITLE_AND_PANEL: f32 = 90.0;
     // not its size now: a tiling compositor makes it as high as the screen
@@ -1416,8 +1416,7 @@ fn fit_screen(ui: &AppWindow) -> Option<()> {
     );
     let scale = ui.window().scale_factor().into();
     ui.window().with_winit_window(|w| {
-        let screen = w.current_monitor().filter(|_| w.has_focus())?.size();
-        let screen = screen.to_logical::<f32>(scale);
+        let screen = w.current_monitor()?.size().to_logical::<f32>(scale);
         if (screen.width < width || screen.height < height) && !w.is_maximized() {
             w.set_maximized(true);
         }
@@ -1441,7 +1440,7 @@ fn record_callbacks(ui: &AppWindow, state: &Arc<Mutex<MacroState>>) {
         }
     });
     let (weak, s) = (ui.as_weak(), state.clone());
-    let mut fitted = false;
+    let (mut fitted, mut focused) = (false, false);
     ui.window().on_winit_window_event(move |_, event| {
         match event {
             WindowEvent::KeyboardInput {
@@ -1465,24 +1464,29 @@ fn record_callbacks(ui: &AppWindow, state: &Arc<Mutex<MacroState>>) {
                 }
             }
             WindowEvent::Focused(true) => {
+                focused = false;
                 if let Some(ui) = weak.upgrade() {
                     ui.window().with_winit_window(|w| w.request_redraw());
                 }
             }
             WindowEvent::RedrawRequested => {
                 if let Some(ui) = weak.upgrade() {
-                    ui.window().with_winit_window(|w| {
-                        // Hyprland says that it's maximized only together with the focus
-                        if w.has_focus() && !w.is_maximized() && w.fullscreen().is_none() {
+                    let known = ui.window().with_winit_window(|w| {
+                        // Hyprland says that it's maximized only just after giving the focus:
+                        // surely known once it has shown a frame drawn with the focus
+                        let known = focused && w.has_focus();
+                        focused = w.has_focus();
+                        if known && !w.is_maximized() && w.fullscreen().is_none() {
                             let size = w.inner_size().to_logical(w.scale_factor());
                             SIZE.set(Some(slint::LogicalSize::new(size.width, size.height)));
                         }
-                        if FRAMES.get() > 0 {
-                            FRAMES.set(FRAMES.get() - 1);
+                        if focused && !known || FRAMES.get() > 0 {
+                            FRAMES.set(FRAMES.get().saturating_sub(1));
                             w.request_redraw();
                         }
+                        known
                     });
-                    if !fitted {
+                    if known == Some(true) && !fitted {
                         fitted = fit_screen(&ui).is_some();
                     }
                 }
