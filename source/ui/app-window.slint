@@ -332,6 +332,7 @@ component DevicePage inherits VerticalLayout {
         }
         changed shown => {
             self.back-to(0px); // the last page may still glide from a touchpad
+            self.content-x = 0;
             Backend.forget-focus();
         }
         changed y => {

@@ -3400,6 +3400,20 @@ async fn page_starts_at_top(ui: &AppWindow, refresh: impl Fn()) {
         };
         until("the page at its top after Scenes", || y(id) == at).await;
     }
+    // nor moved to the left, in a tile that both pages are too wide for (#1054)
+    (ui.window()).set_size(slint::LogicalSize::new(560.0, 440.0));
+    let page_x = || ui.global::<Backend>().get_page_x();
+    for (device, other) in [("mouse", "keyboard"), ("keyboard", "mouse")] {
+        select(ui, &format!("mock:{device}")).await;
+        ui.global::<Backend>().set_page_x(-1000.0);
+        until("the page at its right end", || page_x() > -1000.0).await;
+        assert!(page_x() < -10.0, "the {device}'s page fits: {}", page_x());
+        press(ui, &format!("device:mock:{other}"));
+        until(&format!("the {other}'s page at its left"), || {
+            page_x() == 0.0
+        })
+        .await;
+    }
     select(ui, "mock:mouse").await;
     ui.window().set_size(size);
 }
