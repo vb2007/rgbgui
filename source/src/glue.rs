@@ -831,7 +831,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
         let Some(devices) = model.as_any().downcast_ref::<VecModel<Device>>() else {
             return;
         };
-        if let Some(said) = restored_again(&model, target.as_deref(), &update) {
+        if let Some(said) = restore_ended(&model, target.as_deref(), &update) {
             ui.global::<Backend>().set_applied(said);
         }
         let running: Vec<SharedString> = devices.iter().filter(uploading).map(|d| d.id).collect();
@@ -972,7 +972,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
         s(d, c, Value::Trigger);
         if let Some(ui) = weak.upgrade() {
             let backend = ui.global::<Backend>();
-            backend.set_applied("".into()); // or a second `restored_again` would stay silent
+            backend.set_applied("".into()); // or the same result again would stay silent
             mark_pending(&backend.get_devices(), &l.lock().unwrap());
         }
     });
@@ -1176,10 +1176,11 @@ fn macro_saved(
     (taken && theirs).then(|| format!("{}: saved", before.name).into())
 }
 
-/// What a screen reader hears when a restore ends with the result already on the page: its row
-/// stays as it is, so it isn't spoken by itself. Nothing after a refusal, which may have left the
-/// result of the one before. Call it before the update reaches `shown`.
-fn restored_again(
+/// What a screen reader hears when a restore has ended: its result, also the same one as before,
+/// and also where the row with it is out of sight, below the button at the page's end. Nothing
+/// when it was refused before it began: the banner says why, and the row still has the result of
+/// the one before. Call it before the update reaches `shown`.
+fn restore_ended(
     shown: &ModelRc<Device>,
     target: Option<&str>,
     update: &Update,
@@ -1187,15 +1188,20 @@ fn restored_again(
     let Update::Device(d) = update else {
         return None;
     };
-    if target != Some("factory_restore") || d.status != Status::Ok {
+    let line = |id: &str| {
+        let c = d.controls.iter().find(|c| c.id == id)?;
+        match &c.kind {
+            Kind::Readout(text) => Some((&c.label, text)),
+            _ => None,
+        }
+    };
+    let (label, note) = line("restore_note").filter(|_| target == Some("factory_restore"))?;
+    let old = find(shown, &d.id, "restore_note");
+    if d.status != Status::Ok && old.is_some_and(|old| old.text == note.as_str()) {
         return None;
     }
-    let note = d.controls.iter().find(|c| c.id == "restore_note")?;
-    let Kind::Readout(text) = &note.kind else {
-        return None;
-    };
-    let old = find(shown, &d.id, "restore_note")?;
-    (old.text == text.as_str()).then(|| format!("{}: {text}", note.label).into())
+    let left = line("restore_left").map_or(String::new(), |(l, text)| format!(". {l}: {text}"));
+    Some(format!("{label}: {note}{left}").into())
 }
 
 /// Shows the macro editor's state, writing its step rows into the model already shown, so a
@@ -2462,17 +2468,12 @@ fn name_repeats(controls: &mut [Control]) {
 }
 
 /// Whether a screen reader speaks the changes of the readout `id`: those that say how something
-/// ended or what went wrong. Not the values a refresh changes (temperatures, speeds, batteries).
+/// ended or what went wrong. Not the values a refresh changes (temperatures, speeds, batteries),
+/// nor how a restore ended: `restore_ended` says that.
 fn announced(id: &str) -> bool {
     matches!(
         id,
-        "status"
-            | "macro_note"
-            | "fand:failsafe"
-            | "keys_state"
-            | "reset_unrestored"
-            | "restore_note"
-            | "restore_left"
+        "status" | "macro_note" | "fand:failsafe" | "keys_state" | "reset_unrestored"
     ) || id.ends_with(".state")
 }
 
@@ -2736,8 +2737,8 @@ mod tests {
             (card, "status", true),
             (ak820, "keys_state", true),
             (ak820, "reset_unrestored", true),
-            (ak820, "restore_note", true),
-            (ak820, "restore_left", true),
+            (ak820, "restore_note", false), // see `restore_ended`
+            (ak820, "restore_left", false),
             (ak820, "reset_backup", false),
             (ak820, "screen_state", false), // the upload's own lines are spoken
             (ak820, "keymap_state", false), // counts while the keymap loads
@@ -2797,41 +2798,55 @@ mod tests {
     }
 
     #[test]
-    fn a_restore_with_the_same_result_is_said_again() {
-        let reply = |id: &str, status, note: &str| worker::DeviceState {
+    fn each_restore_that_ends_is_said() {
+        let reply = |id: &str, status, rows: &[(&str, &str, &str)]| worker::DeviceState {
             id: id.into(),
             name: "D".into(),
             kind: model::DeviceKind::Keyboard,
             status,
             unsaved: None,
-            controls: vec![model::Control::new(
-                "restore_note",
-                "Restore",
-                Kind::Readout(note.into()),
-            )],
+            controls: (rows.iter())
+                .map(|&(id, label, text)| {
+                    model::Control::new(id, label, Kind::Readout(text.into()))
+                })
+                .collect(),
             seq: 1,
             version: 0,
         };
-        let same = "Nothing differs from the backup";
-        let shown = super::model([device(reply("d", Status::Ok, same))]);
-        let said = |target, state| restored_again(&shown, target, &Update::Device(state));
+        let ok = || Status::Ok;
+        let same = [("restore_note", "Restore", "Changes restored: 0")];
+        let left = ("restore_left", "Not restored", "macro 4");
+        let shown = super::model([
+            device(reply("d", ok(), &same)),
+            device(reply("new", ok(), &[])),
+        ]);
+        let said = |target, state| {
+            let said = restore_ended(&shown, target, &Update::Device(state));
+            said.map(String::from)
+        };
         let restore = Some("factory_restore");
-        let again = said(restore, reply("d", Status::Ok, same));
+        let line = Some("Restore: Changes restored: 0".to_string());
+        assert_eq!(said(restore, reply("new", ok(), &same)), line, "the first");
         assert_eq!(
-            again.as_deref(),
-            Some("Restore: Nothing differs from the backup")
+            said(restore, reply("d", ok(), &same)),
+            line,
+            "the same again"
         );
-        // a new result is spoken by its row, a refusal by the banner
         assert_eq!(
-            said(restore, reply("d", Status::Ok, "Changes restored: 1")),
-            None
+            said(restore, reply("d", ok(), &[same[0], left])).unwrap(),
+            "Restore: Changes restored: 0. Not restored: macro 4"
         );
-        let refused = Status::Refused("still loading".into());
-        assert_eq!(said(restore, reply("d", refused, same)), None);
-        // another control's reply, one that isn't known, a device that shows no result yet
-        assert_eq!(said(Some("brightness"), reply("d", Status::Ok, same)), None);
-        assert_eq!(said(None, reply("d", Status::Ok, same)), None);
-        assert_eq!(said(restore, reply("other", Status::Ok, same)), None);
+        // refused before it began, with the old result and with none; stopped on the way
+        let error = || Status::Error("no answer".into());
+        assert_eq!(said(restore, reply("d", error(), &same)), None);
+        assert_eq!(said(restore, reply("d", error(), &[])), None);
+        let stopped = [("restore_note", "Restore", "Stopped; changes restored: 3")];
+        assert!(said(restore, reply("d", error(), &stopped)).is_some());
+        let ak820 = include_str!("devices/ajazz_ak820_max.rs");
+        assert!(ak820.contains("\"factory_restore\""), "renamed?");
+        // the reply to another control, or to none that's known
+        assert_eq!(said(Some("effect"), reply("d", ok(), &same)), None);
+        assert_eq!(said(None, reply("d", ok(), &same)), None);
     }
 
     #[test]
