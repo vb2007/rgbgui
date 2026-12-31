@@ -27,15 +27,15 @@ Each name leads to the details: every setting, the limits and what's still plann
 
 Each [release](https://github.com/vb2007/rgbgui/releases) has a prebuilt package for x86_64 Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, Arch and later). It needs fontconfig and the usual desktop libraries (Wayland or X11, xkbcommon, OpenGL), which any desktop already has. In an X11 session it also needs libxkbcommon-x11, which Xfce and MATE desktops don't always have: install `libxkbcommon-x11-0` on Debian, Ubuntu and openSUSE, or `libxkbcommon-x11` on Fedora and Arch. The installer says so if it's missing. The latest release is [v1.2.0](https://github.com/vb2007/rgbgui/releases/tag/v1.2.0). On GitHub, this page follows the `main` branch and can describe things the latest release doesn't have yet; the README of the version you installed is in `/usr/local/share/doc/rgbgui/README.md` (with the Arch package: `/usr/share/doc/rgbgui/README.md`).
 
-To download, check and install it, run the commands below. They need curl (Debian and Ubuntu: `sudo apt install curl`).
+To download, check and install it, run the commands below in a new, empty folder of your own, not in a shared one such as `/tmp`. They need curl (Debian and Ubuntu: `sudo apt install curl`). If one fails, the ones after it don't run.
 
 ```sh
 v=1.2.0
-curl -LO "https://github.com/vb2007/rgbgui/releases/download/v$v/rgbgui-$v-x86_64-linux.tar.gz"
-curl -LO "https://github.com/vb2007/rgbgui/releases/download/v$v/SHA256SUMS"
-sha256sum -c SHA256SUMS
-tar xzf "rgbgui-$v-x86_64-linux.tar.gz"
-cd "rgbgui-$v-x86_64-linux"
+curl -LO "https://github.com/vb2007/rgbgui/releases/download/v$v/rgbgui-$v-x86_64-linux.tar.gz" &&
+curl -LO "https://github.com/vb2007/rgbgui/releases/download/v$v/SHA256SUMS" &&
+sha256sum -c SHA256SUMS &&
+tar xzf "rgbgui-$v-x86_64-linux.tar.gz" &&
+cd "rgbgui-$v-x86_64-linux" &&
 sudo ./install.sh
 ```
 
@@ -63,14 +63,14 @@ To go back to an older version, first run the newer one's `sudo ./uninstall.sh`;
 
 ### Arch Linux package
 
-From v1.4.0 on, releases also have a package for pacman. If you used the install script before, first run its `sudo ./uninstall.sh`: a copy in `/usr/local` would still be the one that starts, and pacman refuses to write over one in `/usr`. That keeps your settings and fan curves, but turns off the fan helper and restoring at login: if you used them, set them up again after installing the package. Download `rgbgui-<version>-1-x86_64.pkg.tar.zst` and `SHA256SUMS-arch` from the [release](https://github.com/vb2007/rgbgui/releases), then run this in the download folder:
+From v1.4.0 on, releases also have a package for pacman. If you used the install script before, first run its `sudo ./uninstall.sh`: a copy in `/usr/local` would still be the one that starts, and pacman refuses to write over one in `/usr`. That keeps your settings and fan curves, but turns off the fan helper and restoring at login: if you used them, set them up again after installing the package. Download `rgbgui-<version>-1-x86_64.pkg.tar.zst` and `SHA256SUMS-arch` from the [release](https://github.com/vb2007/rgbgui/releases) into a new, empty folder of your own, not a shared one such as `/tmp`. Then run this in it:
 
 ```sh
-sha256sum -c SHA256SUMS-arch
-sudo pacman -U ./rgbgui-*-x86_64.pkg.tar.zst
+sha256sum -c SHA256SUMS-arch &&
+sudo pacman -U "./$(cut -c67- SHA256SUMS-arch)"
 ```
 
-pacman doesn't take it straight from a link, because it isn't signed. The package doesn't know your user, so the [fan helper](#fan-helper) also needs `sudo usermod -aG rgbgui <your user name>`, and [restoring settings at login](#restoring-settings-at-login) needs `systemctl --user enable rgbgui-apply.service` (on Xfce, MATE and LXQt, an entry in the desktop's own autostart settings instead). Then log out and back in, or reboot. To update, quit the app and do the same in an empty folder: pacman stops if the old package lies beside the new one. `sudo pacman -R rgbgui` removes the package and keeps your settings and fan curves. It names what else is left.
+pacman doesn't take it straight from a link, because it isn't signed. The package doesn't know your user, so the [fan helper](#fan-helper) also needs `sudo usermod -aG rgbgui <your user name>`, and [restoring settings at login](#restoring-settings-at-login) needs `systemctl --user enable rgbgui-apply.service` (on Xfce, MATE and LXQt, an entry in the desktop's own autostart settings instead). Then log out and back in, or reboot. To update, quit the app and do the same, again in a new folder. `sudo pacman -R rgbgui` removes the package and keeps your settings and fan curves. It names what else is left.
 
 ### Fan helper
 
