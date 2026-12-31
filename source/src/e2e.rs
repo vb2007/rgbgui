@@ -1391,6 +1391,22 @@ async fn recording_and_refusals_steps() {
             .color,
         rgb(0, 0xc8, 0xff)
     );
+    // both buttons tell a screen reader what they did (#997)
+    let modes = control(&ui, "mock:keyboard", "key-mode").keys.row_count();
+    for (button, line) in [
+        (
+            "Select all keys for Key mode",
+            format!("{modes} keys selected"),
+        ),
+        (
+            "Clear the key selection for Key mode",
+            "No keys selected".into(),
+        ),
+    ] {
+        by_label(&ui, button).invoke_accessible_default_action();
+        let heard = || ui.global::<Backend>().get_applied();
+        until(button, || heard() == line.as_str()).await;
+    }
     // nothing to apply to: the button is off, and the line under it says why (#502)
     let apply = || by_label(&ui, "Apply Key mode to selected keys").accessible_enabled();
     let says = |line: &str| ElementHandle::find_by_accessible_label(&ui, line).count();
@@ -1620,6 +1636,17 @@ async fn popups_mouse_and_closing_steps() {
         ui.global::<Backend>().get_applied(),
         "Buttons: applied to 1 button; Save to mouse stores it"
     );
+    // a screen reader hears what the two buttons did, also the same words again (#997)
+    let heard = || ui.global::<Backend>().get_applied();
+    let all = control(&ui, "mock:mouse", "buttons").keys.row_count();
+    by_label(&ui, "Select all buttons for Buttons").invoke_accessible_default_action();
+    let selected = format!("{all} buttons selected");
+    until("all selected, said", || heard() == selected.as_str()).await;
+    for _ in 0..2 {
+        by_label(&ui, "Clear the button selection for Buttons").invoke_accessible_default_action();
+        assert_eq!(heard(), "", "or it stays silent the second time");
+        until("none selected, said", || heard() == "No buttons selected").await;
+    }
     // the key also changes locally at once; check it survives the device's next reply
     roundtrip(&ui, "mock:mouse", "dpi", "800").await;
     assert_eq!(left(), "Right click");

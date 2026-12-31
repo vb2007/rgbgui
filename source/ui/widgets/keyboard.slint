@@ -84,6 +84,12 @@ export component KeyboardEditor inherits VerticalLayout {
         }
     }
 
+    // "Select all" and "Clear selection": the line below them isn't spoken by itself
+    function select(on: bool) {
+        root.select-all(on);
+        Backend.say(root.selected-text);
+    }
+
     pure function snap(v: float) -> float {
         step > 0 ? Math.min(root.max, root.min + round((v - root.min) / root.step) * root.step) : v
     }
@@ -169,7 +175,7 @@ export component KeyboardEditor inherits VerticalLayout {
                 accessible-label: "Select all " + root.noun + "s for " + root.label;
                 enabled: root.enabled;
                 clicked => {
-                    root.select-all(true);
+                    root.select(true);
                 }
             }
 
@@ -178,7 +184,7 @@ export component KeyboardEditor inherits VerticalLayout {
                 accessible-label: "Clear the " + root.noun + " selection for " + root.label;
                 enabled: root.enabled;
                 clicked => {
-                    root.select-all(false);
+                    root.select(false);
                 }
             }
         }
@@ -297,7 +303,7 @@ export component KeyboardEditor inherits VerticalLayout {
                 accessible-label: "Select all " + root.noun + "s for " + root.label;
                 enabled: root.enabled;
                 clicked => {
-                    root.select-all(true);
+                    root.select(true);
                 }
             }
 
@@ -306,7 +312,7 @@ export component KeyboardEditor inherits VerticalLayout {
                 accessible-label: "Clear the " + root.noun + " selection for " + root.label;
                 enabled: root.enabled;
                 clicked => {
-                    root.select-all(false);
+                    root.select(false);
                 }
             }
         }
