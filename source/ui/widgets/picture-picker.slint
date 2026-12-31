@@ -170,7 +170,7 @@ export component PicturePicker inherits VerticalLayout {
         }
     }
 
-    HorizontalLayout {
+    buttons := HorizontalLayout {
         spacing: Theme.gap;
         alignment: start;
 
@@ -203,6 +203,8 @@ export component PicturePicker inherits VerticalLayout {
 
     // Cancel has the focus: an upload replaces what the slot holds, for good.
     confirm := PopupWindow {
+        // over its button, where the second click of a double-click stays in it (#1184)
+        y: buttons.y;
         width: min(DropDowns.room-x, max(26rem, confirm-body.min-width));
         height: confirm-body.preferred-height;
         close-policy: close-on-click-outside;

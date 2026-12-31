@@ -80,6 +80,9 @@ struct Mock {
     unsaved: bool,
 }
 
+/// The mock mouse is unplugged: the window tests set it.
+pub static MOUSE_GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 const ANIMATION_FRAME: std::time::Duration = std::time::Duration::from_secs(1);
 
 const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
@@ -107,6 +110,9 @@ impl Mock {
     }
 
     fn check(&self) -> io::Result<()> {
+        if self.id == "mock:mouse" && MOUSE_GONE.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::Error::from_raw_os_error(libc::ENODEV));
+        }
         if self.denied {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,

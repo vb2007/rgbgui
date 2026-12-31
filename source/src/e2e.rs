@@ -996,7 +996,7 @@ async fn controls_and_macros_steps() {
     .await;
     apply().invoke_accessible_default_action();
     until("the refusal again, said", || {
-        ui.global::<Backend>().get_applied() == message()
+        ui.global::<Backend>().get_applied() == format!("Not changed: {}", message())
     })
     .await;
 
@@ -1113,6 +1113,23 @@ async fn controls_and_macros_steps() {
     assert!(
         find(&ui, "mock:keyboard/macros/keep").is_none(),
         "Keep left it open"
+    );
+    // it opens over Save, so the second click of a double click neither closes nor answers it
+    let save = middle(&element(&ui, "mock:keyboard/macros/save"));
+    for down in [true, false, true, false] {
+        mouse(&ui, save, down);
+    }
+    sleep(Duration::from_millis(50)).await;
+    assert!(
+        find(&ui, "mock:keyboard/macros/keep").is_some(),
+        "a double click on Save closed the question"
+    );
+    assert_eq!(ui.global::<Backend>().get_macro_edit().steps.row_count(), 0);
+    assert!(ui.global::<Backend>().get_macro_edit().dirty, "saved");
+    key(&ui, "\u{1b}");
+    assert!(
+        find(&ui, "mock:keyboard/macros/keep").is_none(),
+        "Escape left it open"
     );
     by_label(&ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
     assert!(!ui.global::<Backend>().get_macro_edit().dirty);
@@ -1754,6 +1771,7 @@ async fn popups_mouse_and_closing_steps() {
     // the key also changes locally at once; check it survives the device's next reply
     roundtrip(&ui, "mock:mouse", "dpi", "800").await;
     assert_eq!(left(), "Right click");
+    gone(&ui, &connection).await;
     // last: the picker popup stays open after a pick
     // set-color: open the swatch's picker and press a preset
     press(&ui, "mock:mouse/color");
@@ -1906,6 +1924,9 @@ async fn uploads_and_large_font_steps() {
         !shown("Upload and replace Picture 1"),
         "Escape left it open"
     );
+    let upload = by_label(&ui, "Upload the picture to Picture 1");
+    double_click_asks(&ui, &upload, "Upload and replace Picture 1").await;
+    assert!(!backend.get_picture().uploading, "a double-click sent it");
     // The slot is kept by the glue: the page rebuilt (another device and back) still shows
     // Picture 3, and that's where the upload goes.
     backend.invoke_picture_choose("mock:keyboard".into(), "screen".into(), 2);
@@ -2979,6 +3000,7 @@ async fn cursor_and_sliders_steps() {
     assert_eq!(field().0, "300");
     until("the refusal", || field() == shows(3.0)).await;
     second_click_does_nothing(&ui).await;
+    double_click_on_a_colour(&ui).await;
     open_list_waits(&ui).await;
     // the end of the app with About open over a text field: no panic (#470). About gives the focus
     // back when it goes with the window. To a field in the page, which goes later, Slint 1.19
@@ -5990,6 +6012,56 @@ async fn wheel_over(ui: &AppWindow, id: &str) {
     assert_eq!(combo().accessible_enabled(), Some(true), "enabled: {id}");
 }
 
+/// #1184: the second click of a double-click on `button`, which is in view, leaves its question
+/// open. Escape closes it.
+async fn double_click_asks(ui: &AppWindow, button: &ElementHandle, question: &str) {
+    let asks = || ElementHandle::find_by_accessible_label(ui, question).count() > 0;
+    sleep(PAUSE).await;
+    let at = middle(button);
+    for click in ["first", "second"] {
+        mouse(ui, at, true);
+        mouse(ui, at, false);
+        assert!(asks(), "{question}: not open after the {click} click");
+    }
+    key(ui, "\u{1b}");
+    assert!(!asks(), "{question}: Escape left it open");
+}
+
+/// #1184: a double-click on a colour picks none, also where its picker opens over it, as a low
+/// window has room neither below nor above it.
+async fn double_click_on_a_colour(ui: &AppWindow) {
+    const SWATCH: &str = "mock:mouse/color";
+    // where the picker, pushed up into the window, has its colours over the button's middle
+    const PLACE: f32 = 235.0;
+    select(ui, "mock:mouse").await;
+    let backend = ui.global::<Backend>();
+    let tall = ui.window().size();
+    (ui.window()).set_size(slint::LogicalSize::new(1400.0, 440.0));
+    sleep(PAUSE).await;
+    let up = middle(&element(ui, SWATCH)).y - PLACE;
+    backend.set_page_y(backend.get_page_y() - up);
+    sleep(PAUSE).await;
+    let at = middle(&element(ui, SWATCH));
+    assert!((at.y - PLACE).abs() < 2.0, "the colour is at {at:?}");
+    let before = value(ui, SWATCH);
+    let open = || ElementHandle::find_by_accessible_label(ui, "Preset red").count() > 0;
+    for _ in 0..2 {
+        mouse(ui, at, true);
+        mouse(ui, at, false);
+        assert!(open(), "the picker isn't open");
+    }
+    assert_eq!(value(ui, SWATCH), before, "the second click picked it");
+    // after the pause the picker takes the mouse
+    sleep(PAUSE).await;
+    mouse(ui, at, true);
+    mouse(ui, at, false);
+    assert_ne!(value(ui, SWATCH), before, "still deaf, or not over it");
+    crate::glue::close_popups(ui);
+    ui.window().set_size(tall);
+    sleep(PAUSE).await;
+    select(ui, "mock:keyboard").await;
+}
+
 /// #1118: the second click of a double click on a list's entry, or on a question's button, comes
 /// when that is gone. It mustn't press what lay underneath; a click elsewhere works at once.
 async fn second_click_does_nothing(ui: &AppWindow) {
@@ -6300,7 +6372,8 @@ async fn recording(ui: &AppWindow, connection: &crate::glue::Connection) {
     for _ in 0..2 {
         backend.set_applied("".into());
         send_wrong(ui, "macros");
-        until("the refusal again, said", || heard() == message()).await;
+        let whole = || heard() == format!("Not changed: {}", message());
+        until("the refusal again, said", whole).await;
     }
     by_label(ui, "About RGB GUI").invoke_accessible_default_action();
     until("About to stop it", || !edit().recording).await;
@@ -6331,6 +6404,40 @@ fn keyboard_refused(ui: &AppWindow) -> bool {
     let all = devices(ui);
     let keyboard = all.iter().find(|d| d.id == "mock:keyboard").unwrap();
     keyboard.state == crate::DeviceState::Refused
+}
+
+/// What a screen reader hears of a mouse that is unplugged, besides its banner (#1183).
+async fn gone(ui: &AppWindow, connection: &crate::glue::Connection) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let unplugged = &rgbgui::devices::mock::MOUSE_GONE;
+    let refresh = || connection.sender()(rgbgui::worker::Command::Refresh);
+    let mouse = || devices(ui).into_iter().find(|d| d.id == "mock:mouse");
+    let backend = ui.global::<Backend>();
+    unplugged.store(true, Relaxed);
+    refresh();
+    until("unplugged", || {
+        mouse().unwrap().state == crate::DeviceState::Disconnected
+    })
+    .await;
+    // the banner stays the same, so it's said from here: all of it, also at the first change
+    for _ in 0..2 {
+        backend.set_applied("".into());
+        backend.invoke_set_value("mock:mouse".into(), "dpi".into(), 900.0);
+        let whole = format!("Disconnected: {}", mouse().unwrap().message);
+        until("still unplugged, said", || {
+            backend.get_applied() == whole.as_str()
+        })
+        .await;
+    }
+    // back again: said once
+    unplugged.store(false, Relaxed);
+    refresh();
+    let heard = || backend.get_applied();
+    until("back, said", || heard() == "Mock Mouse: ready again").await;
+    backend.set_applied("".into());
+    refresh();
+    barrier(ui).await;
+    assert_eq!(heard(), "");
 }
 
 /// A value of another kind for this control of the mock keyboard, which refuses it.
@@ -6765,8 +6872,9 @@ async fn animation(ui: &AppWindow) {
         !backend.get_animation().starting && !now().on,
         "sent unasked"
     );
-    ask();
     let (button, question) = ("Upload the animation", "Upload and replace the animation");
+    double_click_asks(ui, &by_label(ui, button), question).await;
+    ask();
     left_in_the_wait(ui, button, question, "\u{1b}").await;
     key(ui, "\n");
     let asked = ElementHandle::find_by_accessible_label(ui, question).count();

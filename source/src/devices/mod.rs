@@ -21,8 +21,9 @@
 use crate::model::Device;
 use crate::transport::hidraw::HidrawNode;
 use std::ffi::OsString;
-use std::fs::{File, TryLockError};
+use std::fs::{File, Permissions, TryLockError};
 use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 pub mod ajazz_ak820_max;
@@ -146,6 +147,9 @@ pub fn write_backup<N: AsRef<Path>, B: AsRef<[u8]>>(
         ));
     }
     std::fs::create_dir_all(dir)?;
+    // A macro can hold typed secrets; this closes the backups of older versions too. An error is
+    // ignored: some file systems know no rights, and no save would work there.
+    let _ = std::fs::set_permissions(backup_root(), Permissions::from_mode(0o700));
     for (name, bytes) in files {
         let path = dir.join(name);
         let mut file = File::create(&path)?;
@@ -285,6 +289,20 @@ mod tests {
         assert!(write_backup(&dir, [("e.bin", [5])]).is_err());
         assert!(dir.join("e.bin").symlink_metadata().is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_backup_closes_the_folder_to_other_accounts() {
+        let root = backup_root();
+        // it changes that folder's rights: never the user's
+        assert!(root.starts_with(std::env::temp_dir()), "{}", root.display());
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, Permissions::from_mode(0o755)).unwrap();
+        let dir = root.join(format!("closed-{}", std::process::id()));
+        write_backup(&dir, [("a.bin", [1])]).unwrap();
+        let mode = std::fs::metadata(&root).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{mode:o}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn panics() -> io::Result<Vec<Box<dyn Device>>> {

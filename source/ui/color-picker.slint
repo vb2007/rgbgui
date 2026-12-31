@@ -1,5 +1,6 @@
 import { Theme } from "theme.slint";
 import { Backend } from "model.slint";
+import { PressGuard } from "confirm-popup.slint";
 import { FocusRing } from "focus-ring.slint";
 import { DropDowns } from "widgets/fit-combobox.slint";
 
@@ -350,9 +351,12 @@ export component ColorSwatch inherits Rectangle {
     }
 
     popup := PopupWindow {
+        property <length> room: panel.height + 4px;
+        property <bool> below: DropDowns.window-height <= 0 || root.absolute-position.y + root.height + room <= DropDowns.window-height;
+        property <bool> above: root.absolute-position.y >= room;
         x: 0;
         // above the swatch where there's no room below, so that it stays in view
-        y: DropDowns.window-height > 0 && root.absolute-position.y + root.height + 4px + panel.height > DropDowns.window-height && root.absolute-position.y >= panel.height + 4px ? -panel.height - 4px : root.height + 4px;
+        y: below || !above ? root.height + 4px : -room;
         // A popup takes its parent's size by default; size it to the panel, or presses on
         // the panel land outside the popup and close it.
         width: panel.width;
@@ -375,5 +379,8 @@ export component ColorSwatch inherits Rectangle {
                 fs.focus();
             }
         }
+
+        // over the swatch, where neither side has room: a double-click would pick a colour (#1184)
+        if !below && !above: PressGuard { }
     }
 }

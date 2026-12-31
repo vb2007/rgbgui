@@ -324,7 +324,7 @@ init => {
             horizontal-stretch: 1;
             min-width: 0;
 
-            FocusRing {
+            command-ring := FocusRing {
                 visible: commands.has-focus;
                 x: -6px;
                 y: -4px;
@@ -350,6 +350,13 @@ init => {
                     selection-foreground-color: Palette.selection-foreground;
                     wrap: word-wrap;
                     min-width: 0;
+                    // only by Tab: a click to select text must not move the page
+                    key-released(e) => {
+                        if Backend.tabbed(e) {
+                            command-ring.ensure-visible(ScrollBehavior.instant);
+                        }
+                        reject
+                    }
                 }
             }
         }
