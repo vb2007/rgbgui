@@ -3125,6 +3125,45 @@ async fn popups_keep_the_page(ui: &AppWindow) {
         "{top} isn't in the pane"
     );
     resize(1100.0, 700.0);
+    // narrower than the page (#1082): the start of a field that's too wide stays where it is, and
+    // what's cut off at a side still stays in sight from top to bottom
+    let clear = || by_label(ui, "Clear the key selection for Layer 1");
+    let window = i_slint_core::window::WindowInner::from_pub(ui.window());
+    let has_focus = |e: ElementHandle| {
+        let item = window.focus_item.borrow().upgrade().unwrap();
+        let (at, e) = (
+            item.map_to_window(item.geometry().origin),
+            e.absolute_position(),
+        );
+        (e.x..e.x + 20.0).contains(&at.x) && (e.y..e.y + 20.0).contains(&at.y)
+    };
+    for (what, control) in [("field", &field as &dyn Fn() -> _), ("button", &clear)] {
+        resize(1100.0, 6000.0);
+        ui.global::<Backend>().set_page_y(0.0);
+        field().single_click(PointerEventButton::Left).await;
+        for _ in 0..9 {
+            if !has_focus(control()) {
+                key(ui, "\t"); // a click doesn't give a button the focus
+            }
+        }
+        assert!(has_focus(control()), "the {what} hasn't the focus");
+        let y = control().absolute_position().y;
+        ui.global::<Backend>().set_page_y(500.0 - y);
+        resize(1100.0, 700.0);
+        resize(646.0, 700.0);
+        let x = ui.global::<Backend>().get_page_x();
+        assert_eq!(x < 0.0, what == "button", "{what}: the page is at {x}");
+        // as after Tab, which doesn't scroll sideways
+        ui.global::<Backend>().set_page_x(0.0);
+        let right = control().absolute_position().x + control().size().width;
+        assert!(right > 646.0 - 24.0, "the {what} isn't cut off: {right}");
+        let low = control().absolute_position().y + control().size().height - 10.0;
+        resize(646.0, low);
+        let end = control().absolute_position().y + control().size().height;
+        assert!(end <= low - 23.0, "the {what} ends at {end} of {low}");
+        assert_eq!(ui.global::<Backend>().get_page_x(), 0.0, "{what}: sideways");
+    }
+    resize(1100.0, 700.0);
     ui.global::<Backend>().set_page_y(0.0);
     ui.window().set_size(size);
 }
