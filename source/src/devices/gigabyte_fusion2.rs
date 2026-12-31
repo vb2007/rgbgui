@@ -893,7 +893,8 @@ fn read_info(dev: &dyn FeatureIo) -> io::Result<Info> {
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "the controller gave two different answers",
+            "the motherboard gave two different answers: close other lighting programs. If you just \
+             changed something, check it and try again",
         ));
     }
     Ok(second)
