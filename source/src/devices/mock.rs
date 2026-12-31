@@ -232,6 +232,10 @@ impl Device for Mock {
             ("mock:keyboard", _, Value::LedColor(..)) => true,
             _ => self.unsaved,
         };
+        let status = if self.unsaved { UNSAVED } else { SAVED };
+        for c in self.state.iter_mut().filter(|c| c.id == "status") {
+            c.kind = Kind::Readout(status.into());
+        }
         // Count presses in a readout, so tests can see that no press was lost.
         if *value == Value::Trigger {
             // as slow as a real save to flash, so later commands queue up behind it
@@ -500,6 +504,10 @@ fn keyboard() -> Vec<Control> {
     ]
 }
 
+/// The mouse's Status line, as on the G502.
+const SAVED: &str = "Saved";
+const UNSAVED: &str = "Unsaved changes";
+
 fn mouse() -> Vec<Control> {
     let names = ["Left", "Right", "Middle", "Back", "Forward", "DPI shift"];
     let actions = [
@@ -546,6 +554,7 @@ fn mouse() -> Vec<Control> {
         )
         .group("Buttons"),
         Control::new("battery", "Battery", Kind::Readout("85 %".into())).group("Info"),
+        Control::new("status", "Status", Kind::Readout(SAVED.into())).group("Info"),
         // last, so the e2e focus walks above it keep their Tab order
         Control::new("save", "Save to mouse", Kind::Action),
     ]

@@ -357,7 +357,6 @@ init => {
             // its value or text, which would be only "85 %".
             accessible-label: control.spoken + ": " + control.text;
             accessible-description: control.help;
-            accessible-live-region: control.announced ? polite : off;
             text: control.text;
             vertical-alignment: center;
             color: Theme.text;
@@ -539,7 +538,7 @@ init => {
         rows: control.rows;
         value-mode: control.kind == ControlKind.per-key-value;
         action-mode: control.kind == ControlKind.key-map;
-        unavailable: control.kind == ControlKind.key-map && control.disabled ? control.unavailable : "";
+        unavailable: control.kind != ControlKind.per-key && control.disabled ? control.unavailable : "";
         noun: control.of-buttons ? "button" : "key";
         max-keys: control.kind == ControlKind.key-map ? control.max : 0;
         apply-action(named, chord) => {

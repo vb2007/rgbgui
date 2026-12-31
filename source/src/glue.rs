@@ -953,6 +953,15 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
         let checked = rgbgui::scene::can_save(&st.lock().unwrap().saved, &name);
         checked.err().unwrap_or_default().into()
     });
+    backend.on_scene_name_spoken(|name, error| {
+        if name.is_empty() {
+            return rgbgui::scene::NAME_SHAPE.into();
+        }
+        // without the name, or each letter typed would have the whole rule read again (#1091)
+        error
+            .replacen(&format!("{:?} isn't", name.as_str()), "This isn't", 1)
+            .into()
+    });
     let st = state.clone();
     backend.on_scene_saved_index(move |name| {
         let state = st.lock().unwrap();
@@ -982,6 +991,7 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
                 st.lock().unwrap().saved = list;
                 b.set_scene_save_error(SharedString::new());
                 r();
+                b.invoke_say(format!("{name}: saved").into());
             }
             Err(e) => b.set_scene_save_error(e.into()),
         }
@@ -996,9 +1006,10 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
         match rgbgui::scene::store_saved(&page, name, None) {
             Ok(list) => {
                 st.lock().unwrap().saved = list;
-                ui.global::<Backend>()
-                    .set_scene_save_error(SharedString::new());
+                let b = ui.global::<Backend>();
+                b.set_scene_save_error(SharedString::new());
                 r();
+                b.invoke_say(format!("{name}: deleted").into());
             }
             Err(e) => ui
                 .global::<Backend>()
@@ -1055,9 +1066,6 @@ pub fn connect(ui: &AppWindow) -> Connection {
             macro_saved(&before, &macros.view(), &update)
         };
         let Some(ui) = weak.upgrade() else { return };
-        if let Some(said) = saved {
-            ui.global::<Backend>().set_applied(said);
-        }
         // also one from the tray or `--scene`, which the page didn't send itself (#844, #915)
         if let Some((_, scene)) = under_way {
             ui.global::<Backend>().set_scene_summary(sent(&scene));
@@ -1073,9 +1081,8 @@ pub fn connect(ui: &AppWindow) -> Connection {
         let Some(devices) = model.as_any().downcast_ref::<VecModel<Device>>() else {
             return;
         };
-        if let Some(said) = restore_ended(&model, target.as_deref(), &update) {
-            ui.global::<Backend>().set_applied(said);
-        }
+        let ended = restore_ended(&model, target.as_deref(), &update);
+        let before = outcomes(&ui);
         let running: Vec<SharedString> = devices.iter().filter(uploading).map(|d| d.id).collect();
         match update {
             Update::Devices(list) => {
@@ -1129,9 +1136,16 @@ pub fn connect(ui: &AppWindow) -> Connection {
         let mut link = l.lock().unwrap();
         mark_pending(&model, &link);
         hold_batch_errors(devices, &link);
-        if !link.applied.is_empty() {
-            let said = std::mem::take(&mut link.applied);
-            ui.global::<Backend>().set_applied(said.into());
+        let batch = Some(std::mem::take(&mut link.applied)).filter(|s| !s.is_empty());
+        // one sentence for each reply: what the user did last says more than the lines it changed
+        let said = batch.map(SharedString::from).or(ended).or(saved);
+        if let Some(said) = said.or_else(|| new_outcomes(before?, outcomes(&ui)?)) {
+            let backend = ui.global::<Backend>();
+            if backend.get_applied() == said {
+                backend.invoke_say(said); // or the same words again would stay silent
+            } else {
+                backend.set_applied(said);
+            }
         }
         // an open quit question: an upload that ends meanwhile can't be cut short any more
         let backend = ui.global::<Backend>();
@@ -1456,6 +1470,36 @@ fn restore_ended(
     }
     let left = line("restore_left").map_or(String::new(), |(l, text)| format!(". {l}: {text}"));
     Some(format!("{label}: {note}{left}").into())
+}
+
+/// The device on the page and its lines that a screen reader hears when they change (see
+/// `announced`). `None` before the device's first values, and while it's gone: the lines that
+/// come with a page or a reconnect are no news.
+fn outcomes(ui: &AppWindow) -> Option<(SharedString, Vec<String>)> {
+    let backend = ui.global::<Backend>();
+    if backend.get_scenes_page() {
+        return None;
+    }
+    let d = backend
+        .get_devices()
+        .row_data(index(backend.get_selected()))?;
+    if d.reading || d.state == DeviceState::Disconnected || d.controls.row_count() == 0 {
+        return None;
+    }
+    let lines = d.controls.iter().filter(|c| announced(&c.id));
+    let lines = lines.map(|c| format!("{}: {}", c.spoken, c.text)).collect();
+    Some((d.id, lines))
+}
+
+/// What to say once an update is on the page: its new or changed `outcomes`. They are spoken
+/// from here because Slint is silent about a line that is scrolled out of sight (#1091).
+fn new_outcomes(
+    before: (SharedString, Vec<String>),
+    after: (SharedString, Vec<String>),
+) -> Option<SharedString> {
+    let (device, mut lines) = after;
+    lines.retain(|l| !before.1.contains(l));
+    (device == before.0 && !lines.is_empty()).then(|| lines.join(". ").into())
 }
 
 /// Shows the macro editor's state, writing its step rows into the model already shown, so a
@@ -2805,12 +2849,17 @@ fn mark_empty_macros(controls: &mut [model::Control]) {
 }
 
 /// Puts why a group's controls are off on the first one that is, each reason once: the page shows
-/// it above that row, so it never moves a switch before it that turns them on (#782). A key map and a key grid say it under their own keys, where there's always a
-/// line: a note that comes and goes while the layers load would move the page (#469).
+/// it above that row, so it never moves a switch before it that turns them on (#782). A key map
+/// and a key grid say it under their own keys, where there's always a line: a note that comes and
+/// goes while the layers load would move the page (#469). For values per key only a screen reader
+/// hears it, at each key.
 fn note_unavailable(controls: &mut [Control]) {
     for group in controls.chunk_by_mut(|a, b| a.group == b.group) {
         let mut notes: Vec<String> = Vec::new();
-        let own_line = |c: &Control| matches!(c.kind, ControlKind::KeyMap | ControlKind::KeyGrid);
+        let own_line = |c: &Control| {
+            use ControlKind::{KeyGrid, KeyMap, PerKeyValue};
+            matches!(c.kind, KeyMap | KeyGrid | PerKeyValue)
+        };
         let noted = |c: &&Control| !c.unavailable.is_empty() && !own_line(c);
         for c in group.iter().filter(noted) {
             let note = format!("Unavailable: {}", c.unavailable);
@@ -2898,7 +2947,6 @@ fn control(c: model::Control) -> Control {
         }
         Kind::Readout(text) => {
             out.kind = ControlKind::Readout;
-            out.announced = announced(&out.id);
             out.copyable = text.contains("sudo ");
             out.text = text.into();
         }
@@ -3131,8 +3179,7 @@ mod tests {
                 format!("readout(\"{id}\","),
             ];
             assert!(made.iter().any(|m| code.contains(m)), "{id}: renamed?");
-            let c = control(model::Control::new(id, "A", Kind::Readout("b".into())));
-            assert_eq!(c.announced, spoken, "{id}");
+            assert_eq!(announced(id), spoken, "{id}");
         }
     }
 
