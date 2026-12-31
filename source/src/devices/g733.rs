@@ -758,11 +758,27 @@ impl<T: Read + Write> G733<T> {
 
 impl<T: Read + Write> Session<T> {
     /// What doesn't change while the node stays open: firmware, EQ bands, effect table.
-    /// Read on first use, since a headset that is off answers these with an error.
+    /// Read on first use, since a headset that is off answers these with an error. A first
+    /// reading without the known lights, or one unlike the last, is repeated before anything
+    /// uses it (#1144).
     fn info(&mut self) -> hidpp::Result<Info> {
-        if let Some(info) = self.info.as_ref().filter(|_| self.sure) {
+        let mut last = self.info.clone();
+        if let Some(info) = last.as_ref().filter(|_| self.sure) {
             return Ok(info.clone());
         }
+        for _ in 0..4 {
+            let info = self.read_info()?;
+            self.sure = last.as_ref() == Some(&info);
+            if self.sure || last.is_none() && info.lighting {
+                self.info = Some(info.clone());
+                return Ok(info);
+            }
+            last = Some(info);
+        }
+        Err(hidpp::Error::Timeout)
+    }
+
+    fn read_info(&mut self) -> hidpp::Result<Info> {
         let hidpp = &mut self.hidpp;
         let fw = hidpp.call(feature::DEVICE_FW_VERSION, func::FW_GET_INFO, &[0])?;
         let firmware = format!(
@@ -788,16 +804,13 @@ impl<T: Read + Write> Session<T> {
             eq_bands.extend(got);
         }
         let table = Self::known_effect_table(hidpp)?;
-        let info = Info {
+        Ok(Info {
             firmware,
             eq_bands,
             eq_range: max,
             lighting: table.is_some(),
             read_effect: table.unwrap_or(false),
-        };
-        self.sure = self.info.as_ref() == Some(&info);
-        self.info = Some(info.clone());
-        Ok(info)
+        })
     }
 
     /// `Some(read_effect)` when both zones carry exactly the effect table the encoders assume,
@@ -1371,8 +1384,8 @@ mod driver_tests {
         ignore_effect_writes: bool,
         /// Requests after this many are never answered, so the HID++ core times out.
         mute_after: Option<usize>,
-        /// The next answer to this feature's function is another program's.
-        foreign: Option<(u16, u8, Vec<u8>)>,
+        /// The next answers to these features' functions are another program's, in this order.
+        foreign: VecDeque<(u16, u8, Vec<u8>)>,
         /// Every request received: (feature index, function, params).
         log: Vec<(u8, u8, Vec<u8>)>,
     }
@@ -1386,8 +1399,8 @@ mod driver_tests {
         fn answer(&mut self, idx: u8, func: u8, p: &[u8]) -> Result<Vec<u8>, u8> {
             self.log.push((idx, func, p.to_vec()));
             let feature = TABLE[idx as usize];
-            if let Some((.., p)) = self.foreign.take_if(|f| (f.0, f.1) == (feature, func)) {
-                return Ok(p);
+            if matches!(self.foreign.front(), Some(f) if (f.0, f.1) == (feature, func)) {
+                return Ok(self.foreign.pop_front().unwrap().2);
             }
             Ok(match (feature, func) {
                 (0x0000, 0) => {
@@ -1579,23 +1592,32 @@ mod driver_tests {
         }
     }
 
-    /// Another program's answer in the first reading doesn't stay on the page (#1092).
+    /// Another program's answer in the first reading doesn't stay on the page (#1092), one that
+    /// hides the lights never gets there, and none in the second takes a right page away (#1144).
     #[test]
     fn the_first_reading_is_confirmed() {
         // as text, since an unknown value (NaN) isn't equal to itself
         let page = |d: &mut G733<_>| format!("{:?}", d.controls().unwrap());
         let (mut d, _) = g733(baseline());
         let right = page(&mut d);
-        for (feature, function, answer) in [
-            (0x8070, 0, vec![1]),                         // one zone: no lights
-            (0x8070, 2, vec![1, 0, 0, 0]),                // the other zone's effect: no lights
-            (0x8310, 0, vec![5, 3]),                      // half the bands, a smaller range
-            (0x0003, 1, vec![0, b'B', b'L', b' ', 1, 2]), // another firmware
+        for (feature, function, answer, at_once) in [
+            (0x8070, 0, vec![1], true),                          // one zone: no lights
+            (0x8070, 2, vec![1, 0, 0, 0], true), // the other zone's effect: no lights
+            (0x8310, 0, vec![5, 3], false),      // half the bands, a smaller range
+            (0x0003, 1, vec![0, b'B', b'L', b' ', 1, 2], false), // another firmware
         ] {
+            let foreign = VecDeque::from([(feature, function, answer)]);
             let (mut d, sim) = g733(baseline());
-            sim.lock().unwrap().foreign = Some((feature, function, answer));
-            assert!(page(&mut d) != right, "{feature:04X}: not taken");
+            sim.lock().unwrap().foreign = foreign.clone();
+            assert_eq!(page(&mut d) == right, at_once, "{feature:04X}");
+            assert!(sim.lock().unwrap().foreign.is_empty(), "not taken");
             assert!(page(&mut d) == right, "{feature:04X} stays");
+
+            let (mut d, sim) = g733(baseline());
+            page(&mut d);
+            sim.lock().unwrap().foreign = foreign;
+            assert!(page(&mut d) == right, "{feature:04X} in the second");
+            assert!(sim.lock().unwrap().foreign.is_empty(), "not taken");
         }
         // two readings that agree are enough
         let (mut d, sim) = g733(baseline());
@@ -1610,6 +1632,44 @@ mod driver_tests {
             "{first} {second} {third}"
         );
         assert_eq!(third, fourth);
+    }
+
+    #[test]
+    fn readings_that_never_agree_fail_and_keep_the_restore_due() {
+        let firmware = |n| (0x0003, 1, vec![0, b'B', b'L', b' ', 1, n]);
+        let (mut d, sim) = g733(baseline());
+        sim.lock().unwrap().foreign =
+            [(0x8070, 0, vec![1]), firmware(1), firmware(2), firmware(3)].into();
+        assert_eq!(d.controls().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(d.take_reconnected(), None);
+        d.controls().unwrap();
+        assert_eq!(d.take_reconnected(), Some(Reconnect::PoweredOn));
+        // with the headset known to be on: no power-on, and the lights are still known
+        d.set("primary.effect", &Value::Index(1)).unwrap();
+        sim.lock().unwrap().foreign = [1, 2, 3, 4].map(firmware).into();
+        assert!(d.controls().is_err());
+        assert_eq!(effect(&d.controls().unwrap(), "primary"), Some(1));
+        assert_eq!(d.take_reconnected(), None);
+    }
+
+    /// #1144
+    #[test]
+    fn a_wrong_answer_in_the_first_reading_doesnt_use_up_the_restore() {
+        let _config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = [
+            (crate::restore::TOGGLE, "on"),
+            ("logo.effect", "choice:Static"),
+            ("primary.effect", "choice:Off"),
+        ];
+        let saved = saved.map(|(k, v)| (k.to_string(), v.to_string())).into();
+        crate::config::save_in(crate::config::SETTINGS, ID, &saved).unwrap();
+        let sim = g733(baseline()).1;
+        sim.lock().unwrap().foreign = [(0x8070, 2, vec![1, 0, 0, 0])].into();
+        app_run(&sim, vec![]);
+        crate::config::save_in(crate::config::SETTINGS, ID, &Default::default()).unwrap();
+        let s = sim.lock().unwrap();
+        assert!(s.foreign.is_empty(), "not taken");
+        assert_eq!(s.effects, [1, 0]);
     }
 
     #[test]
