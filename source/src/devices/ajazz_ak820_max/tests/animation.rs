@@ -1,6 +1,8 @@
 //! The screen animation (#319), against the simulated keyboard.
 
-use super::super::animation::{self, BUSY, FRAME_PAGES, ID, INCOMPLETE, MAX_FRAMES, encode};
+use super::super::animation::{
+    self, BUSY, FRAME_PAGES, ID, INCOMPLETE, MAX_FRAMES, STILL_INCOMPLETE, encode,
+};
 use super::*;
 use crate::model::Fit;
 
@@ -201,12 +203,12 @@ fn an_incomplete_animation_stays_named() {
     // refused, then ended before the announce, twice
     let e = dev.set(ID, &value).unwrap_err();
     assert_eq!(e.to_string(), TOO_SOON);
-    for _ in 0..2 {
-        assert_eq!(dev.animation_note.matches(INCOMPLETE).count(), 1);
+    for left in [INCOMPLETE, STILL_INCOMPLETE] {
+        assert_eq!(dev.animation_note.matches(left).count(), 1);
         dev.clock.sleep(UPLOAD_INTERVAL);
         dev.set(ID, &value).unwrap();
         dev.set(ID, &Value::Trigger).unwrap();
-        let note = format!("Upload stopped. No picture data was sent. {INCOMPLETE}");
+        let note = format!("Upload stopped. No picture data was sent. {STILL_INCOMPLETE}");
         assert_eq!(shown(&mut dev), (None, note));
     }
     let link = &mut dev.link.as_mut().unwrap().0;

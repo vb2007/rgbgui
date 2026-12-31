@@ -2209,13 +2209,13 @@ impl<T: Read + Write> Session<T> {
                          written; pick again",
                     ));
                 }
-                let written = self.write_or_restore(0, &dir, &whole, "Enabling the profile");
+                let written = self.write_or_restore(0, &dir, &whole, "Turning the profile on");
                 if let Err(e) = written {
                     let _ = self.reload(); // shows what the mouse holds now
                     return Err(match self.read_only {
                         // first, as in `save`
                         None => io::Error::other(format!(
-                            "The list of profiles on the mouse is whole: pick the profile again.\n{e}"
+                            "Nothing on the mouse was damaged: pick the profile again.\n{e}"
                         )),
                         Some(_) => e, // the Status says what to do
                     });
@@ -6665,7 +6665,10 @@ mod tests {
         m.mouse.0.borrow_mut().cut_writes = true;
         let e = m.press("profile", Value::Index(1)).unwrap_err().to_string();
         assert!(e.contains("A backup is in"), "{e}");
-        assert!(!e.contains("is whole"), "the list wasn't seen: {e}");
+        assert!(
+            !e.contains("Nothing on the mouse was damaged"),
+            "the list wasn't seen: {e}"
+        );
         m.mouse.0.borrow_mut().cut_writes = false;
         m.drop_out(|f| after(f, new));
         m
@@ -6795,8 +6798,8 @@ mod tests {
         m.page();
         let before = list(&m);
         // the next step first while the list is whole: both writes refused, or written back
-        let next = "The list of profiles on the mouse is whole: pick the profile again.\nEnabling \
-                    the profile failed: ";
+        let next = "Nothing on the mouse was damaged: pick the profile again.\nTurning the profile on \
+                    failed: ";
         for refused in [true, false] {
             let mut f = m.mouse.0.borrow_mut();
             (f.fail_writes, f.corrupt_next_write) = (refused, !refused);
@@ -6827,7 +6830,7 @@ mod tests {
             let e = m.press("profile", Value::Index(1)).unwrap_err().to_string();
             assert!(m.mouse.0.borrow().trigger.is_none(), "never fired");
             assert_eq!(e.starts_with(next), !broken, "{e}");
-            assert!(e.contains("Enabling the profile failed: "), "{e}");
+            assert!(e.contains("Turning the profile on failed: "), "{e}");
             let f = m.mouse.0.borrow();
             reads = f.log[from..].iter().filter(starts).count();
         }
