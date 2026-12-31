@@ -508,6 +508,7 @@ init => {
                                     accessible-id: root.aid + "/cancel";
                                     accessible-description: action.text + "? " + control.confirm;
                                     clicked => {
+                                        DropDowns.clicked = true;
                                         ask.close();
                                         action.focus();
                                     }
@@ -520,6 +521,7 @@ init => {
                                     enabled: root.enabled;
                                     clicked => {
                                         Backend.trigger(device, control.id);
+                                        DropDowns.clicked = true;
                                         ask.close();
                                         action.focus();
                                     }

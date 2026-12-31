@@ -1213,15 +1213,25 @@ pub fn connect(ui: &AppWindow) -> Connection {
         let batch = Some(std::mem::take(&mut link.applied)).filter(|s| !s.is_empty());
         // one sentence for each reply: what the user did last says more than the lines it changed
         let said = batch.map(SharedString::from).or(ended).or(saved);
+        // an animation's upload can end while another page is open (#1147)
+        let said = said.or_else(|| {
+            let mut ended = devices
+                .iter()
+                .filter(|d| running.contains(&d.id) && !uploading(d));
+            let kind = |c: &Control| c.kind == ControlKind::Animation;
+            let text = ended.next()?.controls.iter().find(kind)?.text;
+            (!text.is_empty()).then_some(text)
+        });
         let said = said.or_else(|| {
             let after = outcomes(&ui)?;
             let done = done.filter(|(device, _)| *device == after.0.as_str());
             new_outcomes(before?, after).or(done.map(|(_, said)| said))
         });
         // The banner is silent when it stays the same: the same refusal once more is said here. Not
-        // each of a batch's, whose banner says at the end how many there were.
+        // each in a batch of several, whose banner says at the end how many there were.
         let said = said.or_else(|| {
-            let id = refused_by.filter(|id| !link.batches.contains_key(id))?;
+            let id =
+                refused_by.filter(|id| link.batches.get(id).is_none_or(|b| b.writes.len() < 2))?;
             let (device, message) = message_shown(&ui).filter(|b| Some(b) == banner.as_ref())?;
             (device == id.as_str() && !message.is_empty()).then_some(message)
         });
@@ -2131,9 +2141,14 @@ impl Link {
             "key"
         };
         let plural = if n == 1 { "" } else { "s" };
+        // the AK820, the one real device with such keys, has none of it until then
+        let then = match control.kind {
+            ControlKind::PerKey => "; Apply key colours sends them",
+            _ => "",
+        };
         self.batch_says(
             device,
-            format!("{}: filled {n} {noun}{plural}", control.spoken),
+            format!("{}: filled {n} {noun}{plural}{then}", control.spoken),
         );
     }
 
@@ -2410,7 +2425,8 @@ fn picture_news(
     slot: impl Fn(usize) -> SharedString,
 ) -> String {
     let loaded = old.loading && !new.loading;
-    if !new.error.is_empty() && (loaded || new.error != old.error) {
+    // the same one is the warning about a slot's broken picture: a load starts without its own error
+    if !new.error.is_empty() && new.error != old.error {
         new.error.to_string()
     } else if loaded {
         "Picture loaded".into()
@@ -5469,6 +5485,14 @@ mod tests {
         for same in [&idle, &loading, &failed, &uploading, &done] {
             assert_eq!(says(same, same), "", "at every reply");
         }
+        // the warning about a slot's broken picture stands there also while a file loads (#1147)
+        let warned = |p: &PictureEdit| PictureEdit {
+            error: "The upload to Picture 2 broke off".into(),
+            ..p.clone()
+        };
+        let (loading, loaded) = (warned(&loading), warned(&idle));
+        assert_eq!(says(&loading, &loaded), "Picture loaded");
+        assert_eq!(says(&loading, &failed), "Couldn't open x");
     }
 
     #[test]
@@ -5489,6 +5513,19 @@ mod tests {
         let batch = &link.batches["board"];
         assert_eq!((batch.first, batch.last, batch.writes.len()), (1, 3, 3));
         assert_eq!(batch.applied, "D_LED1: filled 3 LEDs");
+        let keys = control(model::Control::new(
+            "keys",
+            "Key colours",
+            Kind::PerKey {
+                keys: vec![mk("A", 0), mk("B", 1)],
+                colors: vec![None; 2],
+            },
+        ));
+        link.fill("keyboard", &keys, rgb(Color::from_rgb_u8(0, 0, 255)));
+        assert_eq!(
+            link.batches["keyboard"].applied,
+            "Key colours: filled 2 keys; Apply key colours sends them"
+        );
     }
 
     /// From rgbgui-92: a refusal in the middle of an "Apply to selected keys" stays on the
