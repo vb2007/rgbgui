@@ -981,6 +981,23 @@ async fn controls_and_macros_steps() {
     let item = element(&ui, "device:mock:keyboard").accessible_description();
     assert_eq!(item.unwrap(), "Ready, mock:keyboard");
     assert_eq!(action(fn_key), fn_before);
+    // Fn alone, refused again: the banner stays as it is, so it's said (#1147)
+    press(&ui, &format!("mock:keyboard/layer1/{menu}"));
+    let message = || {
+        let all = devices(&ui);
+        let keyboard = all.iter().find(|d| d.id == "mock:keyboard").unwrap();
+        keyboard.message.clone()
+    };
+    apply().invoke_accessible_default_action();
+    until("Fn's own refusal", || {
+        message().contains("Fn") && !message().contains("changes made")
+    })
+    .await;
+    apply().invoke_accessible_default_action();
+    until("the refusal again, said", || {
+        ui.global::<Backend>().get_applied() == message()
+    })
+    .await;
 
     // A layer that isn't loaded can't be changed, also not with keys selected before (#469).
     // They stay selected, and the page and screen readers say why.

@@ -1225,9 +1225,10 @@ pub fn connect(ui: &AppWindow) -> Connection {
             new_outcomes(before?, after).or(done.map(|(_, said)| said))
         });
         // The banner is silent when it stays the same: the same refusal once more is said here. Not
-        // each of a batch's, whose banner says at the end how many there were.
+        // each in a batch of several, whose banner says at the end how many there were.
         let said = said.or_else(|| {
-            let id = refused_by.filter(|id| !link.batches.contains_key(id))?;
+            let id =
+                refused_by.filter(|id| link.batches.get(id).is_none_or(|b| b.writes.len() < 2))?;
             let (device, message) = message_shown(&ui).filter(|b| Some(b) == banner.as_ref())?;
             (device == id.as_str() && !message.is_empty()).then_some(message)
         });
