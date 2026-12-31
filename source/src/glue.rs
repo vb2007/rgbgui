@@ -221,10 +221,12 @@ fn present(ui: &AppWindow) -> Result<(), slint::PlatformError> {
     // it was maximized, and a size the app didn't set itself (#984)
     let usual = SIZE
         .get()
-        .filter(|_| window.is_maximized() || window.is_fullscreen());
+        .filter(|_| window.is_maximized() || window.is_fullscreen() || MAXIMIZE.get());
     let size = usual.unwrap_or_else(|| window.size().to_logical(window.scale_factor()));
-    let maximize = usual.is_some() && window.is_maximized();
-    let hidden = window.with_winit_window(|_| ()).is_none() && size.width > 0.0;
+    let maximize = usual.is_some() && (window.is_maximized() || MAXIMIZE.get());
+    // X11 keeps the window, but some window managers forget that it was maximized (#1037)
+    let hidden = window.with_winit_window(|_| ()).is_none() && size.width > 0.0
+        || usual.is_some() && !window.is_visible();
     if hidden && usual.is_some() {
         close_popups(ui); // before the size changes, see `before_resize`
     }
@@ -309,7 +311,41 @@ pub fn insist(ui: &AppWindow, may_hide: impl Fn() -> bool + 'static) {
 /// Not `bring_forward`, which takes an open question back: this only moves the window.
 pub fn show_again(ui: &AppWindow) {
     let _ = ui.hide();
+    if let Err(e) = withdraw(ui) {
+        eprintln!("rgbgui: the window may stay on its workspace: {e}");
+    }
     let _ = present(ui);
+}
+
+/// On X11, tells the window manager that the window was hidden. Some (marco, openbox) unmap the
+/// windows of other workspaces themselves, so hiding one there causes no event, and they take the
+/// next show as a request for attention only. ICCCM 4.1.4 asks for this message; winit 0.30 sends
+/// none (#1037).
+fn withdraw(ui: &AppWindow) -> Result<(), Box<dyn std::error::Error>> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{ConnectionExt, EventMask, UNMAP_NOTIFY_EVENT, UnmapNotifyEvent};
+    let id = |w: &winit::window::Window| match w.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(h) => u32::try_from(h.window).ok(),
+        RawWindowHandle::Xcb(h) => Some(h.window.get()),
+        _ => None,
+    };
+    let Some(window) = ui.window().with_winit_window(id).flatten() else {
+        return Ok(()); // Wayland
+    };
+    let (x11, screen) = x11rb::connect(None)?;
+    let root = x11.setup().roots[screen].root;
+    let event = UnmapNotifyEvent {
+        response_type: UNMAP_NOTIFY_EVENT,
+        sequence: 0,
+        event: root,
+        window,
+        from_configure: false,
+    };
+    let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+    // waits for the answer: the show that follows goes over winit's own connection
+    x11.send_event(false, root, mask, event)?.check()?;
+    Ok(())
 }
 
 /// Where the page and its focused control stand.
@@ -598,6 +634,8 @@ pub fn on_close(
                 ui.global::<Backend>().set_finishing(false);
                 ui.global::<Backend>().set_unsaved("".into());
                 ui.global::<Backend>().set_out_of_sight(true);
+                // now, as marco and openbox un-maximize a window that gets hidden (#1037)
+                MAXIMIZE.set(SIZE.get().is_some() && ui.window().is_maximized());
             }
             return slint::CloseRequestResponse::HideWindow;
         }
@@ -1582,7 +1620,8 @@ fn record_callbacks(ui: &AppWindow, state: &Arc<Mutex<MacroState>>) {
                     let known = ui.window().with_winit_window(|w| {
                         // Hyprland says that it's maximized only just after giving the focus:
                         // surely known once it has shown a frame drawn with the focus
-                        let known = focused && w.has_focus();
+                        // (and on X11 a hidden window may still get frames)
+                        let known = focused && w.has_focus() && ui.window().is_visible();
                         focused = w.has_focus();
                         if known && !w.is_maximized() && w.fullscreen().is_none() {
                             let size = w.inner_size().to_logical(ui.window().scale_factor().into());
