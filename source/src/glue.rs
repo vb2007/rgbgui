@@ -224,6 +224,10 @@ fn present(ui: &AppWindow) -> Result<(), slint::PlatformError> {
         .filter(|_| window.is_maximized() || window.is_fullscreen());
     let size = usual.unwrap_or_else(|| window.size().to_logical(window.scale_factor()));
     let maximize = usual.is_some() && window.is_maximized();
+    let hidden = window.with_winit_window(|_| ()).is_none() && size.width > 0.0;
+    if hidden && usual.is_some() {
+        close_popups(ui); // before the size changes, see `before_resize`
+    }
     // a place still waiting is the right one: Slint has moved the page since
     let mut was = PLACE.take().map(|(p, _)| p).or_else(|| place(ui));
     if let Some(p) = was.as_mut().filter(|_| maximize) {
@@ -231,7 +235,7 @@ fn present(ui: &AppWindow) -> Result<(), slint::PlatformError> {
     }
     // two redraws: on X11 the resize comes only inside the first
     PLACE.set(was.map(|p| (p, 2)));
-    if window.with_winit_window(|_| ()).is_none() && size.width > 0.0 {
+    if hidden {
         window.set_size(size);
         MAXIMIZE.set(maximize);
     }

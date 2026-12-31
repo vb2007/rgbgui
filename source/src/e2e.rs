@@ -3964,6 +3964,22 @@ async fn a_resize_closes_popups(ui: &AppWindow) {
                 "{opener}: the focus isn't on it at {width}x{height}"
             );
         }
+        // from the tray, a maximized window first gets its usual, lower size
+        resize(1100, 700);
+        backend.set_page_y((520.0 - y).min(0.0));
+        settled(ui).await;
+        key(ui, "\n");
+        assert!(open(), "{opener}: not open before the tray");
+        crate::glue::SIZE.set(Some(slint::LogicalSize::new(1100.0, 440.0)));
+        ui.window().set_maximized(true);
+        crate::glue::bring_forward(ui).unwrap();
+        assert!(!open(), "{opener}: open in the usual size");
+        ui.window().set_maximized(false);
+        crate::glue::SIZE.set(None);
+        crate::glue::PLACE.take(); // no redraw uses it up here
+        resize(1100, 700);
+        key(ui, "\n");
+        assert!(open(), "{opener}: the focus isn't on it after the tray");
         key(ui, "\u{1b}");
         until("no pop-up", || !open()).await;
         ui.window().set_size(tall);
