@@ -1772,7 +1772,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
             per_key_value(hall, |k| f32::from(k.actuation + 1) / 10.0, TRAVEL, &[]),
         )
         .group("Switches")
-        .help("How far down a key counts as pressed. Default: 1.9 mm."),
+        .help("How far down a key has to go to count as pressed. Default: 1.9 mm."),
         Control::new(
             "hall_release",
             "Release point",
@@ -3328,7 +3328,7 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
         .help(
             "To use a saved macro, put it on a key under Keymap: \"repeat\" plays it as often as \
              \"Repeat\" says, \"toggle\" starts and stops it with a press each, \"while held\" plays it \
-             as long as you hold the key. \
+             as long as you hold the key.\n\
              Mouse buttons: 1 is left, 2 right, 3 middle, 4 back and 5 forward. A key or button \
              that is pressed needs a release after it. A pause of 1 to 127 ms takes less room \
              than no pause.",
