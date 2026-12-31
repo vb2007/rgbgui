@@ -666,6 +666,7 @@ const POST_SET: Duration = Duration::from_secs(2);
 /// Faster cadences stalled the endpoint on other boards of this family.
 const PAGE_GAP: Duration = Duration::from_millis(100);
 const UPLOAD_INTERVAL: Duration = Duration::from_secs(10);
+const TOO_SOON: &str = "wait 10 s after an upload, then try again";
 /// Silence after a factory reset: its ~4 s with room to spare (the board may re-enumerate).
 const RESET_QUIET: Duration = Duration::from_secs(8);
 /// A screen announce is answered 100 ms later. It goes out at most 10 times in all (the vendor
@@ -1641,7 +1642,10 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
                 Kind::Action,
             )
         }
-        .help("Also switches the effect to Per-key picture, which has its own brightness.")
+        .help(
+            "Also switches the effect to Per-key picture, which has its own brightness. Greyed for \
+             10 s after each upload.",
+        )
         .group("Per-key colour"),
         Control {
             enabled: host.unsaved(),
@@ -3997,6 +4001,9 @@ struct Ak820Max<T: Transport, C: Clock> {
     /// The animation being uploaded (`background` sends it), and how the last one ended.
     animation: Option<animation::Animation>,
     animation_note: String,
+    /// An upload was cut off after the announce, and none has gone through since: the keyboard
+    /// holds an incomplete animation.
+    animation_cut: bool,
     /// Each key's last landed switch record, of this run or an earlier one (`load_values`).
     values: Vec<Option<HallKey>>,
     /// The landed switch records no save has kept yet, by key layer (0x85) and slot.
@@ -4050,6 +4057,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             restore_left: String::new(),
             animation: None,
             animation_note: String::new(),
+            animation_cut: false,
             values: load_values(KEY_MODES_ID, 0),
             unsaved_hall: BTreeMap::new(),
         }
@@ -5211,7 +5219,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                     if !self.host.edits.contains_key(&picture) && self.picture_selected(picture)? {
                         return Ok(());
                     }
-                    return Err(refusal(io::ErrorKind::WouldBlock, "one upload per 10 s"));
+                    return Err(refusal(io::ErrorKind::WouldBlock, TOO_SOON));
                 }
                 // the pages carry no picture number: they land on the selected one, so it's read
                 // before the first write, right before the first page and after the last
@@ -5301,7 +5309,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 let slot = u8::try_from(*slot).ok().ok_or_else(invalid)?;
                 let (start, pages) = encode_still(slot, pixels).ok_or_else(invalid)?;
                 if !self.upload_ready() {
-                    return Err(refusal(io::ErrorKind::WouldBlock, "one upload per 10 s"));
+                    return Err(refusal(io::ErrorKind::WouldBlock, TOO_SOON));
                 }
                 let (link, _) = self.link()?;
                 // a refusal, so the page doesn't call the stored picture incomplete
@@ -7263,12 +7271,12 @@ mod tests {
         for shown in [PICTURE_2, WAVE] {
             answers(&mut dev, &[shown]);
             let e = dev.set("keys_apply", &Value::Trigger).unwrap_err();
-            assert_eq!(e.to_string(), "one upload per 10 s");
+            assert_eq!(e.to_string(), TOO_SOON);
         }
         dev.set("keys", &Value::LedColor(6, [255, 0, 0])).unwrap();
         answers(&mut dev, &[PICTURE_1]);
         let e = dev.set("keys_apply", &Value::Trigger).unwrap_err();
-        assert_eq!(e.to_string(), "one upload per 10 s");
+        assert_eq!(e.to_string(), TOO_SOON);
         assert!(dev.host.unsaved());
         assert_eq!(sim_sets(&dev), [op::SET_USERPIC; 7], "one upload");
         backups(dev.backup_dir.take().unwrap());
