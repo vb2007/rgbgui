@@ -716,15 +716,13 @@ struct Status {
     lizard: Option<bool>,
 }
 
-/// What the user can run themselves to turn hid-steam's mouse mode off.
-pub const LIZARD_OFF_COMMANDS: &str = "Now:\n\
-     echo N | sudo tee /sys/module/hid_steam/parameters/lizard_mode\n\
-     For every boot:\n\
+/// What the user can run themselves to turn hid-steam's mouse mode off. Only commands, so that
+/// all of it can be pasted; not even comments, which zsh doesn't take at its prompt (#1019).
+pub const LIZARD_OFF_COMMANDS: &str = "echo N | sudo tee /sys/module/hid_steam/parameters/lizard_mode\n\
      echo 'options hid_steam lizard_mode=N' | sudo tee /etc/modprobe.d/hid-steam.conf";
 /// And the way back.
 const LIZARD_ON_COMMANDS: &str = "echo Y | sudo tee /sys/module/hid_steam/parameters/lizard_mode\n\
-     If you turned it off for every boot, also:\n\
-     sudo rm /etc/modprobe.d/hid-steam.conf";
+     sudo rm -f /etc/modprobe.d/hid-steam.conf";
 
 /// hid-steam's `lizard_mode` module parameter (`Y`/`N`); root changes it, we only read it.
 fn lizard_mode(sys: &Path) -> Option<bool> {
@@ -1222,22 +1220,28 @@ impl SteamController {
                     Kind::Readout(LIZARD_ON_COMMANDS.into()),
                 )
                 .group(ADVANCED)
-                .help("Run these yourself in a terminal; this app never asks for root."),
+                .help(
+                    "The first command turns it on now, the second for every boot. They need \
+                     root, so run them yourself in a terminal; this app never asks for root.",
+                ),
             );
         } else {
             // This app never asks for root: it shows the commands for the user to run.
-            out.push(Control::new(
-                "lizard_how",
-                "Turn off mouse mode",
-                Kind::Readout(LIZARD_OFF_COMMANDS.into()),
-            )
-            .group(ADVANCED)
-            .help(
-                "Instead of \"Hold the controller\", these commands turn off the mouse mode \
-                 (lizard_mode) of hid-steam, the kernel's driver. The LED and settings then stay \
-                 until the controller powers off, and outside Steam it works as a gamepad, but not \
-                 as a mouse. The commands need root, so run them yourself in a terminal; this app never asks for root.",
-            ));
+            out.push(
+                Control::new(
+                    "lizard_how",
+                    "Turn off mouse mode",
+                    Kind::Readout(LIZARD_OFF_COMMANDS.into()),
+                )
+                .group(ADVANCED)
+                .help(
+                    "Instead of \"Hold the controller\", these commands turn off the mouse mode \
+                     (lizard_mode) of hid-steam, the kernel's driver: the first one now, the second \
+                     for every boot. The LED and settings then stay until the controller powers off, \
+                     and outside Steam it works as a gamepad, but not as a mouse. The commands need \
+                     root, so run them yourself in a terminal; this app never asks for root.",
+                ),
+            );
         }
         out
     }
@@ -3308,6 +3312,16 @@ mod tests {
         assert!(
             matches!(back.kind, Kind::Readout(t) if t.contains("echo Y") && t.contains("modprobe.d"))
         );
+        // the whole box can be pasted into a terminal (#1019)
+        for line in [LIZARD_OFF_COMMANDS, LIZARD_ON_COMMANDS]
+            .iter()
+            .flat_map(|t| t.lines())
+        {
+            assert!(
+                line.starts_with("echo ") || line.starts_with("sudo "),
+                "{line}"
+            );
+        }
     }
 
     /// The page's layout in each state (#295): short labels, the hold above what it unlocks,
