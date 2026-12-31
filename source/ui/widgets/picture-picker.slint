@@ -234,6 +234,7 @@ export component PicturePicker inherits VerticalLayout {
                     accessible-id: root.aid + "/cancel";
                     accessible-description: question.text + " " + consequence.text;
                     clicked => {
+                        DropDowns.clicked = true;
                         confirm.close();
                         upload.focus();
                     }
@@ -244,6 +245,7 @@ export component PicturePicker inherits VerticalLayout {
                     accessible-label: "Upload and replace " + root.slot-name;
                     clicked => {
                         Backend.picture-upload(root.device, root.control);
+                        DropDowns.clicked = true;
                         confirm.close();
                         upload.focus();
                     }

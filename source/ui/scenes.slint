@@ -486,6 +486,7 @@ export component ScenesPage inherits Rectangle {
                     // the question again, so a screen reader says it with the focus
                     accessible-description: question.text;
                     clicked => {
+                        DropDowns.clicked = true;
                         confirm.close();
                         if root.confirm-delete {
                             root.refocus-index = root.confirm-index;
@@ -500,6 +501,7 @@ export component ScenesPage inherits Rectangle {
                     text: root.confirm-delete ? "Delete" : "Replace";
                     accessible-id: "scenes/confirm";
                     clicked => {
+                        DropDowns.clicked = true;
                         confirm.close();
                         if root.confirm-delete {
                             // the rows are made anew: the next one takes the focus, or the new last

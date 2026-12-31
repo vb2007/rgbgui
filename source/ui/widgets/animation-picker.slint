@@ -219,6 +219,7 @@ export component AnimationPicker inherits VerticalLayout {
                     accessible-id: root.aid + "/cancel";
                     accessible-description: question.text + " " + cost.text;
                     clicked => {
+                        DropDowns.clicked = true;
                         confirm.close();
                         upload.focus();
                     }
@@ -229,6 +230,7 @@ export component AnimationPicker inherits VerticalLayout {
                     accessible-label: "Upload and replace the animation";
                     clicked => {
                         Backend.animation-upload(root.device, root.control);
+                        DropDowns.clicked = true;
                         confirm.close();
                         upload.focus();
                     }

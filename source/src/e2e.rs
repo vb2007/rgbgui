@@ -724,6 +724,7 @@ async fn controls_and_macros_steps() {
     barrier(&ui).await;
     assert_ne!(says().as_deref(), Some("Working…"));
     assert_eq!(presses(), "4", "an immediate confirm sent no reset");
+    sleep(PAUSE).await; // the question has just been answered (#1118)
     // The popup opens over its button, so a quick second click (of a double-click) may land
     // on Confirm: the pointer does nothing there until 500 ms have passed.
     element(&ui, "mock:keyboard/reset")
@@ -2824,6 +2825,7 @@ async fn cursor_and_sliders_steps() {
     set(&ui, "mock:motherboard/dled1/count", "300");
     assert_eq!(field().0, "300");
     until("the refusal", || field() == shows(3.0)).await;
+    second_click_does_nothing(&ui).await;
     // the end of the app with About open over a text field: no panic (#470). About gives the focus
     // back when it goes with the window. To a field in the page, which goes later, Slint 1.19
     // panics over the size in rem; so About takes it to its button first (app-window.slint).
@@ -5441,6 +5443,112 @@ async fn wheel_over(ui: &AppWindow, id: &str) {
     ui.window()
         .dispatch_event(WindowEvent::PointerReleased { position, button });
     assert_eq!(combo().accessible_enabled(), Some(true), "enabled: {id}");
+}
+
+/// #1118: the second click of a double click on a list's entry, or on a question's button, comes
+/// when that is gone. It mustn't press what lay underneath; a click elsewhere works at once.
+async fn second_click_does_nothing(ui: &AppWindow) {
+    use slint::platform::WindowEvent;
+    const MODE: &str = "mock:keyboard/mode";
+    const SLIDER: &str = "mock:keyboard/brightness";
+    select(ui, "mock:keyboard").await;
+    (ui.window()).set_size(slint::LogicalSize::new(1400.0, 6000.0));
+    ui.global::<Backend>().set_page_y(0.0);
+    sleep(PAUSE).await;
+    let click = |at| {
+        mouse(ui, at, true);
+        mouse(ui, at, false);
+    };
+    let first = ui.get_ignored_presses();
+    let ignored = || ui.get_ignored_presses() - first;
+    let rows = || {
+        let found = ElementHandle::find_by_element_type_name(ui, "OptionList").next();
+        found.map(|list| {
+            let is_row = |e: &ElementHandle| e.accessible_role() == Some(AccessibleRole::ListItem);
+            let all = list.query_descendants().match_predicate(is_row).find_all();
+            // their places count from the list's corner, which is right under the box
+            let combo = element(ui, MODE);
+            let (at, height) = (combo.absolute_position(), combo.size().height);
+            let place = |e: &ElementHandle| {
+                let p = middle(e);
+                slint::LogicalPosition::new(at.x + p.x, at.y + height + 2.0 + p.y)
+            };
+            all.iter().map(place).collect::<Vec<_>>()
+        })
+    };
+    let (slider, bright) = (element(ui, SLIDER), value(ui, SLIDER));
+    let (at, size) = (slider.absolute_position(), slider.size());
+    click(middle(&element(ui, MODE)));
+    let over = rows().expect("no list").into_iter().find(|p| {
+        (at.x..at.x + size.width).contains(&p.x) && (at.y..at.y + size.height).contains(&p.y)
+    });
+    let over = over.expect("no entry above the slider");
+    click(over);
+    assert!(rows().is_none(), "the first click picked nothing");
+    click(over);
+    assert_eq!(value(ui, SLIDER), bright, "it moved the slider underneath");
+    assert_eq!(ignored(), 1);
+    // the same place once more after the pause, as a click of its own
+    sleep(PAUSE).await;
+    click(over);
+    assert_ne!(value(ui, SLIDER), bright, "still deaf");
+
+    // a hand that shakes a little is still there; one that went elsewhere isn't
+    let to = |x: f32, y: f32| {
+        let position = slint::LogicalPosition::new(x, y);
+        ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+    };
+    click(middle(&element(ui, MODE)));
+    let entry = rows().expect("no list")[0];
+    click(entry);
+    to(entry.x, entry.y);
+    let near = slint::LogicalPosition::new(entry.x + 3.0, entry.y - 3.0);
+    click(near);
+    assert_eq!(ignored(), 2, "three pixels away");
+    let box_ = middle(&element(ui, MODE));
+    to(box_.x, box_.y);
+    click(box_);
+    assert!(rows().is_some(), "deaf elsewhere");
+    // the keyboard makes no second click
+    key(ui, "\n");
+    assert!(rows().is_none());
+    click(box_);
+    assert!(rows().is_some(), "deaf after a key");
+    key(ui, "\u{1b}");
+
+    // a question's buttons, and About's
+    sleep(PAUSE).await;
+    for (opener, button) in [
+        (element(ui, "mock:keyboard/reset"), "Cancel"),
+        (by_label(ui, "About RGB GUI"), "Close"),
+    ] {
+        let before = ignored();
+        click(middle(&opener));
+        sleep(PAUSE).await; // the question is deaf at first itself
+        let e = by_label(ui, button);
+        e.single_click(PointerEventButton::Left).await;
+        let gone = ElementHandle::find_by_accessible_label(ui, button).next();
+        assert!(gone.is_none(), "{button}");
+        // where the pointer is, so without a move
+        let (position, left) = (middle(&opener), PointerEventButton::Left);
+        for event in [
+            WindowEvent::PointerPressed {
+                position,
+                button: left,
+            },
+            WindowEvent::PointerReleased {
+                position,
+                button: left,
+            },
+        ] {
+            ui.window().dispatch_event(event);
+        }
+        assert_eq!(ignored(), before + 1, "{button}");
+        sleep(PAUSE).await;
+    }
+    set(ui, SLIDER, &bright);
+    barrier(ui).await;
 }
 
 /// Longer than the mouse's pause after the page moved (app-window.slint, `pause`).

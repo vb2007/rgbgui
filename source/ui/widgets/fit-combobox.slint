@@ -10,6 +10,8 @@ export global DropDowns {
     // The window's width in the same way, and the most a question or a list of keys may take of it (#1048).
     in-out property <length> window-width;
     out property <length> room-x: root.window-width > 0 ? root.window-width - 40px : 1000000px;
+    // A click in a list or a question has just closed it (#1118). Set right before it closes; see AppWindow.
+    in-out property <bool> clicked;
 }
 
 // A drop-down's open list (#232): every option, as tall as the room allows, scrolling past
@@ -122,6 +124,7 @@ export component OptionList inherits Rectangle {
 
                 row := TouchArea {
                     clicked => {
+                        DropDowns.clicked = true;
                         root.activated(i);
                     }
                 }
