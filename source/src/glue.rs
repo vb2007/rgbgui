@@ -2242,15 +2242,21 @@ fn hand_over_focus(ui: &AppWindow, new: &Device, refused: &str) {
     let focused = backend.get_focused();
     let mut on = new.controls.iter().filter(|c| !c.disabled);
     let control = on.find(|c| in_control(&focused, &new.id, &c.id));
-    if control.is_none() && focused.starts_with(&format!("{}/", new.id)) {
+    let here = focused.starts_with(&format!("{}/", new.id));
+    if control.is_none() && here {
         backend.set_focused("".into());
     }
-    // A refusal just before may have asked already: its new row doesn't exist until the next frame.
+    // A refusal just before may have asked already, also another device's (#991): its new row
+    // doesn't exist until the next frame.
     let waits = backend.get_refocus() == focused;
-    let new_row = control.is_some_and(|c| {
+    let gone = |c: Control| {
         let old = find(&backend.get_devices(), &new.id, &c.id);
-        waits || !old.is_some_and(|old| stays(&old, &c, Some(refused)))
-    });
+        !old.is_some_and(|old| stays(&old, &c, Some(refused)))
+    };
+    let new_row = match control {
+        Some(c) => waits || gone(c),
+        None => waits && !here,
+    };
     backend.set_refocus(if new_row { focused } else { "".into() });
     backend.set_pressed("".into()); // its new row stands where the page was kept
 }
