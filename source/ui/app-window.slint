@@ -400,6 +400,8 @@ export component AppWindow inherits Window {
     min-height: 520px;
     background: Theme.page;
     private property <string> notice-title: "Problem with your saved settings";
+    in property <length> text-size; // GNOME's text size (#989), 0 for the desktop font's own
+    default-font-size: root.text-size;
     // Something above the page's controls came or went and moved them (#436): the mouse does
     // nothing there for half a second, or the second click of two would press what moved under
     // it. Keys, assistive tech and the wheel work at once.
