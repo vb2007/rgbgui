@@ -20,6 +20,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
 
 /// One source of fans and temperatures. Fan ids are stable across boots and say which
 /// backend owns them (`nvml@<pci>/fanN`, `<chip>@<device>/pwmN`).
@@ -44,38 +46,58 @@ pub trait Backend {
     fn idle(&mut self, _idle: bool) {}
 }
 
-/// Programs that write fans themselves: one talker per fan (§3.5).
+/// Programs that write fans themselves: one talker per fan (§3.5). Each one's service has the
+/// same name as its process, in the distributions' packages and in CoolerControl's own.
 const OTHERS: [&str; 3] = ["fancontrol", "coolercontrold", "rgbgui-fand"];
 
-/// Which of `OTHERS` root runs, by the processes in `proc`; this process left out.
-/// Anyone can give a program one of these names, so only its real user counts: a setuid
-/// program under a borrowed name has root as its effective one (#366).
-pub fn other_talkers(proc: &Path) -> Vec<String> {
+/// Which of `OTHERS` run as their system service, by the processes in `proc`; this process left
+/// out. And a line for the log about each one that is only taken for it.
+/// Anyone can give a program one of these names, but only root can put it into a system service
+/// (#366, #1194).
+/// shortcut: one that root starts by hand, in a container or in another slice isn't seen here;
+/// only a fan that it then changes under the helper is given up.
+pub fn other_talkers(proc: &Path) -> (Vec<String>, Vec<String>) {
     let me = std::process::id();
-    let mut found: Vec<String> = fs::read_dir(proc)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| {
-            e.file_name()
-                .to_str()
-                .and_then(|n| n.parse::<u32>().ok())
-                .is_some_and(|p| p != me)
-        })
-        .filter_map(|e| {
-            let name = fs::read_to_string(e.path().join("comm")).ok()?;
-            let name = name.trim();
-            if !OTHERS.contains(&name) {
-                return None;
-            }
-            let status = fs::read_to_string(e.path().join("status")).ok()?;
-            let uids = status.lines().find_map(|l| l.strip_prefix("Uid:"))?;
-            (uids.split_whitespace().next() == Some("0")).then(|| name.to_string())
-        })
-        .collect();
+    let (mut found, mut unsure) = (Vec::new(), Vec::new());
+    for entry in fs::read_dir(proc).into_iter().flatten().flatten() {
+        let dir = entry.path();
+        let pid = entry.file_name().to_str().and_then(|n| n.parse().ok());
+        let Some(pid) = pid.filter(|p: &u32| *p != me) else {
+            continue;
+        };
+        let comm = || fs::read_to_string(dir.join("comm")).unwrap_or_default();
+        let name = comm().trim().to_string();
+        if !OTHERS.contains(&name.as_str()) {
+            continue;
+        }
+        match fs::read(dir.join("cgroup")) {
+            Ok(text) if in_service(&text, &name) => {}
+            Ok(_) => continue,
+            // it ended while we looked
+            Err(_) if comm().trim() != name => continue,
+            // a path too long for the kernel is no service's, but a user can nest their groups
+            Err(e) if e.kind() == io::ErrorKind::InvalidFilename => continue,
+            // the safe side: the card goes on controlling its fans
+            Err(e) => unsure.push(format!(
+                "process {pid} counts as {name}'s service, as its cgroup can't be read: {e}"
+            )),
+        }
+        found.push(name);
+    }
     found.sort();
     found.dedup();
-    found
+    (found, unsure)
+}
+
+/// Whether /proc/<pid>/cgroup (`id:controllers:path` lines) names the system service `name` or a
+/// group below it. The path counts from its start: a user can choose the names below their own
+/// services, colons and bytes that aren't UTF-8 included.
+fn in_service(cgroup: &[u8], name: &str) -> bool {
+    let service = format!("/system.slice/{name}.service");
+    String::from_utf8_lossy(cgroup)
+        .lines()
+        .filter_map(|l| l.splitn(3, ':').nth(2)?.strip_prefix(&service))
+        .any(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// How often curves that couldn't be taken back are tried again (s).
@@ -226,6 +248,48 @@ fn conf_text<'a>(settings: impl Iterator<Item = (&'a String, &'a Setting)>) -> S
         .collect()
 }
 
+/// How long a request waits for its save, and with it the loop. Tests on a busy machine need long.
+const SAVE_WAIT: Duration = Duration::from_millis(if cfg!(test) { 30_000 } else { 500 });
+
+/// Saves fans.conf on a thread of its own: a disk that hangs doesn't hold up the loop that
+/// watches the temperatures (#930).
+struct Saver {
+    /// The numbered texts to save; None once the helper ends.
+    texts: Option<Sender<(u64, String)>>,
+    done: Receiver<(u64, io::Result<()>)>,
+    newest: u64,
+    wait: Duration,
+}
+
+impl Saver {
+    fn new(conf: PathBuf) -> Saver {
+        let (texts, todo) = mpsc::channel::<(u64, String)>();
+        let (tell, done) = mpsc::channel();
+        // if it can't start, `done` says so at the first save
+        _ = std::thread::Builder::new()
+            .name("save".into())
+            .spawn(move || {
+                while let Ok(next) = todo.recv() {
+                    let (n, text) = todo.try_iter().last().unwrap_or(next);
+                    _ = tell.send((n, write_atomic(&conf, &text)));
+                }
+            });
+        Saver {
+            texts: Some(texts),
+            done,
+            newest: 0,
+            wait: SAVE_WAIT,
+        }
+    }
+
+    fn start(&mut self, text: String) {
+        self.newest += 1;
+        if let Some(texts) = &self.texts {
+            _ = texts.send((self.newest, text)); // no thread: `done` says so
+        }
+    }
+}
+
 /// Gives the backend once it's ready.
 type Late = Box<dyn FnMut() -> Option<Box<dyn Backend>>>;
 
@@ -234,9 +298,11 @@ pub struct Helper {
     ctl: Controller,
     state: State,
     conf: PathBuf,
+    saver: Saver,
     /// fans.conf couldn't be read at the start: its curves aren't known, so it isn't overwritten.
     unread: bool,
-    /// fans.conf doesn't hold what runs: it (or a line in it) couldn't be read, or it couldn't be saved.
+    /// fans.conf doesn't hold what runs: it (or a line in it) couldn't be read, or it couldn't be saved,
+    /// or that is still under way.
     unsaved: bool,
     settings: BTreeMap<String, Setting>,
     /// Curves from fans.conf whose fan or sensor isn't there (yet): kept in the file and
@@ -272,6 +338,7 @@ impl Helper {
             ctl: Controller::default(),
             state,
             conf: conf.into(),
+            saver: Saver::new(conf.into()),
             unread: curves.is_none(),
             unsaved: curves.is_none(),
             settings: BTreeMap::new(),
@@ -431,7 +498,7 @@ impl Helper {
         self.settings.remove(id);
         self.paused.remove(id);
         self.pending.remove(id);
-        // the fan first: the save waits for the disk
+        // the fan first: the answer waits for the save
         self.run(vec![Action::Release(id.into(), "released".into())]);
         self.save_conf()
     }
@@ -457,22 +524,56 @@ impl Helper {
 
     /// The error is for the user: the change itself is made all the same.
     fn save_conf(&mut self) -> Result<(), String> {
-        let text = conf_text(self.settings.iter().chain(&self.pending));
-        let saved = match self.unread {
-            true => Err(io::Error::other(
-                "it couldn't be read, so it's left as it is",
-            )),
-            false => write_atomic(&self.conf, &text),
-        };
-        self.unsaved = saved.is_err();
-        if !self.unsaved {
-            self.notes.retain(|_, n| n != BAD_NOTE); // the line went with this save
+        self.unsaved = true;
+        if self.unread {
+            return Err(self.not_saved("it couldn't be read, so it's left as it is"));
         }
-        saved.map_err(|e| {
-            let why = format!("can't save {}: {e}", self.conf.display());
-            self.log.push(why.clone());
-            format!("this change works until the fan helper restarts, but isn't kept: {why}")
-        })
+        let text = conf_text(self.settings.iter().chain(&self.pending));
+        self.saver.start(text);
+        let end = Instant::now() + self.saver.wait;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match self.saver.done.recv_timeout(left) {
+                Ok((n, result)) => {
+                    let answer = self.saved(n, result);
+                    if n == self.saver.newest {
+                        return answer;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    let conf = self.conf.display();
+                    self.log.push(format!("saving {conf} takes long"));
+                    return Err(format!(
+                        "this change works, but isn't kept yet: saving {conf} takes long. To make \
+                         sure that it's kept, set it again later"
+                    ));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(self.not_saved("the thread for it doesn't run"));
+                }
+            }
+        }
+    }
+
+    /// Save number `n` has ended.
+    fn saved(&mut self, n: u64, result: io::Result<()>) -> Result<(), String> {
+        result.map_err(|e| self.not_saved(&e.to_string()))?;
+        self.unsaved &= n != self.saver.newest;
+        self.notes.retain(|_, n| n != BAD_NOTE); // the line went with this save
+        Ok(())
+    }
+
+    fn not_saved(&mut self, why: &str) -> String {
+        let why = format!("can't save {}: {why}", self.conf.display());
+        self.log.push(why.clone());
+        format!("this change works until the fan helper restarts, but isn't kept: {why}")
+    }
+
+    /// Notes the saves that ended after their request was answered.
+    fn late_saves(&mut self) {
+        while let Ok((n, result)) = self.saver.done.try_recv() {
+            _ = self.saved(n, result); // a failed one is in the log
+        }
     }
 
     fn all_sensors(&mut self) -> Vec<Sensor> {
@@ -481,6 +582,7 @@ impl Helper {
 
     /// One loop at `now` (seconds).
     pub fn tick(&mut self, now: f64) {
+        self.late_saves();
         self.handed_back.retain(|_, loops| {
             *loops += 1;
             *loops < HAND_BACK_SHOWS
@@ -770,6 +872,7 @@ impl Helper {
     }
 
     fn request(&mut self, req: &Value) -> Result<Value, String> {
+        self.late_saves();
         let text = |key: &str| {
             req.get(key)
                 .and_then(Value::as_str)
@@ -815,6 +918,14 @@ impl Drop for Helper {
     /// Normal exit, SIGTERM (the loop ends) and a panic's unwind all hand the fans back.
     fn drop(&mut self) {
         self.shutdown("the helper stopped");
+        for line in self.take_log() {
+            eprintln!("{line}");
+        }
+        // the fans are back, so the last save may take its time; systemd ends a wait without end
+        self.saver.texts = None;
+        while let Ok((n, result)) = self.saver.done.recv() {
+            _ = self.saved(n, result);
+        }
         for line in self.take_log() {
             eprintln!("{line}");
         }
@@ -973,28 +1084,88 @@ mod tests {
 
     /// Anyone can name a program `fancontrol`; only root's own programs count (#366).
     #[test]
-    fn only_programs_that_root_runs_count_as_other_talkers() {
+    fn only_a_system_service_counts_as_another_talker() {
         let p = Paths::new("talkers");
-        let process = |pid: &str, name: &str, uids: &str| {
+        let process = |pid: &str, name: &str, cgroup: &[u8]| {
             let dir = p.dir.join(pid);
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("comm"), format!("{name}\n")).unwrap();
-            let status = format!("Name:\t{name}\nState:\tS\nUid:\t{uids}\nGid:\t0\t0\t0\t0\n");
-            fs::write(dir.join("status"), status).unwrap();
+            fs::write(dir.join("cgroup"), [cgroup, b"\n"].concat()).unwrap();
         };
-        process("10", "fancontrol", "1000\t1000\t1000\t1000");
-        // a setuid program started under that name
-        process("11", "fancontrol", "1000\t0\t0\t0");
-        process("12", "sshd", "0\t0\t0\t0");
-        process(&std::process::id().to_string(), "rgbgui-fand", "0\t0\t0\t0");
-        process("self", "coolercontrold", "0\t0\t0\t0"); // not a process id
-        process("13", "fancontrol", "0\t0\t0\t0");
-        fs::remove_file(p.dir.join("13/status")).unwrap(); // ended while we looked
-        assert_eq!(other_talkers(&p.dir), [""; 0]);
-        process("14", "coolercontrold", "0\t0\t0\t0");
-        process("15", "fancontrol", "0\t0\t0\t0");
-        process("16", "fancontrol", "0\t0\t0\t0");
-        assert_eq!(other_talkers(&p.dir), ["coolercontrold", "fancontrol"]);
+        let user = "0::/user.slice/user-1001.slice";
+        let not_it = [
+            format!("{user}/session-3.scope"),
+            // a user's own service, and names that only end like the system's
+            format!("{user}/user@1001.service/app.slice/fancontrol.service"),
+            format!("{user}/user@1001.service/system.slice/fancontrol.service"),
+            format!("{user}/user@1001.service/x:/system.slice/fancontrol.service"),
+            // another service's
+            "0::/system.slice/cron.service".into(),
+            "0::/system.slice/coolercontrold.service".into(),
+            "0::/system.slice/fancontrol.service.d".into(),
+            // containers: Docker, Podman, systemd-nspawn, and a system in one
+            "0::/system.slice/docker-0123abcd.scope".into(),
+            "0::/machine.slice/libpod-0123abcd.scope/container".into(),
+            "0::/machine.slice/systemd-nspawn@x.service/payload/system.slice/fancontrol.service"
+                .into(),
+            "0::/".into(),
+            "".into(),
+        ];
+        for (i, cgroup) in not_it.iter().enumerate() {
+            process(&(20 + i).to_string(), "fancontrol", cgroup.as_bytes());
+        }
+        process("50", "fancontrol", b"0::/user.slice/\xff\xfe");
+        process("51", "sshd", b"0::/system.slice/fancontrol.service");
+        let own = std::process::id().to_string();
+        process(&own, "rgbgui-fand", b"0::/system.slice/rgbgui-fand.service");
+        process("self", "fancontrol", b"0::/system.slice/fancontrol.service"); // no process id
+        assert_eq!(other_talkers(&p.dir), (vec![], vec![]));
+
+        // the packages of Arch, Fedora, Debian and Ubuntu, and CoolerControl's
+        process("60", "fancontrol", b"0::/system.slice/fancontrol.service");
+        process(
+            "61",
+            "fancontrol",
+            b"0::/system.slice/fancontrol.service/main",
+        );
+        let cooler = "0::/system.slice/coolercontrold.service";
+        process("62", "coolercontrold", cooler.as_bytes());
+        let (found, unsure) = other_talkers(&p.dir);
+        assert_eq!(found, ["coolercontrold", "fancontrol"]);
+        assert!(unsure.is_empty(), "{unsure:?}");
+        fs::remove_dir_all(p.dir.join("62")).unwrap();
+        // systemd's line among cgroup v1's
+        let v1 = "4:memory:/system.slice\n1:name=systemd:/system.slice/coolercontrold.service";
+        process("63", "coolercontrold", v1.as_bytes());
+        assert_eq!(other_talkers(&p.dir).0, ["coolercontrold", "fancontrol"]);
+    }
+
+    #[test]
+    fn a_fan_program_whose_cgroup_cant_be_read_counts_and_is_logged() {
+        let p = Paths::new("talkers-unsure");
+        let dir = p.dir.join("70");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("comm"), "fancontrol\n").unwrap();
+        for missing in [true, false] {
+            if !missing {
+                fs::create_dir(dir.join("cgroup")).unwrap(); // reading a folder fails
+            }
+            let (found, unsure) = other_talkers(&p.dir);
+            assert_eq!(found, ["fancontrol"]);
+            assert_eq!(unsure.len(), 1);
+            let said = "process 70 counts as fancontrol's service, as its cgroup can't be read: ";
+            assert!(unsure[0].starts_with(said), "{unsure:?}");
+        }
+        fs::remove_file(dir.join("comm")).unwrap(); // ended while we looked
+        assert_eq!(other_talkers(&p.dir), (vec![], vec![]));
+
+        // a user's, in groups nested so deep that the kernel says "File name too long"
+        fs::write(dir.join("comm"), "fancontrol\n").unwrap();
+        fs::remove_dir(dir.join("cgroup")).unwrap();
+        std::os::unix::fs::symlink("x".repeat(300), dir.join("cgroup")).unwrap();
+        let error = fs::read(dir.join("cgroup")).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENAMETOOLONG));
+        assert_eq!(other_talkers(&p.dir), (vec![], vec![]));
     }
 
     #[test]
@@ -1196,6 +1367,89 @@ mod tests {
         assert_eq!(g.s.borrow().writes, [""; 0], "left alone");
     }
 
+    /// The next save hangs until something opens the pipe, and then fails: it can't be synced.
+    fn hang_saves(p: &Paths) -> PathBuf {
+        let pipe = p.conf().with_extension("tmp");
+        let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: a valid path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        pipe
+    }
+
+    /// Ends the hanging save; the ones after it get the disk.
+    fn free_saves(pipe: &Path) -> fs::File {
+        let aside = pipe.with_extension("aside");
+        fs::rename(pipe, &aside).unwrap();
+        fs::File::options()
+            .read(true)
+            .write(true)
+            .open(aside)
+            .unwrap()
+    }
+
+    /// #930: while the disk hangs, the fans follow their curves and can be handed back, and the
+    /// answers say that nothing is kept yet, "not controlled" included. Its error comes late.
+    #[test]
+    fn a_hanging_save_holds_up_no_fan() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("hangs"));
+        let mut h = helper(&g, &p);
+        h.saver.wait = Duration::from_millis(50);
+        let pipe = hang_saves(&p);
+        let not_yet = |r: String| assert!(r.contains("isn't kept yet"), "{r}");
+        not_yet(h.handle(&curve_req()));
+        assert!(run_for(&mut h, 0..20), "under its curve");
+        assert_eq!(h.status()["fans"][0]["phase"], "running");
+        g.s.borrow_mut().temp = 95;
+        run_for(&mut h, 20..23);
+        assert_eq!(g.s.borrow().fans[0], (POLICY_MANUAL, 100), "failsafe");
+        let release = json!({"cmd": "release", "channel": fan0()}).to_string();
+        not_yet(h.handle(&release));
+        assert_eq!(g.s.borrow().fans[0], (0, 40), "handed back");
+        not_yet(h.handle(&release));
+        assert_eq!(h.status()["unsaved"], true);
+        assert!(!h.take_log().iter().any(|l| l.contains("can't save")));
+
+        let _disk = free_saves(&pipe);
+        for t in 23.. {
+            assert!(t < 2000, "never saved");
+            std::thread::sleep(Duration::from_millis(5));
+            h.tick(f64::from(t));
+            if h.status()["unsaved"] == false {
+                break;
+            }
+        }
+        assert_eq!(fs::read_to_string(p.conf()).unwrap(), "");
+        assert!(h.take_log().iter().any(|l| l.contains("can't save")));
+        assert!(h.handle(&release).contains("not controlled"));
+    }
+
+    /// #930: the last of quick picks is what's on the disk once the helper has ended, however
+    /// long that takes, and the fans don't wait for it.
+    #[test]
+    fn the_end_waits_for_the_last_save_but_hands_the_fans_back_first() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("last-save"));
+        let mut h = helper(&g, &p);
+        h.saver.wait = Duration::from_millis(50);
+        let pipe = hang_saves(&p);
+        for to in ["80", "90", "70"] {
+            let r = h.handle(&curve_req().replace("[70,80]", &format!("[70,{to}]")));
+            assert!(r.contains("isn't kept yet"), "{r}");
+        }
+        run_for(&mut h, 0..3);
+        let state = p.state();
+        let disk = std::thread::spawn(move || {
+            let back = (0..500).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                fs::read_to_string(&state).unwrap().is_empty()
+            });
+            (back, free_saves(&pipe))
+        });
+        drop(h);
+        let conf = fs::read_to_string(p.conf()).unwrap();
+        assert!(conf.contains("40:30 70:70"), "{conf}");
+        assert!(disk.join().unwrap().0, "still held during the save");
+    }
+
     /// #929: a save waits for the disk, so the fan has to be handed back before it. Here the save
     /// hangs until the state file shows the hand-back, and then fails: a pipe can't be synced.
     #[test]
@@ -1205,10 +1459,7 @@ mod tests {
             let mut h = helper(&g, &p);
             h.handle(&curve_req());
             run_for(&mut h, 0..20);
-            let pipe = p.conf().with_extension("tmp");
-            let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
-            // SAFETY: a valid path that outlives the call.
-            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            let pipe = hang_saves(&p);
             let state = p.state();
             let disk = std::thread::spawn(move || {
                 let back = (0..200).any(|_| {
