@@ -268,7 +268,7 @@ thread_local! {
 /// that has neither the focus after a moment nor is in sight is hidden and shown (#986). In
 /// sight it stays: a tiling compositor would give it another place. Only with the tray's icon
 /// there: without it, hiding the window ends the app. A second launch (#1016) asks `may_hide`.
-pub fn insist(ui: &AppWindow, may_hide: impl FnOnce() -> bool + 'static) {
+pub fn insist(ui: &AppWindow, may_hide: impl Fn() -> bool + 'static) {
     // Wayland tells only by asking for no frames that a window is out of sight. The first redraw
     // comes in any case, each further one once the compositor has shown the one before. Some
     // (niri) ask unseen windows for one a second, so one alone proves nothing.
