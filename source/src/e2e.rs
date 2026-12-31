@@ -5861,6 +5861,7 @@ async fn wheel_over(ui: &AppWindow, id: &str) {
 /// #1118: the second click of a double click on a list's entry, or on a question's button, comes
 /// when that is gone. It mustn't press what lay underneath; a click elsewhere works at once.
 async fn second_click_does_nothing(ui: &AppWindow) {
+    use i_slint_core::window::{PopupWindowLocation, WindowInner};
     use slint::platform::WindowEvent;
     const MODE: &str = "mock:keyboard/mode";
     const SLIDER: &str = "mock:keyboard/brightness";
@@ -5930,6 +5931,41 @@ async fn second_click_does_nothing(ui: &AppWindow) {
     assert!(rows().is_some(), "deaf after a key");
     key(ui, "\u{1b}");
 
+    // a finger's taps come without a move: elsewhere they work at once too (#1170)
+    sleep(PAUSE).await;
+    let tap = |at: slint::LogicalPosition| {
+        use i_slint_core::input::TouchPhase::{Ended, Started};
+        for phase in [Started, Ended] {
+            let touch = i_slint_core::platform::InternalEvent::Touch {
+                id: 0,
+                position: i_slint_core::lengths::LogicalPoint::new(at.x, at.y),
+                phase,
+                event_time: None,
+                history: Default::default(),
+            };
+            ui.window().dispatch_event(WindowEvent::internal(touch));
+        }
+    };
+    set(ui, SLIDER, &bright);
+    barrier(ui).await;
+    let before = ignored();
+    click(box_);
+    tap(over);
+    assert!(rows().is_none(), "the tap picked nothing");
+    let beside = slint::LogicalPosition::new(over.x + 20.0, over.y);
+    tap(beside);
+    assert_eq!(value(ui, SLIDER), bright, "the second tap moved the slider");
+    assert_eq!(ignored(), before + 1);
+    sleep(PAUSE).await;
+    click(box_);
+    tap(over);
+    assert!(rows().is_none(), "the tap picked nothing");
+    let far = slint::LogicalPosition::new(at.x + size.width * 0.6, over.y);
+    assert!(far.x - over.x > 40.0);
+    tap(far);
+    until("the slider under the tap", || value(ui, SLIDER) != bright).await;
+    assert_eq!(ignored(), before + 1, "deaf to a tap elsewhere");
+
     // a question's buttons, and About's
     sleep(PAUSE).await;
     for (opener, button) in [
@@ -5940,11 +5976,20 @@ async fn second_click_does_nothing(ui: &AppWindow) {
         click(middle(&opener));
         sleep(PAUSE).await; // the question is deaf at first itself
         let e = by_label(ui, button);
-        e.single_click(PointerEventButton::Left).await;
+        // its place counts from the popup's corner
+        let (mut position, left) = (middle(&e), PointerEventButton::Left);
+        if let Some(PopupWindowLocation::ChildWindow(corner)) = WindowInner::from_pub(ui.window())
+            .active_popups()
+            .last()
+            .map(|p| &p.location)
+        {
+            position.x += corner.x;
+            position.y += corner.y;
+        }
+        e.single_click(left).await;
         let gone = ElementHandle::find_by_accessible_label(ui, button).next();
         assert!(gone.is_none(), "{button}");
         // where the pointer is, so without a move
-        let (position, left) = (middle(&opener), PointerEventButton::Left);
         for event in [
             WindowEvent::PointerPressed {
                 position,
