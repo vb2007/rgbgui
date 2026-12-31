@@ -3098,6 +3098,14 @@ async fn popups_keep_the_page(ui: &AppWindow) {
         top > low - 100.0 && top + height <= low - 23.0,
         "{top} of {low}"
     );
+    // too low for any of the page: it waits in the page's pane, under the window's edge
+    resize(1100.0, 60.0);
+    let (top, height) = (field().absolute_position().y, field().size().height);
+    assert!(
+        top > 80.0 && top + height <= 136.0,
+        "{top} isn't in the pane"
+    );
+    resize(1100.0, 700.0);
     ui.global::<Backend>().set_page_y(0.0);
     ui.window().set_size(size);
 }
