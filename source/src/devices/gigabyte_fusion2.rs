@@ -879,7 +879,27 @@ pub struct Fusion2 {
 const EFFECT_INTERVAL: Duration = Duration::from_millis(100);
 const DIRECT_SWITCH_WAIT: Duration = Duration::from_millis(50);
 
+/// Asks twice and takes nothing from two different answers: the calibration words and lengths read
+/// here go back to the controller, which keeps the words (#1062). The same wrong answer twice
+/// isn't noticed.
 fn read_info(dev: &dyn FeatureIo) -> io::Result<Info> {
+    let (first, second) = (ask_info(dev)?, ask_info(dev)?);
+    // not used here, and nobody knows when it changes
+    let strip_detect = second.strip_detect;
+    if (Info {
+        strip_detect,
+        ..first
+    }) != second
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the controller gave two different answers",
+        ));
+    }
+    Ok(second)
+}
+
+fn ask_info(dev: &dyn FeatureIo) -> io::Result<Info> {
     dev.send_feature(&query_info())?;
     let mut buf = [0; PACKET_LEN];
     buf[0] = REPORT_ID;
@@ -3418,6 +3438,109 @@ mod tests {
         assert!(read_info(&*FakeIo::ok()).is_ok());
     }
 
+    /// Gives these answers one after the other, then the live one; records what is sent.
+    struct Answers {
+        next: std::sync::Mutex<std::collections::VecDeque<io::Result<Vec<u8>>>>,
+        log: Log,
+    }
+
+    impl FeatureIo for Answers {
+        fn send_feature(&self, report: &[u8]) -> io::Result<()> {
+            self.log.send_feature(report)
+        }
+        fn get_feature(&self, buf: &mut [u8]) -> io::Result<usize> {
+            let next = self.next.lock().unwrap().pop_front();
+            let answer = next.unwrap_or_else(|| Ok(hex(LIVE_INFO)))?;
+            buf[..answer.len()].copy_from_slice(&answer);
+            Ok(answer.len())
+        }
+    }
+
+    fn answers(next: Vec<io::Result<Vec<u8>>>) -> (Box<Answers>, Log) {
+        let (next, log) = (std::sync::Mutex::new(next.into()), Log::default());
+        let io = Answers {
+            next,
+            log: log.clone(),
+        };
+        (Box::new(io), log)
+    }
+
+    /// The live answer with `bytes` from `at` on.
+    fn answer_with(at: usize, bytes: &[u8]) -> Vec<u8> {
+        let mut info = hex(LIVE_INFO);
+        info[at..at + bytes.len()].copy_from_slice(bytes);
+        info
+    }
+
+    #[test]
+    fn two_different_answers_are_refused() {
+        let live = || Ok(hex(LIVE_INFO));
+        let wrong = [
+            ("a length", answer_with(8, &[0x21])),
+            ("a flag", answer_with(11, &[1])),
+            ("the name's end", answer_with(28, b"9")),
+            ("the colour orders", answer_with(40, &[0; 16])),
+        ];
+        for (what, wrong) in wrong {
+            for pair in [[Ok(wrong.clone()), live()], [live(), Ok(wrong.clone())]] {
+                let e = read_info(&*answers(pair.into()).0).unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{what}");
+            }
+            // the known rest: the same wrong answer twice
+            let (io, _) = answers(vec![Ok(wrong.clone()), Ok(wrong.clone())]);
+            assert_eq!(read_info(&*io).unwrap(), Info::decode(&wrong).unwrap());
+        }
+        // strip_detect isn't used, so it may differ
+        assert!(read_info(&*answers(vec![Ok(answer_with(3, &[0]))]).0).is_ok());
+    }
+
+    #[test]
+    fn one_failing_answer_of_two_fails_the_read() {
+        let lost = || Err(io::Error::from_raw_os_error(libc::EPIPE));
+        let live = || Ok(hex(LIVE_INFO));
+        for pair in [vec![lost()], vec![live(), lost()]] {
+            let e = read_info(&*answers(pair).0).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(libc::EPIPE));
+        }
+        let short = vec![live(), Ok(hex(LIVE_INFO)[..40].to_vec())];
+        assert!(read_info(&*answers(short).0).is_err());
+    }
+
+    /// A `0x33` writes every word back, so zeros in one answer would erase the other headers'.
+    #[test]
+    fn a_colour_order_isnt_written_on_two_different_answers() {
+        let mut d = driver();
+        d.calibration_loaded = true;
+        d.save_calibration = false;
+        d.plan("d_led2.order", &Value::Index(0)).unwrap();
+        let (io, log) = answers(vec![Ok(answer_with(40, &[0; 16]))]);
+        d.dev = Some(io);
+        assert!(d.set("d_led2.order_write", &Value::Trigger).is_err());
+        let sent = log.0.lock().unwrap().clone();
+        assert_eq!(
+            sent,
+            vec![query_info().to_vec(); 2],
+            "only the two questions"
+        );
+    }
+
+    #[test]
+    fn a_colour_order_from_a_wrong_first_answer_isnt_taken() {
+        let mut d = driver();
+        d.save_calibration = false;
+        d.headers[0].order = None;
+        let rgb = ColorOrder::Rgb.to_calibration().to_le_bytes();
+        let (io, _) = answers(vec![Ok(answer_with(44, &rgb))]);
+        assert!(d.attach(io, Settings::new).is_err());
+        assert_eq!(d.headers[0].order, None);
+        d.attach(FakeIo::ok(), Settings::new).unwrap(); // the next read
+        let live = Info::decode(&hex(LIVE_INFO)).unwrap().calibration.d_led1;
+        assert_eq!(
+            d.headers[0].order.map(ColorOrder::to_calibration),
+            Some(live)
+        );
+    }
+
     fn shown_mode(d: &mut Fusion2, id: &str) -> Kind {
         let c = d.controls().unwrap();
         c.into_iter().find(|c| c.id == id).unwrap().kind
@@ -3465,7 +3588,11 @@ mod tests {
             run(&mut d).unwrap();
             log.0.lock().unwrap().clear();
             run(&mut d).unwrap();
-            assert_eq!(*log.0.lock().unwrap(), [query_info().to_vec()], "one read");
+            assert_eq!(
+                *log.0.lock().unwrap(),
+                vec![query_info().to_vec(); 2],
+                "one read"
+            );
             d.dev = Some(Box::new(FakeIo {
                 fail_cmd: Some(query_info()[1]),
                 ..*FakeIo::ok()
