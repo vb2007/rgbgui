@@ -133,6 +133,12 @@ impl Connection {
         let _ = AT_EXIT.set((self.link.clone(), self.worker.clone(), closer));
         // SAFETY: a plain function, which doesn't unwind.
         unsafe { libc::atexit(on_exit) };
+        // When the display goes away, Slint 1.19 frees its connection while its clipboard thread
+        // still uses it, and that crash would cut off `finish` (#978). A reference that is never
+        // given back keeps the connection until the process ends. The testing backend has none.
+        let _ = slint::winit_030::invoke_from_active_event_loop(|event_loop| {
+            std::mem::forget(event_loop.owned_display_handle());
+        });
     }
 
     /// Closes the command channel and lets the worker drain it. After `limit`, the worker
