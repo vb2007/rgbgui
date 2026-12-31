@@ -2304,7 +2304,10 @@ pub fn encode_hall_change(
     if control == "hall_dks_start" && key.mode != DKS {
         return Err(refusal(
             io::ErrorKind::Unsupported,
-            "set the key's mode to DKS first",
+            format!(
+                "{} isn't in DKS mode: set its Key mode to DKS first",
+                key_name(slot.into())
+            ),
         ));
     }
     let key = hall_change(key, control, v).ok_or_else(bad)?;
@@ -2640,10 +2643,9 @@ fn own_code(slot: u8) -> Option<[u8; 4]> {
 type Source = (Layer, u8);
 
 impl Actions {
-    /// The options as `layer`'s map lists them: the same ones in the same order everywhere, but a
-    /// key's name only where its function can go back. In the other maps a search for that key
-    /// would find it, not say where keys are (#781). What `encode` always refuses in `layer` has no
-    /// name there, so the list leaves it out (#1059).
+    /// The options as `layer`'s map lists them: the same ones in the same order everywhere. What
+    /// `encode` always refuses in `layer` has no name there, so the list leaves it out (#1059), and
+    /// a search for a key finds its Fn function only on the Fn layer (#781).
     pub fn options(&self, layer: Layer) -> Vec<String> {
         let mut options: Vec<String> = NAMED.iter().map(|(n, _)| n.to_string()).collect();
         match layer {
@@ -2657,11 +2659,16 @@ impl Actions {
             }
         }
         for (c, from) in &self.unnamed {
+            // refused where it wasn't read from
+            if !from.iter().any(|(l, _)| *l == layer) {
+                options.push(String::new());
+                continue;
+            }
             let known = SYSTEM.iter().find(|(_, code)| code == c);
             let code = format!("{:02X} {:02X} {:02X} {:02X}", c[0], c[1], c[2], c[3]);
             // what it does isn't known: named by the one key it belongs to
             let key = match from[..] {
-                [(Layer::Fn, slot)] if layer == Layer::Fn => key_label(slot.into()),
+                [(Layer::Fn, slot)] => key_label(slot.into()),
                 _ => None,
             };
             options.push(match (known, key) {
@@ -3391,15 +3398,15 @@ fn reset_controls(
         readout(
             "reset_lost",
             "Lost for good",
-            "Pairings, switch values, key modes, other per-key pictures and effect colours".into(),
+            "Pairings, switch values, key modes and their extra actions, other per-key pictures and effect colours".into(),
         ),
         action("factory_reset", "Factory reset", loaded && !unrestored).confirm(
             // no longer than this: at a 29 px font it already scrolls in the smallest window
             "This erases the keyboard's Bluetooth and 2.4 GHz pairings, and it can't be undone. \
              Keymaps, macros, settings and the current lighting are backed up first, for \
              \"Restore from backup\". That takes about a minute, and closing RGB GUI doesn't stop \
-             the reset. Not backed up: key modes, Custom preset switch values, other effects' \
-             colours and per-key pictures not shown now. The report rate and OS detection may be \
+             the reset. Not restored: key modes and their extra actions (tap, DKS actions 2 to 4), \
+             Custom preset switch values, other effects' colours and per-key pictures not shown now. The report rate and OS detection may be \
              reset, and aren't restored. The screen's pictures probably stay, the animation \
              may not.",
         ),
@@ -4906,8 +4913,11 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         if layer == Layer::Base1 && fn_action(code) && self.maybe_advanced(slot) {
             return Err(refusal(
                 io::ErrorKind::Unsupported,
-                "this key may be in a toggle, mod-tap or DKS mode: set its Key mode to Normal \
-                 before making it Fn (a latched Fn would act as Fn combos)",
+                format!(
+                    "{} may be in a toggle, mod-tap or DKS mode: set its Key mode to Normal \
+                     before making it Fn (a latched Fn would act as Fn combos)",
+                    key_name(slot.into())
+                ),
             ));
         }
         let map = self.load_layer(layer)?;
@@ -5543,11 +5553,15 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 if code != [0; 4] && !uses {
                     return Err(refusal(
                         io::ErrorKind::Unsupported,
-                        if layer == Layer::Tap1 {
-                            "this action needs the key in Mod-tap or DKS mode (set with this app)"
-                        } else {
-                            "this action needs the key in DKS mode (set with this app)"
-                        },
+                        format!(
+                            "{} needs the {} key mode for this action (set with this app)",
+                            key_name(slot.into()),
+                            if layer == Layer::Tap1 {
+                                "Mod-tap or DKS"
+                            } else {
+                                "DKS"
+                            }
+                        ),
                     ));
                 }
                 self.write_slot(layer, slot, code, None)
@@ -8109,7 +8123,7 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{e}");
         assert_eq!(
             e.to_string(),
-            "this action needs the key in Mod-tap or DKS mode (set with this app)"
+            "The \"0\" key needs the Mod-tap or DKS key mode for this action (set with this app)"
         );
         // Esc, Fn and the knob take none in any mode, so they aren't told to set one (#755)
         let i = |slot: u8| keymap_keys().iter().position(|(_, s)| *s == slot).unwrap();
@@ -8247,7 +8261,11 @@ mod tests {
         let e = restarted(&key, &[])
             .set("keymap_1_tap", &space)
             .unwrap_err();
-        assert!(e.to_string().contains("needs the key in Mod-tap"), "{e}");
+        assert!(
+            e.to_string()
+                .contains("The \"F10\" key needs the Mod-tap or DKS key mode"),
+            "{e}"
+        );
         let e = restarted(&key, &[])
             .set("hall_actuation", &Value::KeyValue(60, 1.5))
             .unwrap_err();
@@ -8307,7 +8325,11 @@ mod tests {
         let e = restarted(&key, &[])
             .set("keymap_1_tap", &space)
             .unwrap_err();
-        assert!(e.to_string().contains("needs the key in Mod-tap"), "{e}");
+        assert!(
+            e.to_string()
+                .contains("The \"F10\" key needs the Mod-tap or DKS key mode"),
+            "{e}"
+        );
         let _ = std::fs::remove_file(blocker);
     }
 
@@ -10463,10 +10485,11 @@ mod tests {
         );
         let start =
             sim_with_layers(&["8500", "9d03"]).set("hall_dks_start", &Value::KeyValue(60, 1.0));
+        let e = start.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
         assert_eq!(
-            start.unwrap_err().kind(),
-            io::ErrorKind::Unsupported,
-            "start point outside DKS"
+            e.to_string(),
+            "The \"F10\" key isn't in DKS mode: set its Key mode to DKS first"
         );
         // an action in layer 2 or 3 needs DKS
         let mut dev = sim_with_layers(&[]);
@@ -10480,7 +10503,7 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::Unsupported);
         assert_eq!(
             e.to_string(),
-            "this action needs the key in DKS mode (set with this app)"
+            "The \"F10\" key needs the DKS key mode for this action (set with this app)"
         );
     }
 
@@ -11475,7 +11498,8 @@ mod tests {
         let e = dev
             .set("keymap_1", &Value::Action(k, fn_named))
             .unwrap_err();
-        assert!(e.to_string().contains("toggle, mod-tap or DKS"), "{e}");
+        let named = "The \"F10\" key may be in a toggle, mod-tap or DKS mode: ";
+        assert!(e.to_string().starts_with(named), "{e}");
         let _ = restarted(&key, &[]).mark(60, Mark::default());
     }
 
@@ -12907,7 +12931,11 @@ mod tests {
     /// #1059: an action without a name isn't listed. Those are the ones a layer never takes.
     #[test]
     fn only_what_a_layer_always_refuses_has_no_name() {
-        let a = Actions::default();
+        let mut a = Actions::default();
+        // as `link` does: the Fn layer's own functions belong to that layer only (#1154)
+        for (slot, code) in FN_FACTORY {
+            a.decode(code, Layer::Fn, slot);
+        }
         for layer in [
             Layer::Base1,
             Layer::Base2,
@@ -12917,7 +12945,8 @@ mod tests {
             Layer::Dks4,
         ] {
             for (i, name) in a.options(layer).iter().enumerate() {
-                let refused = a.encode(&Action::Named(i), layer, 8).is_err();
+                let no = |(_, slot): &(_, u8)| a.encode(&Action::Named(i), layer, *slot).is_err();
+                let refused = keymap_keys().iter().all(no);
                 assert_eq!(name.is_empty(), refused, "{layer:?} {i} {name}");
             }
         }
@@ -13354,7 +13383,11 @@ mod tests {
         // so it's no single key's, and neither is one from a base layer
         assert_eq!(a.options(Layer::Fn).last().unwrap(), "System 0E 00 00 00");
         a.decode([0x0A, 0x20, 0, 0], Layer::Base1, 34);
-        assert_eq!(a.options(Layer::Fn).last().unwrap(), "System 0A 20 00 00");
+        assert_eq!(
+            a.options(Layer::Base1).last().unwrap(),
+            "System 0A 20 00 00"
+        );
+        assert_eq!(a.options(Layer::Fn).last().unwrap(), "", "not this layer's");
     }
 
     /// #913: a damaged file that is deleted, and its .bak put in its place a moment later. In a
