@@ -1137,17 +1137,15 @@ pub fn connect(ui: &AppWindow) -> Connection {
                 // any list, an empty one too, ends "Looking for devices…"
                 let first = !ui.global::<Backend>().get_devices_listed();
                 ui.global::<Backend>().set_devices_listed(true);
-                sync_devices(devices, rows(list, first))
-            }
-            Update::Device(state) => {
-                let new = device(state);
-                if let Some(refused) = &refused {
-                    hand_over_focus(&ui, &new, refused);
+                let list = rows(list, first);
+                for d in &list {
+                    hand_over_focus(&ui, d, None);
                 }
-                sync_one(devices, new, refused.as_deref())
+                sync_devices(devices, list)
             }
+            Update::Device(state) => sync_one(&ui, devices, device(state), refused.as_deref()),
             // a pushed event syncs like a refresh: a failed read in it is no refused write
-            Update::Pushed(state) => sync_one(devices, device(state), None),
+            Update::Pushed(state) => sync_one(&ui, devices, device(state), None),
             // The rows go to the Scenes page, the summary to the tray tooltip and stderr; each
             // written device already updated above.
             Update::Scene { scene, results, .. } => {
@@ -2636,7 +2634,8 @@ fn sync_devices(devices: &VecModel<Device>, new: Vec<Device>) {
     }
 }
 
-fn sync_one(devices: &VecModel<Device>, new: Device, refused: Option<&str>) {
+pub fn sync_one(ui: &AppWindow, devices: &VecModel<Device>, new: Device, refused: Option<&str>) {
+    hand_over_focus(ui, &new, refused);
     if let Some(i) = devices.iter().position(|d| d.id == new.id) {
         sync_device(devices, i, new, refused);
     }
@@ -2734,29 +2733,34 @@ fn reshape(controls: &VecModel<Control>, fresh: Vec<Control>, refused: Option<&s
     true
 }
 
-/// Before a reply that builds rows of a device's page anew (`sync_device`, after a refused
-/// write): the control that has the focus now gets it back in its new row (#655). Not one that
-/// the reply no longer has, or that is off now: it would take the focus from elsewhere when it
-/// comes back, so it's forgotten. One whose row stays keeps the focus by itself: a request for it
-/// would wait, and take the focus whenever its row is new one day (#954).
-fn hand_over_focus(ui: &AppWindow, new: &Device, refused: &str) {
+/// Before a reply that may build rows of a device's page anew (`sync_device`): the control that
+/// has the focus now gets it back in its new row (#655). Not one that the reply no longer has, or
+/// that is off now: it would take the focus from elsewhere when it comes back, so it's forgotten.
+/// Without a refusal too, or its name would wait for the next one (#1107). One whose row stays
+/// keeps the focus by itself: a request for it would wait, and take the focus whenever its row is
+/// new one day (#954).
+fn hand_over_focus(ui: &AppWindow, new: &Device, refused: Option<&str>) {
     let backend = ui.global::<Backend>();
     let focused = backend.get_focused();
-    let mut on = new.controls.iter().filter(|c| !c.disabled);
-    let control = on.find(|c| in_control(&focused, &new.id, &c.id));
     let here = focused.starts_with(&format!("{}/", new.id));
+    let gone = |c: &Control| {
+        let old = find(&backend.get_devices(), &new.id, &c.id);
+        !old.is_some_and(|old| stays(&old, c, refused))
+    };
+    let mut all = new.controls.iter();
+    let control = all.find(|c| in_control(&focused, &new.id, &c.id));
+    if refused.is_none() && (!here || control.as_ref().is_some_and(|c| !gone(c))) {
+        return;
+    }
+    let control = control.filter(|c| !c.disabled);
     if control.is_none() && here {
         backend.set_focused("".into());
     }
     // A refusal just before may have asked already, also another device's (#991): its new row
     // doesn't exist until the next frame.
     let waits = backend.get_refocus() == focused;
-    let gone = |c: Control| {
-        let old = find(&backend.get_devices(), &new.id, &c.id);
-        !old.is_some_and(|old| stays(&old, &c, Some(refused)))
-    };
     let new_row = match control {
-        Some(c) => waits || gone(c),
+        Some(c) => waits || gone(&c),
         None => waits && !here,
     };
     backend.set_refocus(if new_row { focused } else { "".into() });

@@ -3956,6 +3956,52 @@ async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
     press_key(Key::DownArrow);
     assert_eq!(selected(), keyboard + 1);
     press_key(Key::UpArrow);
+    // nor does a control whose row went without a refusal, when it's refused later (#1107)
+    let mode = value(ui, "mock:keyboard/mode");
+    set(ui, "mock:keyboard/mode", "Wave");
+    until("the speed", || find(ui, "mock:keyboard/speed").is_some()).await;
+    accepted(ui).await;
+    element(ui, "mock:keyboard/speed")
+        .single_click(PointerEventButton::Left)
+        .await;
+    sleep(Duration::from_millis(50)).await;
+    let focused = || ui.global::<Backend>().get_focused();
+    assert_eq!(focused(), "mock:keyboard/speed");
+    set(ui, "mock:keyboard/mode", "Static");
+    until("no speed", || find(ui, "mock:keyboard/speed").is_none()).await;
+    press(ui, "device:mock:keyboard");
+    set(ui, "mock:keyboard/mode", "Wave");
+    until("the speed again", || {
+        find(ui, "mock:keyboard/speed").is_some()
+    })
+    .await;
+    accepted(ui).await;
+    refuse_own(ui, "speed").await;
+    press_key(Key::DownArrow);
+    assert_eq!(selected(), keyboard + 1, "the speed took the focus");
+    press_key(Key::UpArrow);
+    set(ui, "mock:keyboard/mode", &mode);
+    // a row built anew without a refusal, as its options changed, keeps the focus
+    accepted(ui).await;
+    element(ui, "mock:keyboard/mode")
+        .single_click(PointerEventButton::Left)
+        .await;
+    press_key(Key::Escape);
+    sleep(Duration::from_millis(50)).await;
+    let model = ui.global::<Backend>().get_devices();
+    let devices = model.as_any().downcast_ref::<VecModel<Device>>().unwrap();
+    let mut new = devices.iter().find(|d| d.id == "mock:keyboard").unwrap();
+    let mut controls: Vec<_> = new.controls.iter().collect();
+    let c = controls.iter_mut().find(|c| c.id == "mode").unwrap();
+    let options: Vec<_> = c.options.iter().chain(["Another".into()]).collect();
+    c.options = ModelRc::new(VecModel::from(options));
+    new.controls = ModelRc::new(VecModel::from(controls));
+    crate::glue::sync_one(ui, devices, new, None);
+    frame(ui);
+    sleep(Duration::from_millis(50)).await;
+    press_key(Key::Return);
+    assert!(listed(), "the box lost the focus with its old options");
+    press_key(Key::Escape);
     // "Apply" keeps the focus, and the keys stay selected for the next try
     accepted(ui).await;
     let marked = || {
