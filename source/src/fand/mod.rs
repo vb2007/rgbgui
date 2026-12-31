@@ -75,6 +75,8 @@ pub fn other_talkers(proc: &Path) -> (Vec<String>, Vec<String>) {
             Ok(_) => continue,
             // it ended while we looked
             Err(_) if comm().trim() != name => continue,
+            // a path too long for the kernel is no service's, but a user can nest their groups
+            Err(e) if e.kind() == io::ErrorKind::InvalidFilename => continue,
             // the safe side: the card goes on controlling its fans
             Err(e) => unsure.push(format!(
                 "process {pid} counts as {name}'s service, as its cgroup can't be read: {e}"
@@ -1155,6 +1157,14 @@ mod tests {
             assert!(unsure[0].starts_with(said), "{unsure:?}");
         }
         fs::remove_file(dir.join("comm")).unwrap(); // ended while we looked
+        assert_eq!(other_talkers(&p.dir), (vec![], vec![]));
+
+        // a user's, in groups nested so deep that the kernel says "File name too long"
+        fs::write(dir.join("comm"), "fancontrol\n").unwrap();
+        fs::remove_dir(dir.join("cgroup")).unwrap();
+        std::os::unix::fs::symlink("x".repeat(300), dir.join("cgroup")).unwrap();
+        let error = fs::read(dir.join("cgroup")).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENAMETOOLONG));
         assert_eq!(other_talkers(&p.dir), (vec![], vec![]));
     }
 
