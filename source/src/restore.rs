@@ -106,7 +106,8 @@ impl Restore {
     /// `accepted` controls reached it, all of the write when `complete`, and `page` is what it
     /// shows now. Only what the write named or changed is saved, and only in the scopes it wrote,
     /// so a page left on its defaults by a failed restore can't replace a saved look. Of a write
-    /// that isn't complete, that goes for the scopes whose mode arrived. A saved value that can't
+    /// that isn't complete, that goes for the scopes whose mode arrived; without it, what the
+    /// write named is saved only under the mode it belongs to (#823). A saved value that can't
     /// be read is replaced by what is shown. If nothing is, it's dropped, like a control the mode
     /// doesn't have, but only once the page knows the mode: after a failed write it shows no mode
     /// and few controls. An unknown control keeps its saved value: a failed write deletes nothing.
@@ -129,7 +130,10 @@ impl Restore {
                 true => accepted.iter().any(|a| scope(a) == scope(id)),
                 false => new_mode && known,
             };
-            if !named && !arrived {
+            let shown_mode = page.iter().find(|c| mode(&c.id)).and_then(encode_shown);
+            let saved_mode = self.saved.iter().find(|(id, _)| mode(id)).map(|(_, v)| v);
+            let other_mode = !complete && !new_mode && shown_mode.as_ref() != saved_mode;
+            if (!named && !arrived) || other_mode {
                 continue;
             }
             let control = page.iter().find(|c| c.id == id);
