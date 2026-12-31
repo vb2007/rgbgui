@@ -1076,6 +1076,9 @@ fn change(
         if let Err((landed, e)) = send(&writes) {
             if landed >= writes.len() {
                 *state = next;
+            } else if index(state, "mode").is_none() {
+                // a restore's, for a mode that didn't arrive: not for the next one chosen
+                forget_timers(state);
             }
             return Err(e);
         }
@@ -2127,6 +2130,26 @@ mod tests {
             assert_eq!(bus.log.lock().unwrap().len(), fail_at);
             assert_eq!(index(&d.state, "mode"), mode, "{fail_at} writes landed");
         }
+    }
+
+    /// #823: the timing a failed restore leaves behind belongs to an effect that never came.
+    #[test]
+    fn a_failed_restores_timing_isnt_the_next_effects() {
+        let bus = FakeBus {
+            fail_at: Some(2),
+            ..FakeBus::default()
+        };
+        let mut d = dram_on(&bus);
+        d.set("brightness", &Value::Number(100.0)).unwrap();
+        d.set("timer", &Value::Number(2000.0)).unwrap();
+        assert!(d.set("mode", &Value::Index(COMET)).is_err());
+        let bus = FakeBus::default();
+        d.bus = Some(Box::new(bus.clone()));
+        for (control, value) in d.scene(&Scene::Rainbow).changes {
+            d.set(&control, &value).unwrap();
+        }
+        let log = bus.log.lock().unwrap();
+        assert!(log.contains(&(0xD1, 0x00)) && log.contains(&(0xD2, 0x64)));
     }
 
     #[test]
