@@ -5539,8 +5539,9 @@ async fn scenes_page_stays(ui: &AppWindow) {
         find(ui, "scenes/kind").is_none(),
         "the top of the page shows"
     );
-    let announced = find(ui, "scenes/summary").and_then(|e| e.accessible_label());
-    assert_eq!(announced, Some(backend.get_scene_summary()));
+    let result = backend.get_scene_summary();
+    let announced = || element(ui, "scenes/summary").accessible_label() == Some(result.clone());
+    until("the result to be announced", announced).await;
     // at the end of the page, too, the list stays when the results above it become shorter
     let summary = backend.get_scene_summary();
     let place = || y(last, "apply");
@@ -6360,14 +6361,49 @@ async fn lines_go_silently(ui: &AppWindow) {
     assert_eq!(live(&error), Some(Polite));
     backend.set_scene_save_error("".into());
     assert_eq!(live(&error), Some(Off));
-    let summary = element(ui, "scenes/summary");
-    let before = backend.get_scene_summary();
-    backend.set_scene_summary("".into());
-    assert_eq!(live(&summary), Some(Off));
-    backend.set_scene_summary("shown".into());
-    assert_eq!(live(&summary), Some(Polite));
-    backend.set_scene_summary(before);
+    scene_results_are_said_apart(ui).await;
     select(ui, "mock:keyboard").await;
+}
+
+/// #1217: Orca drops an announcement within 0.1 s of another one, so the result of fast devices
+/// mustn't come right after "sent to the devices…". What was said before the page opened isn't new.
+async fn scene_results_are_said_apart(ui: &AppWindow) {
+    use i_slint_core::items::AccessibleLiveness::{Off, Polite};
+    let backend = ui.global::<Backend>();
+    let before = backend.get_scene_summary();
+    let said = || {
+        let line = element(ui, "scenes/summary");
+        let live = line.accessible_live_region().unwrap();
+        (line.accessible_label().unwrap_or_default(), live)
+    };
+    let silent = (Default::default(), Off);
+    let sent = ("sent".into(), Polite);
+    let done = ("shown".into(), Polite);
+    backend.set_scene_summary("shown".into());
+    select(ui, "mock:keyboard").await;
+    press(ui, "scenes");
+    until("Scenes", || find(ui, "scenes/summary").is_some()).await;
+    sleep(PAUSE).await;
+    assert_eq!(said(), silent, "an old result as the page opens");
+    // fast: only the result, also when it's the same again
+    for _ in 0..2 {
+        backend.set_scene_summary("sent".into());
+        sleep(Duration::from_millis(50)).await;
+        backend.set_scene_summary("shown".into());
+        until("silence", || said() == silent).await;
+        until("the result", || {
+            assert_ne!(said(), sent);
+            said() == done
+        })
+        .await;
+    }
+    // slow: both, with silence between them
+    backend.set_scene_summary("sent".into());
+    until("the start", || said() == sent).await;
+    backend.set_scene_summary("shown".into());
+    until("silence", || said() == silent).await;
+    until("the result", || said() == done).await;
+    backend.set_scene_summary(before);
 }
 
 /// #1118: the second click of a double click on a list's entry, or on a question's button, comes

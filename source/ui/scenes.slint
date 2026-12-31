@@ -475,15 +475,35 @@ export component ScenesPage inherits Rectangle {
 
     // Announced after Show, so a screen reader hears the outcome without looking for it. Not the
     // text in the pane: scrolled out of sight, that one is hidden and stays silent (#874).
+    // It takes a new text 0.3 s late: Orca drops what comes within 0.1 s of another announcement,
+    // which was the result of fast devices, right after "sent to the devices…" (#1217). Empty and
+    // off until then, so that the same result is announced again, and an old one isn't as the page
+    // opens.
     Rectangle {
+        property <string> summary: Backend.scene-summary;
+        property <string> said;
+        changed summary => {
+            self.said = "";
+            late.start();
+            late.restart(); // a second change while it runs
+        }
         x: 0;
         y: 0;
         width: 1px;
         height: 1px;
         accessible-role: text;
         accessible-id: "scenes/summary";
-        accessible-label: Backend.scene-summary;
-        accessible-live-region: Backend.scene-summary == "" ? off : polite; // as it comes (#1203)
+        accessible-label: self.said;
+        accessible-live-region: self.said == "" ? off : polite; // see "applied" in AppWindow
+
+        late := Timer {
+            interval: 300ms;
+            running: false;
+            triggered => {
+                self.running = false;
+                parent.said = parent.summary;
+            }
+        }
     }
 
     confirm := PopupWindow {
