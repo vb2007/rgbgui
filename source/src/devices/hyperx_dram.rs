@@ -674,7 +674,7 @@ impl HyperxDram {
             .group("Lighting")
             .help(
                 "The sticks can't report their lighting: \"\u{2014}\" means not known, and that \
-                 part stays as it is until you set it.",
+                 part is neither changed nor saved until you set it.",
             ),
             Control::new("color", "Colour", Kind::Color(None)).group("Lighting"),
             Control::new(
