@@ -132,6 +132,16 @@ impl Connection {
         move |c| link.lock().unwrap().send(c).is_some()
     }
 
+    /// Whether the tray's icon can be seen now, for `insist`: call it in the event loop.
+    pub fn icon_there(&self) -> impl Fn() -> bool + Clone + Send + Sync + 'static {
+        let state = self.tray.clone();
+        move || {
+            let tray = state.lock().unwrap().tray.clone();
+            tray.and_then(|t| t.upgrade())
+                .is_some_and(|t| t.get_shown() && tray_host::ready(tray_host::TIMEOUT))
+        }
+    }
+
     /// Makes the worker drop what is still queued, from any thread: for a signal, whose sender
     /// doesn't wait long. The command in progress still finishes.
     pub fn hurry(&self) -> impl FnOnce() + Send + 'static {
@@ -253,8 +263,8 @@ thread_local! {
 /// only mark a window that asks for the focus. They do show one that was hidden, so a window
 /// that has neither the focus after a moment nor is in sight is hidden and shown (#986). In
 /// sight it stays: a tiling compositor would give it another place. Only with the tray's icon
-/// there: without it, hiding the window ends the app.
-fn insist(ui: &AppWindow) {
+/// there: without it, hiding the window ends the app. A second launch (#1016) asks `may_hide`.
+pub fn insist(ui: &AppWindow, may_hide: impl FnOnce() -> bool + 'static) {
     // Wayland tells only by asking for no frames that a window is out of sight. The first redraw
     // comes in any case, the second once the compositor has shown the first.
     FRAMES.set(2);
@@ -263,10 +273,13 @@ fn insist(ui: &AppWindow) {
     Timer::single_shot(Duration::from_millis(300), move || {
         let unseen = FRAMES.take() > 0;
         if let Some(ui) = weak.upgrade()
-            // (only on Wayland winit can't tell whether a window is visible)
+            && ui.window().is_visible()
+            // (only on Wayland winit can't tell whether a window is visible; the window test has
+            // no winit window)
             && ui.window().with_winit_window(|w| {
                 !w.has_focus() && (unseen || w.is_visible().is_some())
-            }) == Some(true)
+            }) != Some(false)
+            && may_hide()
         {
             show_again(&ui);
         }
@@ -350,7 +363,7 @@ pub fn tray(ui: &AppWindow, connection: &Connection) -> Option<Tray> {
             let shown = ui.window().is_visible();
             let _ = bring_forward(&ui);
             if shown {
-                insist(&ui);
+                insist(&ui, || true);
             }
         }
     });
@@ -364,7 +377,7 @@ pub fn tray(ui: &AppWindow, connection: &Connection) -> Option<Tray> {
             && (ui.global::<Backend>().get_finishing()
                 || !ui.global::<Backend>().get_unsaved().is_empty())
         {
-            insist(&ui);
+            insist(&ui, || true);
         }
     });
     let mut state = connection.tray.lock().unwrap();
