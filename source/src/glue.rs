@@ -2137,9 +2137,14 @@ impl Link {
             "key"
         };
         let plural = if n == 1 { "" } else { "s" };
+        // the AK820, the one real device with such keys, has none of it until then
+        let then = match control.kind {
+            ControlKind::PerKey => "; Apply key colours sends them",
+            _ => "",
+        };
         self.batch_says(
             device,
-            format!("{}: filled {n} {noun}{plural}", control.spoken),
+            format!("{}: filled {n} {noun}{plural}{then}", control.spoken),
         );
     }
 
@@ -5480,6 +5485,19 @@ mod tests {
         let batch = &link.batches["board"];
         assert_eq!((batch.first, batch.last, batch.writes.len()), (1, 3, 3));
         assert_eq!(batch.applied, "D_LED1: filled 3 LEDs");
+        let keys = control(model::Control::new(
+            "keys",
+            "Key colours",
+            Kind::PerKey {
+                keys: vec![mk("A", 0), mk("B", 1)],
+                colors: vec![None; 2],
+            },
+        ));
+        link.fill("keyboard", &keys, rgb(Color::from_rgb_u8(0, 0, 255)));
+        assert_eq!(
+            link.batches["keyboard"].applied,
+            "Key colours: filled 2 keys; Apply key colours sends them"
+        );
     }
 
     /// From rgbgui-92: a refusal in the middle of an "Apply to selected keys" stays on the
