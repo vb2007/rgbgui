@@ -233,7 +233,7 @@ fn present(ui: &AppWindow) -> Result<(), slint::PlatformError> {
     // a place still waiting is the right one: Slint has moved the page since
     let mut was = PLACE.take().map(|(p, _)| p).or_else(|| place(ui));
     if let Some(p) = was.as_mut().filter(|_| maximize) {
-        p.whole = false; // only a step: what's out of sight in it stays there
+        p.whole = [false; 2]; // only a step: what's out of sight in it stays there
     }
     // two redraws: on X11 the resize comes only inside the first
     PLACE.set(was.map(|p| (p, 2)));
@@ -326,8 +326,9 @@ pub fn show_again(ui: &AppWindow) {
 #[derive(Clone, Copy)]
 pub struct Place {
     page: [f32; 2],
-    /// the focused control was wholly in sight
-    whole: bool,
+    /// Whether a resize may move the page for the focused control, sideways and down: it was
+    /// wholly in sight, or for down only cut off at a side (#1082).
+    whole: [bool; 2],
 }
 
 /// `None` without a control that has the focus.
@@ -337,13 +338,16 @@ pub fn place(ui: &AppWindow) -> Option<Place> {
     let backend = ui.global::<Backend>();
     Some(Place {
         page: [backend.get_page_x(), backend.get_page_y()],
-        whole: out_of_sight(ui).is_some_and(|(way, _)| way == [0.0; 2]),
+        whole: out_of_sight(ui).map_or([false; 2], |(way, own, pane)| {
+            [way == [0.0; 2], way[1] == 0.0 && own.intersects(&pane)]
+        }),
     })
 }
 
-/// How far the focused control has to move to be wholly in sight, right and down, and where it
-/// stands. One that has no room comes to the pane's top or left edge.
-fn out_of_sight(ui: &AppWindow) -> Option<([f32; 2], LogicalRect)> {
+/// How far the focused control has to move to be wholly in sight, right and down, where it stands
+/// and the pane it's in. One that has no room comes to the pane's top or left edge; sideways only
+/// if its start isn't in sight, as the page would cut off the start of every line (#1082).
+fn out_of_sight(ui: &AppWindow) -> Option<([f32; 2], LogicalRect, LogicalRect)> {
     const STOP: ParentItemTraversalMode = ParentItemTraversalMode::StopAtPopups;
     const RING: f32 = 2.0; // the sliders' FocusRing stands out by it
     let in_window = |i: &ItemRc| {
@@ -388,9 +392,13 @@ fn out_of_sight(ui: &AppWindow) -> Option<([f32; 2], LogicalRect)> {
             0.0 // half a pixel is rounding
         }
     };
-    let x = way(own.min_x(), own.max_x(), pane.min_x(), pane.max_x());
+    let starts = own.min_x() >= pane.min_x() - 0.5 && own.min_x() < pane.max_x();
+    let x = match own.width() > pane.width() && starts {
+        true => 0.0,
+        false => way(own.min_x(), own.max_x(), pane.min_x(), pane.max_x()),
+    };
     let y = way(own.min_y(), own.max_y(), pane.min_y(), pane.max_y());
-    Some(([x, y], own))
+    Some(([x, y], own, pane))
 }
 
 /// Before Slint takes a new size (in physical pixels): closes every open pop-up and says where the
@@ -415,12 +423,15 @@ pub fn keep_place(ui: &AppWindow, was: Place) {
         ui.global::<Backend>().set_page_y(page[1]);
     };
     to(was.page);
-    let Some(([x, y], at)) = out_of_sight(ui).filter(|(way, _)| was.whole && *way != [0.0; 2])
-    else {
+    let Some((way, at, _)) = out_of_sight(ui) else {
         return;
     };
+    let [x, y] = [0, 1].map(|i| if was.whole[i] { way[i] } else { 0.0 });
+    if [x, y] == [0.0; 2] {
+        return;
+    }
     to([was.page[0] + x, was.page[1] + y]);
-    if out_of_sight(ui).is_some_and(|(_, now)| now == at) {
+    if out_of_sight(ui).is_some_and(|(_, now, _)| now == at) {
         to(was.page); // it isn't on the page
     }
 }
