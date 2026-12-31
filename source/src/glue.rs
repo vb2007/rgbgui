@@ -2430,8 +2430,9 @@ fn picture_news(
     slot: impl Fn(usize) -> SharedString,
 ) -> String {
     let loaded = old.loading && !new.loading;
+    let starts = new.loading && !old.loading; // its own error gives way to the slot's warning
     // the same one is the warning about a slot's broken picture: a load starts without its own error
-    if !new.error.is_empty() && new.error != old.error {
+    if !new.error.is_empty() && new.error != old.error && !starts {
         new.error.to_string()
     } else if loaded {
         "Picture loaded".into()
@@ -3433,6 +3434,7 @@ mod tests {
                 name: "D".into(),
                 kind,
                 status: worker::Status::Ok,
+                unsent: false,
                 unsaved: None,
                 controls: vec![],
                 seq: 1,
@@ -3489,6 +3491,7 @@ mod tests {
             name: "D".into(),
             kind: model::DeviceKind::Keyboard,
             status,
+            unsent: false,
             unsaved: None,
             controls: (rows.iter())
                 .map(|&(id, label, text)| {
@@ -3541,6 +3544,7 @@ mod tests {
             name: "D".into(),
             kind: model::DeviceKind::Ram,
             status,
+            unsent: false,
             unsaved: None,
             controls: vec![
                 model::Control::new("reset", "Reset", Kind::Action),
@@ -4010,6 +4014,7 @@ mod tests {
             name: id.into(),
             kind: model::DeviceKind::Other,
             status: worker::Status::Ok,
+            unsent: false,
             unsaved: None,
             controls: Vec::new(),
             seq: 0,
@@ -4029,6 +4034,7 @@ mod tests {
             name: "D".into(),
             kind: model::DeviceKind::Other,
             status,
+            unsent: false,
             unsaved: None,
             controls: Vec::new(),
             seq: 0,
@@ -4063,6 +4069,7 @@ mod tests {
             name: "Fans".into(),
             kind: model::DeviceKind::Other,
             status: worker::Status::Ok,
+            unsent: false,
             unsaved: None,
             seq: 0,
             version: 0,
@@ -4242,6 +4249,7 @@ mod tests {
                 name: "D".into(),
                 kind: model::DeviceKind::Keyboard,
                 status: worker::Status::Ok,
+                unsent: false,
                 unsaved: None,
                 seq: 1,
                 version: 0,
@@ -5056,6 +5064,7 @@ mod tests {
             name: "Restored".into(),
             kind: model::DeviceKind::Headset,
             status: Status::Ok,
+            unsent: false,
             unsaved: None,
             controls: Vec::new(),
             seq: 1,
@@ -5206,6 +5215,7 @@ mod tests {
             name: String::new(),
             kind: rgbgui::model::DeviceKind::Mouse,
             status: Status::Ok,
+            unsent: false,
             unsaved: None,
             controls: vec![],
             seq: 0,
@@ -5496,6 +5506,7 @@ mod tests {
             ..p.clone()
         };
         let (loading, loaded) = (warned(&loading), warned(&idle));
+        assert_eq!(says(&failed, &loading), "", "it isn't the answer to Load");
         assert_eq!(says(&loading, &loaded), "Picture loaded");
         assert_eq!(says(&loading, &failed), "Couldn't open x");
     }
@@ -5616,6 +5627,7 @@ mod tests {
                 name: KB.into(),
                 kind: model::DeviceKind::Keyboard,
                 status,
+                unsent: false,
                 controls: vec![],
                 unsaved: None,
                 seq: 5,
@@ -5631,6 +5643,7 @@ mod tests {
             name: KB.into(),
             kind: model::DeviceKind::Keyboard,
             status: Status::Ok,
+            unsent: false,
             controls: vec![],
             unsaved: None,
             seq: 6,
@@ -5834,6 +5847,7 @@ mod tests {
                     name: "M".into(),
                     kind: model::DeviceKind::Mouse,
                     status: worker::Status::Ok,
+                    unsent: false,
                     unsaved: None,
                     controls: vec![
                         model::Control::new("save@1", "Save to mouse", Kind::Action)
@@ -5909,6 +5923,7 @@ mod tests {
             name: KB.into(),
             kind: model::DeviceKind::Keyboard,
             status: Status::Disconnected,
+            unsent: false,
             controls: vec![],
             unsaved: None,
             seq,
@@ -6047,6 +6062,7 @@ mod tests {
                 name: "D".into(),
                 kind,
                 status: Status::Ok,
+                unsent: false,
                 controls: vec![model::Control::new("map", "Map", Kind::Action)],
                 unsaved: None,
                 seq: 0,

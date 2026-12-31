@@ -5236,7 +5236,10 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
         self.recall_hall();
         if self.state.is_none() {
             // after a factory reset; while the board is still busy, the read says so
-            self.controls()?;
+            self.controls().map_err(|e| match control {
+                "screen_picture" => refusal(e.kind(), e.to_string()), // see its arm
+                _ => e,
+            })?;
             if let Some(why) = &self.other_model {
                 return Err(refusal(io::ErrorKind::Unsupported, why.as_str()));
             }
@@ -5379,8 +5382,9 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 if !self.upload_ready() {
                     return Err(refusal(io::ErrorKind::WouldBlock, TOO_SOON));
                 }
-                let (link, _) = self.link()?;
-                // a refusal, so the page doesn't call the stored picture incomplete
+                // refusals, so the page doesn't call the stored picture incomplete
+                let unsent = |e: io::Error| refusal(e.kind(), e.to_string());
+                let (link, _) = self.link().map_err(unsent)?;
                 if link.transport.gone() {
                     return Err(refusal(
                         io::ErrorKind::NotConnected,
@@ -7820,6 +7824,23 @@ mod tests {
         FAIL_SET.set(None);
         assert!(!is_refusal(&e), "{e}");
         assert!(dev.link.is_none());
+    }
+
+    /// Still away, with its state read before or not (as after a factory reset): nothing goes out
+    /// (#1177).
+    #[test]
+    fn a_picture_upload_without_a_link_is_refused() {
+        let picture = Value::Picture(0, vec![[9u8; 3]; SCREEN_SIDE * SCREEN_SIDE]);
+        let mut dev = sim(&[]);
+        dev.open = Box::new(|| Err(io::ErrorKind::NotFound.into()));
+        for read in [true, false] {
+            if !read {
+                dev.state = None;
+            }
+            let e = dev.set("screen_picture", &picture).unwrap_err();
+            assert!(is_refusal(&e), "{read}: {e}");
+            assert_eq!(e.kind(), io::ErrorKind::NotFound, "{read}: {e}");
+        }
     }
 
     /// Mod-tap keys use the taps map only, DKS keys all three.
