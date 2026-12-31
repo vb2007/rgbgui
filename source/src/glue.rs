@@ -2830,10 +2830,12 @@ fn merged(old: Control, mut c: Control) -> Control {
 /// and the others keep what the user is doing in them (#964). Not one that stages what it writes,
 /// for the keys selected in it: it shows no refused value, and the selection and what was picked
 /// serve the next try (#941). Nor a strip or a key picture: they paint into the model, which gets
-/// the device's colours back, and a refused "Fill all" is one refusal for each LED (#1106).
+/// the device's colours back, and a refused "Fill all" is one refusal for each LED (#1106). Nor the
+/// macros: their editor is in macros.rs, and a new row is too short for the page's place until it
+/// has the steps (#1131).
 fn stays(a: &Control, b: &Control, refused: Option<&str>) -> bool {
-    use ControlKind::{KeyMap, PerKey, PerKeyValue, Strip};
-    let keeps = matches!(a.kind, KeyMap | PerKeyValue | Strip | PerKey);
+    use ControlKind::{KeyMap, Macros, PerKey, PerKeyValue, Strip};
+    let keeps = matches!(a.kind, KeyMap | PerKeyValue | Strip | PerKey | Macros);
     let stale = refused.is_some_and(|c| c.is_empty() || a.id == c);
     compatible(a, b) && (!stale || keeps)
 }
@@ -5943,8 +5945,8 @@ mod tests {
             options: model([option.into()]),
             ..Default::default()
         };
-        use ControlKind::{Choice, KeyMap, PerKey, PerKeyValue, Slider, Strip};
-        for kind in [KeyMap, PerKeyValue, Strip, PerKey, Choice, Slider] {
+        use ControlKind::{Choice, KeyMap, Macros, PerKey, PerKeyValue, Slider, Strip};
+        for kind in [KeyMap, PerKeyValue, Strip, PerKey, Macros, Choice, Slider] {
             let keeps = !matches!(kind, Choice | Slider);
             for refused in ["c", ""] {
                 assert_eq!(stays(&c(kind, "a"), &c(kind, "a"), Some(refused)), keeps);
