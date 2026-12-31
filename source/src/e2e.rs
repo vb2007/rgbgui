@@ -4002,6 +4002,29 @@ async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
     press_key(Key::Return);
     assert!(listed(), "the box lost the focus with its old options");
     press_key(Key::Escape);
+    // also when all rows are new, as the controls' order changed
+    let mut new = devices.iter().find(|d| d.id == "mock:keyboard").unwrap();
+    let mut controls: Vec<_> = new.controls.iter().collect();
+    let at = controls.iter().position(|c| c.id == "brightness").unwrap();
+    let moved = controls.remove(at);
+    controls.insert(0, moved);
+    new.controls = ModelRc::new(VecModel::from(controls));
+    crate::glue::sync_one(ui, devices, new, None);
+    frame(ui);
+    sleep(Duration::from_millis(50)).await;
+    press_key(Key::Return);
+    assert!(listed(), "the box lost the focus with the old order");
+    press_key(Key::Escape);
+    // another device in the list: every page is new, and no old name waits
+    let list: Vec<Device> = devices.iter().collect();
+    let more = Device {
+        id: "mock:more".into(),
+        ..list[0].clone()
+    };
+    let longer = list.iter().cloned().chain([more]).collect();
+    crate::glue::sync_all(ui, devices, longer);
+    assert_eq!(focused(), "");
+    crate::glue::sync_all(ui, devices, list);
     // "Apply" keeps the focus, and the keys stay selected for the next try
     accepted(ui).await;
     let marked = || {

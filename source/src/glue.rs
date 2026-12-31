@@ -1137,11 +1137,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
                 // any list, an empty one too, ends "Looking for devices…"
                 let first = !ui.global::<Backend>().get_devices_listed();
                 ui.global::<Backend>().set_devices_listed(true);
-                let list = rows(list, first);
-                for d in &list {
-                    hand_over_focus(&ui, d, None);
-                }
-                sync_devices(devices, list)
+                sync_all(&ui, devices, rows(list, first))
             }
             Update::Device(state) => sync_one(&ui, devices, device(state), refused.as_deref()),
             // a pushed event syncs like a refresh: a failed read in it is no refused write
@@ -2622,15 +2618,27 @@ fn model<T: Clone + 'static>(items: impl IntoIterator<Item = T>) -> ModelRc<T> {
 
 /// Updates rows in place when the same devices come back, so open popups, scroll positions
 /// and widget state survive a refresh; replaces the list only when devices come or go.
-fn sync_devices(devices: &VecModel<Device>, new: Vec<Device>) {
+/// False when other devices came or went: every row is new then.
+fn sync_devices(devices: &VecModel<Device>, new: Vec<Device>) -> bool {
     let same =
         devices.row_count() == new.len() && devices.iter().zip(&new).all(|(a, b)| a.id == b.id);
     if !same {
         devices.set_vec(new);
-        return;
+        return false;
     }
     for (i, d) in new.into_iter().enumerate() {
         sync_device(devices, i, d, None);
+    }
+    true
+}
+
+pub fn sync_all(ui: &AppWindow, devices: &VecModel<Device>, new: Vec<Device>) {
+    for d in &new {
+        hand_over_focus(ui, d, None);
+    }
+    if !sync_devices(devices, new) {
+        // nothing on the new page has the focus (#1107)
+        ui.global::<Backend>().invoke_forget_focus();
     }
 }
 
@@ -2703,24 +2711,28 @@ fn stays(a: &Control, b: &Control, refused: Option<&str>) -> bool {
     compatible(a, b) && (!stale || stages)
 }
 
+/// Whether the controls that stay keep their order; if not, every row is built anew.
+fn in_order(old: &[Control], fresh: &[Control], refused: Option<&str>) -> bool {
+    let kept = |list: &[Control], other: &[Control]| -> Vec<SharedString> {
+        list.iter()
+            .filter(|c| other.iter().any(|o| stays(c, o, refused)))
+            .map(|c| c.id.clone())
+            .collect()
+    };
+    kept(old, fresh) == kept(fresh, old)
+}
+
 /// Turns `controls` into `fresh` in place (#272): a control that stays keeps its row, updated
 /// through `merged`, so a focused one keeps the focus when others appear or go (a choice that
 /// shows other controls); the rest are removed or inserted. False, with nothing changed, when
 /// the controls that stay changed their order: the caller then replaces the whole list.
 fn reshape(controls: &VecModel<Control>, fresh: Vec<Control>, refused: Option<&str>) -> bool {
-    let stays_in = |c: &Control, among: &[Control]| among.iter().any(|o| stays(c, o, refused));
     let old: Vec<Control> = controls.iter().collect();
-    let kept = |list: &[Control], other: &[Control]| -> Vec<SharedString> {
-        list.iter()
-            .filter(|c| stays_in(c, other))
-            .map(|c| c.id.clone())
-            .collect()
-    };
-    if kept(&old, &fresh) != kept(&fresh, &old) {
+    if !in_order(&old, &fresh, refused) {
         return false;
     }
     for i in (0..controls.row_count()).rev() {
-        if !stays_in(&old[i], &fresh) {
+        if !fresh.iter().any(|o| stays(&old[i], o, refused)) {
             controls.remove(i);
         }
     }
@@ -2744,8 +2756,10 @@ fn hand_over_focus(ui: &AppWindow, new: &Device, refused: Option<&str>) {
     let focused = backend.get_focused();
     let here = focused.starts_with(&format!("{}/", new.id));
     let gone = |c: &Control| {
-        let old = find(&backend.get_devices(), &new.id, &c.id);
-        !old.is_some_and(|old| stays(&old, c, refused))
+        let shown = backend.get_devices().iter().find(|d| d.id == new.id);
+        let old: Vec<_> = shown.iter().flat_map(|d| d.controls.iter()).collect();
+        let fresh: Vec<_> = new.controls.iter().collect();
+        !old.iter().any(|o| stays(o, c, refused)) || !in_order(&old, &fresh, refused)
     };
     let mut all = new.controls.iter();
     let control = all.find(|c| in_control(&focused, &new.id, &c.id));
