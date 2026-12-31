@@ -2128,6 +2128,12 @@ async fn scenes_and_scrolling_steps() {
     .await;
     press(&ui, "scenes/save");
     until("saved row", || find(&ui, "scenes/saved/0/apply").is_some()).await;
+    // the command stays when it's of use (#1060)
+    by_label(
+        &ui,
+        "The tray menu shows the first 10 too. For a keyboard shortcut, let your desktop run this \
+         command: rgbgui --scene <name>",
+    );
     assert_eq!(
         rgbgui::scene::load_saved(),
         [(
