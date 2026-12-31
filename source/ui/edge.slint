@@ -149,6 +149,18 @@ export component ScrollPane inherits Rectangle {
         settle.running = true;
     }
 
+    // The app puts the page back after a resize (glue.rs, keep_place), also beyond its new end.
+    changed content-y => {
+        if root.content-y < root.end - 0.5px {
+            settle.running = true;
+        }
+    }
+    changed content-x => {
+        if root.content-x < root.right-end - 0.5px {
+            settle.running = true;
+        }
+    }
+
     settle := Timer {
         interval: 50ms;
         running: false;

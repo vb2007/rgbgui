@@ -223,11 +223,17 @@ fn present(ui: &AppWindow) -> Result<(), slint::PlatformError> {
         .get()
         .filter(|_| window.is_maximized() || window.is_fullscreen());
     let size = usual.unwrap_or_else(|| window.size().to_logical(window.scale_factor()));
+    let maximize = usual.is_some() && window.is_maximized();
+    // a place still waiting is the right one: Slint has moved the page since
+    let mut was = PLACE.take().map(|(p, _)| p).or_else(|| place(ui));
+    if let Some(p) = was.as_mut().filter(|_| maximize) {
+        p.window = [size.width, size.height]; // only a step: the window becomes no lower
+    }
     // two redraws: on X11 the resize comes only inside the first
-    PLACE.set(place(ui).map(|p| (p, 2)));
+    PLACE.set(was.map(|p| (p, 2)));
     if window.with_winit_window(|_| ()).is_none() && size.width > 0.0 {
         window.set_size(size);
-        MAXIMIZE.set(usual.is_some() && window.is_maximized());
+        MAXIMIZE.set(maximize);
     }
     ui.show()?;
     // showing a visible window again makes Slint 1.19 forget a pending redraw: it froze on X11 (#540)
@@ -256,12 +262,12 @@ thread_local! {
     /// The window's last size while it was neither maximized nor full screen, to go back to
     /// (#1006). None on Hyprland, which calls every window maximized: there it must not be asked
     /// for.
-    static SIZE: Cell<Option<slint::LogicalSize>> = const { Cell::new(None) };
+    pub static SIZE: Cell<Option<slint::LogicalSize>> = const { Cell::new(None) };
     /// The window made anew was maximized. It is again only once the desktop has placed it: GNOME
     /// would else go back to a place under its top bar.
     static MAXIMIZE: Cell<bool> = const { Cell::new(false) };
     /// The page's place before a resize, and at how many redraws to go back to it.
-    static PLACE: Cell<Option<(Place, u8)>> = const { Cell::new(None) };
+    pub static PLACE: Cell<Option<(Place, u8)>> = const { Cell::new(None) };
     /// Frames `insist` still waits for, and its timer: a second click starts both again.
     static FRAMES: Cell<u8> = const { Cell::new(0) };
     static INSIST: Timer = Timer::default();
@@ -1534,8 +1540,11 @@ fn record_callbacks(ui: &AppWindow, state: &Arc<Mutex<MacroState>>) {
                     ui.window().with_winit_window(|w| w.request_redraw());
                 }
             }
-            // this comes before Slint sees it; the first of several has the place
-            WindowEvent::Resized(_) if PLACE.get().is_none() => {
+            // this comes before Slint sees it; the first of several has the place. A new scale comes
+            // first: at the resize after it Slint has the new scale, but the old size in pixels.
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+                if PLACE.get().is_none() =>
+            {
                 PLACE.set(weak.upgrade().and_then(|ui| place(&ui)).map(|p| (p, 1)));
             }
             WindowEvent::RedrawRequested => {
