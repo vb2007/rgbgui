@@ -2883,8 +2883,8 @@ fn compatible(a: &Control, b: &Control) -> bool {
 /// `c`, keeping `old`'s nested models where they still hold, so repeaters don't rebuild: a
 /// rebuilt row loses keyboard focus and closes its popup. A ComboBox given a new model would
 /// also reset an unknown (-1) selection to the first option. The options, a key grid's shape
-/// and its cells and keys are kept (the last two updated in place); step kinds and
-/// slot names are kept only while unchanged, and a change gets a new model (#245, #276).
+/// and its cells and keys and a strip's colours are kept (the last three updated in place); step
+/// kinds and slot names are kept only while unchanged, and a change gets a new model (#245, #276).
 fn merged(old: Control, mut c: Control) -> Control {
     c.options = update_rows(&old.options, c.options, |_, _| {});
     c.running = old.running; // until mark_pending
@@ -2904,6 +2904,7 @@ fn merged(old: Control, mut c: Control) -> Control {
     (c.grid_rows, c.grid_cols, c.grid_allowed) =
         (old.grid_rows, old.grid_cols, old.grid_allowed.clone());
     c.cells = update_rows(&old.cells, c.cells, |_, _| {});
+    c.colors = update_rows(&old.colors, c.colors, |_, _| {});
     // Selection and the pending mark live only in the UI; mark_pending recalculates the latter
     // after the sync.
     c.keys = update_rows(&old.keys, c.keys, |o, n| {
@@ -4447,6 +4448,36 @@ mod tests {
             "{:?}",
             after.row_data(0)
         );
+    }
+
+    /// A strip's colours stay in their model, so a refresh doesn't draw every LED anew; one painted
+    /// there gets the device's colour back (#1201).
+    #[test]
+    fn a_strips_colours_keep_their_model() {
+        let dev = |led| {
+            let kind = model::Kind::Strip {
+                led_count: 2,
+                max_leds: 9,
+                colors: vec![Some(led), None],
+            };
+            Device {
+                id: "d".into(),
+                controls: model([control(model::Control::new("leds", "LEDs", kind))]),
+                ..Default::default()
+            }
+        };
+        let strip = |d: &VecModel<Device>| d.row_data(0).unwrap().controls.row_data(0).unwrap();
+        let devices = VecModel::from(vec![dev([255, 0, 0])]);
+        let before = strip(&devices);
+        let red = before.colors.row_data(0).unwrap();
+        before.colors.set_row_data(0, Color::from_rgb_u8(0, 0, 255));
+        sync_devices(&devices, vec![dev([255, 0, 0])]);
+        assert!(before == strip(&devices), "a new model");
+        assert_eq!(before.colors.row_data(0), Some(red), "still painted");
+        sync_devices(&devices, vec![dev([0, 255, 0])]);
+        let green = Color::from_rgb_u8(0, 255, 0);
+        assert_eq!(strip(&devices).colors.row_data(0), Some(green));
+        assert!(before == strip(&devices), "a new model");
     }
 
     #[test]
