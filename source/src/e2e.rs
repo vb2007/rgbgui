@@ -2050,6 +2050,7 @@ async fn uploads_and_large_font_steps() {
     })
     .await;
     assert_eq!(q().text, "set");
+    assert_eq!(backend.get_applied(), "DKS actions: applied to 1 key");
     let shown = backend.get_grid_edit();
     assert!(!shown.dirty);
     // Another control's reply leaves the cells' model alone: a new one lays the whole page out
@@ -2067,6 +2068,10 @@ async fn uploads_and_large_font_steps() {
         !e.dirty && e.cells.row_data(0) == Some(1),
         "Discard kept the edit"
     );
+    until("Discard, said", || {
+        backend.get_applied() == "Changes discarded"
+    })
+    .await;
     // The last column offers only None and Tap: three Downs through its list stop at Tap
     // (through all four options they'd reach Keep holding).
     element(&ui, "mock:keyboard/dks/15/0/3")

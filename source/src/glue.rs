@@ -2450,18 +2450,20 @@ fn grid_callbacks(
         let Some(control) = f(&view.device, &view.control).filter(|c| !c.disabled) else {
             return;
         };
-        if let Some((d, c, value)) = s.apply(&control) {
+        if let (Some((d, c, value)), Some(ui)) = (s.apply(&control), weak.upgrade()) {
+            let backend = ui.global::<Backend>();
+            backend.set_applied("".into()); // see on_set_selected_keys
             let mut link = l.lock().unwrap();
             link.set(&d, &c, value);
             let seq = link.sent;
+            link.batch(&d, seq);
+            link.batch_says(&d, format!("{}: applied to 1 key", control.spoken));
             s.sending(seq);
-            if let Some(ui) = weak.upgrade() {
-                mark_pending(&ui.global::<Backend>().get_devices(), &link);
-            }
+            mark_pending(&backend.get_devices(), &link);
         }
         p(&s);
     });
-    let (s, p) = (state.clone(), publish);
+    let (s, p, weak) = (state.clone(), publish, ui.as_weak());
     backend.on_grid_discard(move || {
         let mut s = s.lock().unwrap();
         let view = s.view();
@@ -2469,6 +2471,11 @@ fn grid_callbacks(
             s.discard(&control);
         }
         p(&s);
+        // not while an Apply runs: then nothing was dropped
+        if let (true, false, Some(ui)) = (view.dirty, s.view().dirty, weak.upgrade()) {
+            ui.global::<Backend>()
+                .invoke_say("Changes discarded".into());
+        }
     });
     backend.on_grid_names(|options, indices| {
         model(
