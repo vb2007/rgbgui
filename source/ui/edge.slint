@@ -132,6 +132,7 @@ export component SideThumb inherits Rectangle {
 // A ScrollView with the thumb above. Page Up and Page Down scroll it from anywhere inside.
 export component ScrollPane inherits Rectangle {
     in-out property <length> content-y <=> view.content-y;
+    in-out property <length> content-x <=> view.content-x;
     // Pages turned from outside, for a pane that isn't in reach of a call: a change scrolls it by
     // as many, down when it grows.
     in property <int> turns;
@@ -141,6 +142,10 @@ export component ScrollPane inherits Rectangle {
     // rows were taken out and the ones in their place aren't made yet. So it waits a little here.
     private property <length> end: min(0px, view.visible-height - view.content-height);
     changed end => {
+        settle.running = true;
+    }
+    private property <length> right-end: min(0px, view.visible-width - view.content-width);
+    changed right-end => {
         settle.running = true;
     }
 
@@ -167,6 +172,7 @@ export component ScrollPane inherits Rectangle {
     // Moves the content down by `by`, no further than it goes.
     public function shift(by: length) {
         view.content-y = clamp(view.content-y + by, root.end, 0px);
+        view.content-x = clamp(view.content-x, root.right-end, 0px);
     }
 
     // Whether any of what stands at `y` in the content is in sight.
