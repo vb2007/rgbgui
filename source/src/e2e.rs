@@ -3481,7 +3481,14 @@ async fn pressed_button_stays(ui: &AppWindow) {
     more(true);
     assert_eq!(y(), at, "not held after a refusal and a new press");
     more(false);
-    press(ui, "device:mock:keyboard"); // Slint scrolls to the focus when the window gets smaller
+    // no longer once the focus is elsewhere; Slint also scrolls to it when the window gets smaller
+    press(ui, "device:mock:keyboard");
+    sleep(Duration::from_millis(50)).await; // `changed has-focus` runs on the next turn
+    assert_eq!(backend.get_pressed(), SAVE);
+    let page = backend.get_page_y();
+    more(true);
+    assert_eq!(backend.get_page_y(), page, "held without the focus");
+    more(false);
     backend.set_page_y(0.0);
     ui.window().set_size(size);
 }
@@ -3571,6 +3578,16 @@ async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
     frame(ui);
     press_key(Key::Return);
     assert!(listed(), "the second refusal dropped the box's focus");
+    press_key(Key::Escape);
+    // also when another device refuses the second one (#991)
+    accepted(ui).await;
+    send_wrong(ui, "mode");
+    ui.global::<Backend>()
+        .invoke_set_toggle("mock:mouse".into(), "dpi".into(), true);
+    barrier(ui).await;
+    frame(ui);
+    press_key(Key::Return);
+    assert!(listed(), "another device's refusal dropped the box's focus");
     press_key(Key::Escape);
     // a refusal while the focus is in the device list leaves it there
     accepted(ui).await;
@@ -5140,12 +5157,16 @@ async fn macro_keyboard(ui: &AppWindow) {
         !backend.get_macro_edit().dirty && !backend.get_macro_edit().saving
     })
     .await;
+    assert_eq!(backend.get_applied(), "Macro 1: saved");
     backend.invoke_macro_remove(0);
     press(ui, &id("save"));
+    let said = backend.get_applied();
+    assert_eq!(said, "", "the same words again would stay silent");
     until("saved again", || {
         !backend.get_macro_edit().dirty && kinds() == was
     })
     .await;
+    assert_eq!(backend.get_applied(), "Macro 1: saved");
     accepted(ui).await;
     backend.invoke_macro_insert(0, 3);
 

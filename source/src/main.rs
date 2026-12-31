@@ -92,6 +92,10 @@ fn run() -> Result<(), Box<dyn Error>> {
     let ui = AppWindow::new()?;
     // Matches the installed .desktop file, so desktops show its name and icon for the window.
     slint::set_xdg_app_id("io.github.vb2007.rgbgui")?;
+    let weak = ui.as_weak();
+    let text_size = rgbgui::text_size::watch(move |size| {
+        let _ = weak.upgrade_in_event_loop(move |ui| ui.set_text_size(size));
+    });
     let closer = guard.as_ref().map(|g| g.closer());
     let connection = glue::connect(&ui);
     connection.finish_at_exit(closer.clone());
@@ -135,6 +139,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         },
         quit,
     );
+    ui.set_text_size(text_size());
     let run = ui.run();
     // shortcut: a launch whose show is already queued when the loop stops some other way (the
     // last window closed by something other than the close button) waits out the 2 s ack
