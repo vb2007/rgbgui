@@ -323,6 +323,17 @@ pub fn place(ui: &AppWindow) -> Option<Place> {
     })
 }
 
+/// Before Slint takes a new size (in physical pixels): closes every open pop-up and says where the
+/// page is. Slint 1.19 leaves most pop-ups where they are, so one could be out of sight and still
+/// have the keyboard (#1039). Later than here, one whose opener is then out of sight would give
+/// the focus to the device list.
+pub fn before_resize(ui: &AppWindow, width: u32, height: u32) -> Option<Place> {
+    if ui.window().size() != slint::PhysicalSize::new(width, height) {
+        close_popups(ui);
+    }
+    place(ui)
+}
+
 /// Slint 1.19 scrolls to the focused control at every resize, also when a window is shown again
 /// (#1022). That's right for one that was wholly in sight: it stays so. That moves the page no
 /// further than the window became lower and the control moved within the page. Any other goes
@@ -1528,8 +1539,11 @@ fn record_callbacks(ui: &AppWindow, state: &Arc<Mutex<MacroState>>) {
                 }
             }
             // this comes before Slint sees it; the first of several has the place
-            WindowEvent::Resized(_) if PLACE.get().is_none() => {
-                PLACE.set(weak.upgrade().and_then(|ui| place(&ui)).map(|p| (p, 1)));
+            WindowEvent::Resized(size) => {
+                if let Some(ui) = weak.upgrade() {
+                    let place = before_resize(&ui, size.width, size.height);
+                    PLACE.set(PLACE.get().or(place.map(|p| (p, 1))));
+                }
             }
             WindowEvent::RedrawRequested => {
                 if let Some(ui) = weak.upgrade() {
