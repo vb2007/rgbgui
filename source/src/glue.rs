@@ -23,7 +23,7 @@ use slint::{
     Color, ComponentHandle, Model, ModelExt, ModelRc, SharedString, Timer, TimerMode, VecModel,
 };
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
@@ -795,11 +795,12 @@ pub fn connect(ui: &AppWindow) -> Connection {
         grid.clone(),
     );
     let (tx, worker) = worker::spawn(move |mut update| {
-        let under_way = {
+        let (refused, under_way) = {
             let mut link = l.lock().unwrap();
+            let refused = link.refused(&update);
             link.replied(&update);
             link.keep_open_values(&mut update);
-            link.scene
+            (refused, link.scene)
         };
         ps.lock().unwrap().observe(&update);
         gs.lock().unwrap().observe(&update);
@@ -838,15 +839,14 @@ pub fn connect(ui: &AppWindow) -> Connection {
                 sync_devices(devices, rows(list, first))
             }
             Update::Device(state) => {
-                let refused = state.status != Status::Ok;
                 let new = device(state);
-                if refused {
-                    hand_over_focus(&ui, &new);
+                if let Some(refused) = &refused {
+                    hand_over_focus(&ui, &new, refused);
                 }
-                sync_one(devices, new, true)
+                sync_one(devices, new, refused.as_deref())
             }
             // a pushed event syncs like a refresh: a failed read in it is no refused write
-            Update::Pushed(state) => sync_one(devices, device(state), false),
+            Update::Pushed(state) => sync_one(devices, device(state), None),
             // The rows go to the Scenes page, the summary to the tray tooltip and stderr; each
             // written device already updated above.
             Update::Scene { scene, results, .. } => {
@@ -1383,6 +1383,8 @@ struct Link {
     /// (device, control) → the last value sent to a slider, a switch, a drop-down or a colour,
     /// with its number, until it has run: see `keep_open_values`.
     values: HashMap<(String, String), (u64, Value)>,
+    /// A change's number → its device and control, until it has run: see `refused`.
+    targets: BTreeMap<u64, (String, String)>,
     /// (device, control, key) → the number of the last action or value sent to that key (its
     /// position in a key map, its LED index otherwise), until it has run: the key shows as
     /// pending meanwhile.
@@ -1484,6 +1486,7 @@ impl Link {
         let Some(seq) = self.send(command) else {
             return;
         };
+        self.targets.insert(seq, (device.into(), control.into()));
         if let Some(n) = count {
             let key = (device.into(), control.into());
             self.counts.entry(key).or_default().push((seq, n));
@@ -1498,6 +1501,17 @@ impl Link {
             let key = (device.into(), control.into());
             self.values.insert(key, (seq, value));
         }
+    }
+
+    /// The control whose change this reply refuses, or "" where that isn't known: a scene's or a
+    /// restore's writes, a read that failed. `None` when it refuses nothing. Writes merge only
+    /// into a later one to the same control, whose number the reply has. Call it before `replied`.
+    fn refused(&self, update: &Update) -> Option<String> {
+        let Update::Device(d) = update else {
+            return None;
+        };
+        let target = self.targets.get(&d.seq).filter(|(id, _)| *id == d.id);
+        (d.status != Status::Ok).then(|| target.map_or(String::new(), |(_, c)| c.clone()))
     }
 
     /// An update from before the last value sent to a control still has the old one. On the
@@ -1695,6 +1709,7 @@ impl Link {
         self.actions.retain(|_, &mut seq| seq > ran);
         self.triggers.retain(|_, &mut seq| seq > ran);
         self.values.retain(|_, (seq, _)| *seq > ran);
+        self.targets.retain(|&seq, _| seq > ran);
     }
 }
 
@@ -2117,13 +2132,13 @@ fn sync_devices(devices: &VecModel<Device>, new: Vec<Device>) {
         return;
     }
     for (i, d) in new.into_iter().enumerate() {
-        sync_device(devices, i, d, false);
+        sync_device(devices, i, d, None);
     }
 }
 
-fn sync_one(devices: &VecModel<Device>, new: Device, after_write: bool) {
+fn sync_one(devices: &VecModel<Device>, new: Device, refused: Option<&str>) {
     if let Some(i) = devices.iter().position(|d| d.id == new.id) {
-        sync_device(devices, i, new, after_write);
+        sync_device(devices, i, new, refused);
     }
 }
 
@@ -2176,19 +2191,22 @@ fn merged(old: Control, mut c: Control) -> Control {
     c
 }
 
-/// Whether `a` keeps its row as it becomes `b`. After a refused write only a control that stages
-/// what it writes, for the keys selected in it: it shows no refused value, and the selection and
-/// what was picked serve the next try (#941).
-fn stays(a: &Control, b: &Control, refused: bool) -> bool {
+/// Whether `a` keeps its row as it becomes `b`. The control whose change was refused (`refused`,
+/// see `Link::refused`; any control for "") gets a new one, as its widget shows the refused value,
+/// and the others keep what the user is doing in them (#964). Not one that stages what it writes,
+/// for the keys selected in it: it shows no refused value, and the selection and what was picked
+/// serve the next try (#941).
+fn stays(a: &Control, b: &Control, refused: Option<&str>) -> bool {
     let stages = matches!(a.kind, ControlKind::KeyMap | ControlKind::PerKeyValue);
-    compatible(a, b) && (!refused || stages)
+    let stale = refused.is_some_and(|c| c.is_empty() || a.id == c);
+    compatible(a, b) && (!stale || stages)
 }
 
 /// Turns `controls` into `fresh` in place (#272): a control that stays keeps its row, updated
 /// through `merged`, so a focused one keeps the focus when others appear or go (a choice that
 /// shows other controls); the rest are removed or inserted. False, with nothing changed, when
 /// the controls that stay changed their order: the caller then replaces the whole list.
-fn reshape(controls: &VecModel<Control>, fresh: Vec<Control>, refused: bool) -> bool {
+fn reshape(controls: &VecModel<Control>, fresh: Vec<Control>, refused: Option<&str>) -> bool {
     let stays_in = |c: &Control, among: &[Control]| among.iter().any(|o| stays(c, o, refused));
     let old: Vec<Control> = controls.iter().collect();
     let kept = |list: &[Control], other: &[Control]| -> Vec<SharedString> {
@@ -2214,12 +2232,12 @@ fn reshape(controls: &VecModel<Control>, fresh: Vec<Control>, refused: bool) -> 
     true
 }
 
-/// Before a reply that builds the rows of a device's page anew (`sync_device`, after a refused
+/// Before a reply that builds rows of a device's page anew (`sync_device`, after a refused
 /// write): the control that has the focus now gets it back in its new row (#655). Not one that
 /// the reply no longer has, or that is off now: it would take the focus from elsewhere when it
 /// comes back, so it's forgotten. One whose row stays keeps the focus by itself: a request for it
 /// would wait, and take the focus whenever its row is new one day (#954).
-fn hand_over_focus(ui: &AppWindow, new: &Device) {
+fn hand_over_focus(ui: &AppWindow, new: &Device, refused: &str) {
     let backend = ui.global::<Backend>();
     let focused = backend.get_focused();
     let mut on = new.controls.iter().filter(|c| !c.disabled);
@@ -2227,9 +2245,11 @@ fn hand_over_focus(ui: &AppWindow, new: &Device) {
     if control.is_none() && focused.starts_with(&format!("{}/", new.id)) {
         backend.set_focused("".into());
     }
+    // A refusal just before may have asked already: its new row doesn't exist until the next frame.
+    let waits = backend.get_refocus() == focused;
     let new_row = control.is_some_and(|c| {
         let old = find(&backend.get_devices(), &new.id, &c.id);
-        !old.is_some_and(|old| stays(&old, &c, true))
+        waits || !old.is_some_and(|old| stays(&old, &c, Some(refused)))
     });
     backend.set_refocus(if new_row { focused } else { "".into() });
     backend.set_pressed("".into()); // its new row stands where the page was kept
@@ -2245,14 +2265,14 @@ fn in_control(focused: &str, device: &str, control: &str) -> bool {
         .is_some_and(|r| r.is_empty() || r.starts_with('/'))
 }
 
-/// `after_write`: this is the worker's reply to a Set, not a periodic refresh.
-fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, after_write: bool) {
+/// `refused`: this is the worker's reply to a change that failed (`Link::refused`), not a
+/// periodic refresh.
+fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, refused: Option<&str>) {
     let Some(old) = devices.row_data(row) else {
         return;
     };
-    // After a failed write, rebuild the rows so widgets drop the value the device refused.
-    // Not on refresh: that would close popups on a device in error every 30 s.
-    let refused = after_write && new.state != DeviceState::Ok;
+    // A failed write rebuilds the row, so the widget drops the value the device refused. A refresh
+    // doesn't: that would close popups on a device in error every 30 s.
     if let Some(controls) = old.controls.as_any().downcast_ref::<VecModel<Control>>()
         && reshape(controls, new.controls.iter().collect(), refused)
     {
@@ -3014,8 +3034,13 @@ mod tests {
         sync_devices(&devices, vec![dev(DeviceState::Error)]);
         assert!(before == options(), "a refresh rebuilt the rows");
         assert_eq!(devices.row_data(0).unwrap().state, DeviceState::Error);
-        sync_device(&devices, 0, dev(DeviceState::Error), true);
-        assert!(before != options());
+        sync_device(&devices, 0, dev(DeviceState::Error), Some("other"));
+        assert!(before == options(), "another control was refused");
+        for refused in ["t", ""] {
+            let before = options();
+            sync_device(&devices, 0, dev(DeviceState::Error), Some(refused));
+            assert!(before != options(), "{refused:?}");
+        }
     }
 
     #[test]
@@ -3125,12 +3150,12 @@ mod tests {
         let ids = |m: &VecModel<Control>| m.iter().map(|c| c.id.to_string()).collect::<Vec<_>>();
         let rows = VecModel::from(vec![c("mode"), c("color"), c("speed")]);
         // Colour goes, then Speed goes and Colour comes back
-        assert!(reshape(&rows, vec![c("mode"), c("speed")], false));
+        assert!(reshape(&rows, vec![c("mode"), c("speed")], None));
         assert_eq!(ids(&rows), ["mode", "speed"]);
-        assert!(reshape(&rows, vec![c("mode"), c("color")], false));
+        assert!(reshape(&rows, vec![c("mode"), c("color")], None));
         assert_eq!(ids(&rows), ["mode", "color"]);
         // the ones that stay swapped places: left for a full rebuild, untouched
-        assert!(!reshape(&rows, vec![c("color"), c("mode")], false));
+        assert!(!reshape(&rows, vec![c("color"), c("mode")], None));
         assert_eq!(ids(&rows), ["mode", "color"]);
         // a choice whose options changed is a new row, not an update
         let choice = |opts: &[&str]| {
@@ -3145,7 +3170,7 @@ mod tests {
             ))
         };
         let rows = VecModel::from(vec![choice(&["a", "b"])]);
-        assert!(reshape(&rows, vec![choice(&["a", "b", "c"])], false));
+        assert!(reshape(&rows, vec![choice(&["a", "b", "c"])], None));
         assert_eq!(rows.row_data(0).unwrap().options.row_count(), 3);
         // a staying row is kept, not rebuilt: its nested model is the same one after another
         // control was inserted before it
@@ -3153,7 +3178,7 @@ mod tests {
         assert!(reshape(
             &rows,
             vec![c("speed"), choice(&["a", "b", "c"])],
-            false
+            None
         ));
         assert!(
             rows.row_data(1).unwrap().options == kept,
@@ -3212,7 +3237,7 @@ mod tests {
                 ..device(state(worker::Status::Ok))
             };
             let devices = VecModel::from(vec![listed]);
-            sync_device(&devices, 0, device(state(read.clone())), true);
+            sync_device(&devices, 0, device(state(read.clone())), Some(""));
             assert!(!devices.row_data(0).unwrap().reading, "{read:?}");
         }
     }
@@ -4059,6 +4084,38 @@ mod tests {
         assert_eq!(h.shown, 20);
         h.fill(); // must stop at 10
         assert_eq!(h.finish(), 0);
+    }
+
+    /// #964: a refusal names the control that was changed, also after merged writes and with the
+    /// next change on its way; a scene's names none.
+    #[test]
+    fn a_refusal_names_its_control() {
+        let mut h = Harness::new();
+        h.paint(5); // #1
+        h.busy();
+        h.count(400); // #2, merged into #3
+        h.count(500); // #3, refused (over 120)
+        h.link.set(MB, "effect", Value::Bool(true)); // #4, refused (wrong kind)
+        h.link.set(MB, "dled1", Value::LedColor(1, [1, 1, 1])); // #5
+        h.link.set("mock:mouse", "dpi", Value::Bool(true)); // #6, refused, on another device
+        h.gate = None;
+        h.link.tx = None;
+        h.worker.join().unwrap();
+        let mut refused = Vec::new();
+        for u in h.updates.try_iter() {
+            if let (Some(c), Update::Device(d)) = (h.link.refused(&u), &u) {
+                refused.push((d.seq, c));
+                let scene = Update::Device(worker::DeviceState {
+                    seq: 99,
+                    ..d.clone()
+                });
+                assert_eq!(h.link.refused(&scene).as_deref(), Some(""));
+            }
+            h.link.replied(&u);
+        }
+        let of = |n, c: &str| (n, c.to_string());
+        assert_eq!(refused, [of(3, "dled1"), of(4, "effect"), of(6, "dpi")]);
+        assert!(h.link.targets.is_empty());
     }
 
     /// Merged writes, Refreshes, failing writes and a command for no device, over two batches:
@@ -5000,9 +5057,12 @@ mod tests {
         use ControlKind::{Choice, KeyMap, PerKey, PerKeyValue};
         for kind in [KeyMap, PerKeyValue, Choice, PerKey] {
             let stages = matches!(kind, KeyMap | PerKeyValue);
-            assert_eq!(stays(&c(kind, "a"), &c(kind, "a"), true), stages);
-            assert!(!stays(&c(kind, "a"), &c(kind, "b"), true));
-            assert!(stays(&c(kind, "a"), &c(kind, "a"), false));
+            for refused in ["c", ""] {
+                assert_eq!(stays(&c(kind, "a"), &c(kind, "a"), Some(refused)), stages);
+            }
+            assert!(!stays(&c(kind, "a"), &c(kind, "b"), Some("other")));
+            assert!(stays(&c(kind, "a"), &c(kind, "a"), Some("other")));
+            assert!(stays(&c(kind, "a"), &c(kind, "a"), None));
         }
     }
 
