@@ -643,6 +643,8 @@ pub struct HyperxDram {
     verified: bool,
     /// Not reported to `take_reconnected` yet: the DIMMs may have booted into their rainbow.
     fresh: bool,
+    /// The mode of a restore that failed: its timers are still in `state`, for this mode only.
+    failed_mode: Option<Value>,
 }
 
 impl HyperxDram {
@@ -719,6 +721,7 @@ impl HyperxDram {
             bus: None,
             verified: false,
             fresh: true,
+            failed_mode: None,
         }
     }
 
@@ -991,7 +994,8 @@ fn scene_plan(scene: &Scene, blocks: &[u8], current: Option<usize>) -> ScenePlan
         }
         // The fast rainbow the user picked (#44). Switching into Rainbow gives it by default; over
         // a slower Rainbow the timer is set first (elsewhere it would resend Comet or Bounce).
-        Scene::Rainbow if current == Some(RAINBOW) => ScenePlan::exact(vec![
+        // Also from an unknown mode, where a failed restore may have left its timer.
+        Scene::Rainbow if current.is_none_or(|m| m == RAINBOW) => ScenePlan::exact(vec![
             bright,
             set("timer", Value::Number(Effect::RAINBOW_TIMER.1 as f32)),
             mode(RAINBOW),
@@ -1076,9 +1080,6 @@ fn change(
         if let Err((landed, e)) = send(&writes) {
             if landed >= writes.len() {
                 *state = next;
-            } else if index(state, "mode").is_none() {
-                // a restore's, for a mode that didn't arrive: not for the next one chosen
-                forget_timers(state);
             }
             return Err(e);
         }
@@ -1119,6 +1120,10 @@ impl Device for HyperxDram {
     }
 
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+        let unknown = |state: &[Control]| control == "mode" && index(state, "mode").is_none();
+        if unknown(&self.state) && self.failed_mode.as_ref().is_some_and(|m| m != value) {
+            forget_timers(&mut self.state);
+        }
         let Self {
             adapter,
             blocks,
@@ -1127,7 +1132,7 @@ impl Device for HyperxDram {
             verified,
             ..
         } = self;
-        change(state, blocks, control, value, |writes| {
+        let changed = change(state, blocks, control, value, |writes| {
             if bus.is_none() {
                 *bus = Some(Box::new(I2c::open(adapter, ADDR).map_err(|e| (0, e))?));
             }
@@ -1149,7 +1154,11 @@ impl Device for HyperxDram {
                 thread::sleep,
             );
             wrote.map_err(|e| (landed, e))
-        })
+        });
+        if unknown(&self.state) {
+            self.failed_mode = Some(value.clone());
+        }
+        changed
     }
 
     /// The DIMMs boot into the factory rainbow (#43). The mode comes last: until it is known the
@@ -1174,6 +1183,7 @@ impl Device for HyperxDram {
         true
     }
     fn forget_shown(&mut self) {
+        self.failed_mode = None;
         forget_timers(&mut self.state);
         for c in self.state.iter_mut().filter(|c| c.id == "mode") {
             if let Kind::Choice { index, .. } = &mut c.kind {
@@ -2132,24 +2142,33 @@ mod tests {
         }
     }
 
-    /// #823: the timing a failed restore leaves behind belongs to an effect that never came.
+    /// #823: the timing a failed restore leaves behind is for its own effect only.
     #[test]
     fn a_failed_restores_timing_isnt_the_next_effects() {
-        let bus = FakeBus {
-            fail_at: Some(2),
-            ..FakeBus::default()
+        let after = |saved, picked: Vec<(String, Value)>| {
+            let bus = FakeBus {
+                fail_at: Some(2),
+                ..FakeBus::default()
+            };
+            let mut d = dram_on(&bus);
+            d.set("brightness", &Value::Number(100.0)).unwrap();
+            d.set("timer", &Value::Number(4500.0)).unwrap();
+            assert!(d.set("mode", &Value::Index(saved)).is_err());
+            d.bus = Some(Box::new(FakeBus::default()));
+            for (control, value) in picked {
+                d.set(&control, &value).unwrap();
+            }
+            number(&d.state, "timer")
         };
-        let mut d = dram_on(&bus);
-        d.set("brightness", &Value::Number(100.0)).unwrap();
-        d.set("timer", &Value::Number(2000.0)).unwrap();
-        assert!(d.set("mode", &Value::Index(COMET)).is_err());
-        let bus = FakeBus::default();
-        d.bus = Some(Box::new(bus.clone()));
-        for (control, value) in d.scene(&Scene::Rainbow).changes {
-            d.set(&control, &value).unwrap();
-        }
-        let log = bus.log.lock().unwrap();
-        assert!(log.contains(&(0xD1, 0x00)) && log.contains(&(0xD2, 0x64)));
+        let pick = |m| {
+            let colour = ("color".to_string(), Value::Color(RED));
+            vec![colour, ("mode".to_string(), Value::Index(m))]
+        };
+        let scene = || scene_plan(&Scene::Rainbow, &[1, 3], None).changes;
+        assert_eq!(after(COMET, pick(RAINBOW)), 100.0);
+        assert_eq!(after(COMET, scene()), 100.0);
+        assert_eq!(after(RAINBOW, scene()), 100.0);
+        assert_eq!(after(COMET, pick(COMET)), 4500.0);
     }
 
     #[test]
