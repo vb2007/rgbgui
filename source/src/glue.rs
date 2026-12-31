@@ -332,10 +332,12 @@ pub struct Place {
 
 /// `None` without a control that has the focus.
 pub fn place(ui: &AppWindow) -> Option<Place> {
+    let window = slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window());
+    window.focus_item.borrow().upgrade()?;
     let backend = ui.global::<Backend>();
     Some(Place {
         page: [backend.get_page_x(), backend.get_page_y()],
-        whole: out_of_sight(ui)?.0 == [0.0; 2],
+        whole: out_of_sight(ui).is_some_and(|(way, _)| way == [0.0; 2]),
     })
 }
 
@@ -353,7 +355,7 @@ fn out_of_sight(ui: &AppWindow) -> Option<([f32; 2], LogicalRect)> {
     // Slint 1.19 has the focus on an item in the control's top left corner: without a width in a
     // button, without any size in a slider
     let at = item.geometry().size;
-    let own = if at.is_empty() {
+    let mut own = if at.is_empty() {
         let ring = if at.height > 0.0 { 0.0 } else { RING };
         in_window(&item.parent_item(STOP)?).inflate(ring, ring)
     } else {
@@ -361,12 +363,20 @@ fn out_of_sight(ui: &AppWindow) -> Option<([f32; 2], LogicalRect)> {
     };
     let size = ui.window().size().to_logical(ui.window().scale_factor());
     let mut pane = LogicalRect::from_size(LogicalSize::new(size.width, size.height));
+    // the outermost that clips is the page's or the list's pane; one in it, as a text field's, goes
+    // with the page and only cuts the control
+    let mut clip = None;
     let mut next = item.parent_item(STOP);
     while let Some(parent) = next {
-        if parent.borrow().as_ref().clips_children() {
-            pane = in_window(&parent).intersection(&pane).unwrap_or_default();
+        if parent.borrow().as_ref().clips_children()
+            && let Some(inner) = clip.replace(in_window(&parent))
+        {
+            own = own.intersection(&inner).unwrap_or(own);
         }
         next = parent.parent_item(STOP);
+    }
+    if let Some(clip) = clip {
+        pane = pane.intersection(&clip)?;
     }
     let way = |start: f32, end: f32, from: f32, to: f32| {
         if end - start > to - from || start < from - 0.5 {

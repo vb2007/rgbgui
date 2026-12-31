@@ -3085,6 +3085,20 @@ async fn popups_keep_the_page(ui: &AppWindow) {
     ui.window().set_maximized(false);
     crate::glue::SIZE.set(None);
     ui.global::<Backend>().set_page_y(0.0);
+    // a text field clips its text: out of the page's sight, that isn't where the page ends
+    resize(1100.0, 6000.0);
+    sleep(PAUSE).await;
+    let field = || by_label(ui, "Search Layer 1 actions");
+    field().single_click(PointerEventButton::Left).await;
+    let low = field().absolute_position().y - 10.0;
+    resize(1100.0, low);
+    let (top, height) = (field().absolute_position().y, field().size().height);
+    assert!(page_y() < 0.0, "the field is out of sight");
+    assert!(
+        top > low - 100.0 && top + height <= low - 23.0,
+        "{top} of {low}"
+    );
+    ui.global::<Backend>().set_page_y(0.0);
     ui.window().set_size(size);
 }
 
