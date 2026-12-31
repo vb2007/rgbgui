@@ -107,7 +107,7 @@ Before 0.55, `hyprland.conf` takes the same binds as `bind = SUPER, F9, exec, rg
 
 - If the app runs, it asks the app to do it. Otherwise it does it itself, with no window.
 - A device that is off when asked is left alone. While the app runs, its settings come back when it comes back on.
-- The app also writes them back when it starts, and after a suspend. It learns of the wake-up from logind, or, without logind, from the clocks within 30 s. The write-back after a suspend hasn't been tried on the real devices yet.
+- The app also writes them back when it starts and, while it runs (in the tray is enough), after a suspend. It learns of the wake-up from logind, or, without logind, from the clocks within 30 s. The write-back after a suspend hasn't been tried on the real devices yet.
 - Its exit code is 0 once it has tried or the app has queued it, even if a device couldn't be restored; 1 if the running app didn't take it or `--apply` couldn't start; and 2 for any other arguments. With no app running, stderr says which device couldn't be restored and why, or that it wasn't found.
 
 On a desktop that runs XDG autostart, `sudo ./install.sh --autostart` sets it up for you ([Install from a release](#install-from-a-release)). In Hyprland 0.55 and later, add this to `~/.config/hypr/hyprland.lua`:
@@ -126,9 +126,9 @@ Before 0.55, add `exec-once = rgbgui --apply` to `hyprland.conf`.
 
 The RAM and the motherboard can't report their lighting or a power loss. Their switch is called "Restore at start and after sleep" and works a little differently from "Restore on reconnect":
 
-- The app writes your last look once each time it starts, after a suspend and on `rgbgui --apply`, even if another program changed the lighting meanwhile. A refresh writes nothing, except a restore that is still due because the first try failed, or because the app couldn't open the device at its start or right after a suspend.
+- The app writes your last look once each time it starts, after a suspend while it runs, and on `rgbgui --apply`, even if another program changed the lighting meanwhile. A refresh writes nothing, except a restore that is still due because the app couldn't open the device at its start or right after a suspend. While the app runs, a restore that fails is tried once more 3 s later; if that fails too, start the app again or run `rgbgui --apply`.
 - The last look is what you last set in the app, by hand or with a scene, per-LED colours included. Resetting the motherboard's lighting leaves nothing to restore.
-- Lighting you set before the app last started, with the switch off, is unknown to the app ("—") and isn't saved. Set it once with the switch on. With the switch off, the RAM's page also shows "—" after a suspend, as its lighting may be gone.
+- Lighting you set before the app last started, with the switch off, is unknown to the app ("—") and isn't saved. Set it once with the switch on: on the RAM's page the effect, and also the colour, the brightness and each LED that still shows "—". With the switch off, the RAM's page also shows "—" after a suspend, as its lighting may be gone.
 - The app can't check that a restore took. It only notices a failed write, and a failed write never changes what is saved.
 - If a saved value can't be read (say, after an edit by hand), that motherboard zone, or the RAM, is left alone until you set a new look, and stderr names the value. Two things don't stop a restore: with an effect speed the app doesn't know, or a number out of range, the rest is restored and that setting stays at its default. The board is only left alone while the chipset accent has no saved look: the accent's first restore after the PC started or slept resets the board's lights, so a zone without a saved look can go dark too.
 

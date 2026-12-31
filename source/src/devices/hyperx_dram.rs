@@ -659,8 +659,10 @@ impl HyperxDram {
         };
         let mut state = vec![
             // first, so it stays under the mouse when the controls of the effect change
-            Control::new("reset", "Reset to factory", Kind::Action)
-                .help("The sticks show the rainbow effect again."),
+            Control::new("reset", "Reset to factory", Kind::Action).help(
+                "The sticks show the rainbow effect again. They also go back to it after a \
+                 full power-off.",
+            ),
             Control::new(
                 "mode",
                 "Effect",
@@ -669,7 +671,11 @@ impl HyperxDram {
                     index: None,
                 },
             )
-            .group("Lighting"),
+            .group("Lighting")
+            .help(
+                "The sticks can't report their lighting: \"\u{2014}\" means not known, and that \
+                 part is neither changed nor saved until you set it.",
+            ),
             Control::new("color", "Colour", Kind::Color(None)).group("Lighting"),
             Control::new(
                 "brightness",
@@ -683,12 +689,13 @@ impl HyperxDram {
                 },
             )
             .group("Lighting"),
-            ms("timer", "Speed timer"),
+            ms("timer", "Speed timer").help("A smaller number is faster."),
             ms("fade_in", "Fade in"),
             ms("fade_out", "Fade out"),
             ms("on_time", "On time"),
             ms("off_time", "Off time"),
-            ms("delay", "Delay"),
+            ms("delay", "Delay")
+                .help("The pauses between beats take turns: one is Off time, the next is Delay."),
             ms("change", "Change time"),
         ];
         for &b in blocks {
