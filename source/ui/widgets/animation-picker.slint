@@ -88,6 +88,7 @@ export component AnimationPicker inherits VerticalLayout {
     if root.mine && Backend.animation.error != "": Text {
         text: Backend.animation.error;
         wrap: word-wrap;
+        min-width: 0px; // a long word breaks, and doesn't widen the page
         color: Theme.danger;
     }
 

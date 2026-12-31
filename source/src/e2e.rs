@@ -1784,6 +1784,25 @@ async fn uploads_and_large_font_steps() {
     assert_eq!(slot(), place, "the error moved the row above it");
     let heard = || backend.get_applied();
     until("the error said", || heard() == backend.get_picture().error).await;
+    // a name without a place to break doesn't widen the page (#1120)
+    let long = format!("/no/{}.gif", "holiday_photo".repeat(15));
+    let end = |label: &str| {
+        let e = by_label(&ui, label);
+        e.absolute_position().x + e.size().width
+    };
+    let loads = [
+        "Load the file for Screen picture",
+        "Load the file for Animation",
+    ];
+    let ends = loads.map(end);
+    backend.invoke_picture_load("mock:keyboard".into(), "screen".into(), (&*long).into());
+    backend.invoke_animation_load("mock:keyboard".into(), "animation".into(), (&*long).into());
+    until("both errors", || {
+        let (picture, animation) = (backend.get_picture().error, backend.get_animation().error);
+        picture.contains(&long) && animation.contains(&long)
+    })
+    .await;
+    assert_eq!(loads.map(end), ends, "the error moved the buttons");
     let png = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/screenshots/about.png");
     backend.invoke_picture_load("mock:keyboard".into(), "screen".into(), png.into());
     until("picture loaded", || backend.get_picture().loaded).await;

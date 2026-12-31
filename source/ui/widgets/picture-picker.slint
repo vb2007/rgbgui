@@ -145,6 +145,7 @@ export component PicturePicker inherits VerticalLayout {
     if root.mine && Backend.picture.error != "": Text {
         text: Backend.picture.error;
         wrap: word-wrap;
+        min-width: 0px; // a long word breaks, and doesn't widen the page
         color: Theme.danger;
     }
 
