@@ -2296,7 +2296,11 @@ async fn closing(ui: AppWindow, connection: crate::glue::Connection) {
         &slint::SharedString::from(slint::platform::Key::UpArrow),
     );
     assert_eq!(page(), shown, "a key reached the page behind the cover");
+    // a resize closes pop-ups only (#1039)
+    let size = ui.window().size();
+    resize(&ui, size.width, size.height - 40);
     let button = by_label(&ui, "Close anyway, dropping the device writes still queued");
+    resize(&ui, size.width, size.height);
     let says = button.accessible_description().unwrap();
     assert!(says.contains("RGB GUI closes when"), "{says}");
     assert_eq!(quits.get(), 0);
@@ -2438,7 +2442,9 @@ async fn closing(ui: AppWindow, connection: crate::glue::Connection) {
     until("the upload to finish", || !uploading()).await;
     barrier(&ui).await;
     assert!(ended().starts_with("Sent "), "{}", ended());
+    resize(&ui, size.width, size.height - 40);
     assert!(!cut_short() && backend.get_unsaved().contains("Mock Mouse"));
+    resize(&ui, size.width, size.height);
     assert_eq!(quits.get(), 7, "quit over an unsaved change");
     keep_open();
     save_mouse();
@@ -3830,6 +3836,13 @@ async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
     barrier(ui).await;
 }
 
+/// A new window size, with what the glue does around Slint's part at a real one.
+fn resize(ui: &AppWindow, width: u32, height: u32) {
+    let was = crate::glue::before_resize(ui, width, height).unwrap();
+    (ui.window()).set_size(slint::PhysicalSize::new(width, height));
+    crate::glue::keep_place(ui, was);
+}
+
 /// A resize closes whatever pop-up is open (#1039): Slint leaves most where they were, so below the
 /// window's new edge one would still have the keyboard. The focus goes back to what opened it, which
 /// stays in sight, and the page moves only for that. With the macro editor open and a GIF loaded.
@@ -3838,12 +3851,7 @@ async fn a_resize_closes_popups(ui: &AppWindow) {
     let tall = ui.window().size();
     let window = i_slint_core::window::WindowInner::from_pub(ui.window());
     let open = || !window.active_popups().is_empty();
-    // around Slint's part, as the glue does at a real one
-    let resize = |width: u32, height: u32| {
-        let was = crate::glue::before_resize(ui, width, height).unwrap();
-        (ui.window()).set_size(slint::PhysicalSize::new(width, height));
-        crate::glue::keep_place(ui, was);
-    };
+    let resize = |width: u32, height: u32| resize(ui, width, height);
     let none = backend.get_picture();
     backend.set_picture(crate::PictureEdit {
         device: "mock:keyboard".into(),
