@@ -1926,11 +1926,20 @@ async fn uploads_and_large_font_steps() {
     // the handler's closer comes from a second guard, so setting it reaches the handler while
     // the serving guard's accept loop still hands requests over
     let closer = first(&other).closer();
+    // a second launch asked whether the window may be hidden; showing it sets it in sight again
+    let asked = std::sync::Arc::new(std::sync::OnceLock::new());
+    let (asks, weak) = (asked.clone(), ui.as_weak());
     guard
         .on_request(crate::request_handler(
             ui.as_weak(),
             closer.clone(),
             connection.sender(),
+            move || {
+                let ui = weak.unwrap();
+                ui.global::<Backend>().set_out_of_sight(true);
+                let _ = asks.set(());
+                true
+            },
         ))
         .unwrap();
     // `send` blocks until answered, and a show is answered from this event loop
@@ -1949,16 +1958,33 @@ async fn uploads_and_large_font_steps() {
     // a launch is shown (`send` takes the show answer as an instance too old for its line).
     // The show is answered from this event loop; under heavy load that can come after the
     // client's 2 s wait, which it reports as "didn't answer": ask again then, for up to 10 s.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let shown = loop {
-        let client = request("");
-        until("show answered", || client.is_finished()).await;
-        match client.join().unwrap() {
-            Err(e) if e.contains("didn't answer") && Instant::now() < deadline => continue,
-            answer => break answer,
-        }
+    let launch = async || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let shown = loop {
+            let client = request("");
+            until("show answered", || client.is_finished()).await;
+            match client.join().unwrap() {
+                Err(e) if e.contains("didn't answer") && Instant::now() < deadline => continue,
+                answer => break answer,
+            }
+        };
+        assert!(shown.as_ref().unwrap_err().contains("too old"), "{shown:?}");
     };
-    assert!(shown.as_ref().unwrap_err().contains("too old"), "{shown:?}");
+    // one that was hidden comes by itself. The second window keeps the loop alive meanwhile.
+    let keepalive = AppWindow::new().unwrap();
+    keepalive.show().unwrap();
+    ui.hide().unwrap();
+    let client = request("");
+    until("the window", || ui.window().is_visible()).await;
+    sleep(Duration::from_millis(400)).await;
+    assert!(ui.window().is_visible() && asked.get().is_none());
+    until("show answered", || client.is_finished()).await;
+    // one that was open, without the focus and out of sight as far as anyone can tell here, is
+    // hidden and shown, once the tray's icon is known to be there (#1016)
+    launch().await;
+    until("the question about the tray", || asked.get().is_some()).await;
+    assert!(ui.window().is_visible() && !ui.global::<Backend>().get_out_of_sight());
+    drop(keepalive);
     // a saved scene by name (#172), looked up when the request arrives; this mock run's
     // settings live in a private demo directory, never the user's. Its own colour, so the
     // closing check below can't mistake it.

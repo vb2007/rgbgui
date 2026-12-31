@@ -108,6 +108,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             ui.as_weak(),
             guard.closer(),
             connection.sender(),
+            connection.icon_there(),
         ))?;
         // after a suspend, the saved settings come back as at a power-on (#82)
         let send = connection.sender();
@@ -177,11 +178,12 @@ fn end_on_signals(ended: impl FnOnce() + Send + 'static, hurry: impl FnOnce() + 
 
 /// Answers the instance socket's requests (#105, #143, #82): a later launch brings the
 /// window forward, a scene or a restore is queued through the Link. Once `closer` is set,
-/// they all hear that rgbgui is closing.
+/// they all hear that rgbgui is closing. For `may_hide` see `glue::insist`.
 fn request_handler(
     window: slint::Weak<AppWindow>,
     closer: instance::Closer,
     send: impl Fn(Command) -> bool + Send + Sync + 'static,
+    may_hide: impl Fn() -> bool + Clone + Send + Sync + 'static,
 ) -> impl Fn(Request) + Send + Sync + 'static {
     move |request| {
         let ack = match request {
@@ -194,7 +196,7 @@ fn request_handler(
             Request::Apply(ack) => return queue(&send, Command::Restore, ack),
         };
         let window = window.clone();
-        let closer = closer.clone();
+        let (closer, may_hide) = (closer.clone(), may_hide.clone());
         // If the event loop has stopped, this never runs and the ack goes unsent: the
         // launch then waits for this instance to exit instead of being told it worked.
         let _ = slint::invoke_from_event_loop(move || {
@@ -205,12 +207,16 @@ fn request_handler(
             }
             if let Some(ui) = window.upgrade() {
                 eprintln!("rgbgui: another launch asked for the window");
+                let shown = ui.window().is_visible();
                 if let Err(e) = glue::bring_forward(&ui) {
                     // no ack: the launch waits for this instance instead of trusting it
                     eprintln!("rgbgui: couldn't show the window: {e}");
                     return;
                 }
                 ack.shown();
+                if shown {
+                    glue::insist(&ui, may_hide);
+                }
             }
         });
     }
@@ -511,7 +517,12 @@ mod tests {
         let (window_closer, closer) = (guard.closer(), guard.closer());
         let send = move |c| tx.send(c).is_ok();
         guard
-            .on_request(request_handler(slint::Weak::default(), closer, send))
+            .on_request(request_handler(
+                slint::Weak::default(),
+                closer,
+                send,
+                || false,
+            ))
             .unwrap();
         let here = || panic!("restored beside a running instance");
         assert_eq!(apply_command(&apply, false, || Ok(dir.clone()), here), 0);
