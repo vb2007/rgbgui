@@ -2416,7 +2416,8 @@ fn picture_news(
     slot: impl Fn(usize) -> SharedString,
 ) -> String {
     let loaded = old.loading && !new.loading;
-    if !new.error.is_empty() && (loaded || new.error != old.error) {
+    // the same one is the warning about a slot's broken picture: a load starts without its own error
+    if !new.error.is_empty() && new.error != old.error {
         new.error.to_string()
     } else if loaded {
         "Picture loaded".into()
@@ -5451,6 +5452,14 @@ mod tests {
         for same in [&idle, &loading, &failed, &uploading, &done] {
             assert_eq!(says(same, same), "", "at every reply");
         }
+        // the warning about a slot's broken picture stands there also while a file loads (#1147)
+        let warned = |p: &PictureEdit| PictureEdit {
+            error: "The upload to Picture 2 broke off".into(),
+            ..p.clone()
+        };
+        let (loading, loaded) = (warned(&loading), warned(&idle));
+        assert_eq!(says(&loading, &loaded), "Picture loaded");
+        assert_eq!(says(&loading, &failed), "Couldn't open x");
     }
 
     #[test]
