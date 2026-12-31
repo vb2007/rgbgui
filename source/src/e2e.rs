@@ -1516,6 +1516,7 @@ async fn popups_mouse_and_closing_steps() {
         count: 2,
         ..none.clone()
     });
+    a_resize_closes_popups(&ui).await;
     let send = connection.sender();
     for (opener, inside) in popups {
         if opener.ends_with("/save") {
@@ -2295,7 +2296,11 @@ async fn closing(ui: AppWindow, connection: crate::glue::Connection) {
         &slint::SharedString::from(slint::platform::Key::UpArrow),
     );
     assert_eq!(page(), shown, "a key reached the page behind the cover");
+    // a resize closes pop-ups only (#1039)
+    let size = ui.window().size();
+    resize(&ui, size.width, size.height - 40);
     let button = by_label(&ui, "Close anyway, dropping the device writes still queued");
+    resize(&ui, size.width, size.height);
     let says = button.accessible_description().unwrap();
     assert!(says.contains("RGB GUI closes when"), "{says}");
     assert_eq!(quits.get(), 0);
@@ -2437,7 +2442,9 @@ async fn closing(ui: AppWindow, connection: crate::glue::Connection) {
     until("the upload to finish", || !uploading()).await;
     barrier(&ui).await;
     assert!(ended().starts_with("Sent "), "{}", ended());
+    resize(&ui, size.width, size.height - 40);
     assert!(!cut_short() && backend.get_unsaved().contains("Mock Mouse"));
+    resize(&ui, size.width, size.height);
     assert_eq!(quits.get(), 7, "quit over an unsaved change");
     keep_open();
     save_mouse();
@@ -3870,6 +3877,121 @@ async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
     barrier(ui).await;
 }
 
+/// A new window size, with what the glue does around Slint's part at a real one.
+fn resize(ui: &AppWindow, width: u32, height: u32) {
+    let was = crate::glue::before_resize(ui, width, height).unwrap();
+    (ui.window()).set_size(slint::PhysicalSize::new(width, height));
+    crate::glue::keep_place(ui, was);
+}
+
+/// A resize closes whatever pop-up is open (#1039): Slint leaves most where they were, so below the
+/// window's new edge one would still have the keyboard. The focus goes back to what opened it, which
+/// stays in sight, and the page moves only for that. With the macro editor open and a GIF loaded.
+async fn a_resize_closes_popups(ui: &AppWindow) {
+    let backend = ui.global::<Backend>();
+    let tall = ui.window().size();
+    let window = i_slint_core::window::WindowInner::from_pub(ui.window());
+    let open = || !window.active_popups().is_empty();
+    let resize = |width: u32, height: u32| resize(ui, width, height);
+    let none = backend.get_picture();
+    backend.set_picture(crate::PictureEdit {
+        device: "mock:keyboard".into(),
+        control: "screen".into(),
+        path: "/a.png".into(),
+        loaded: true,
+        ..none.clone()
+    });
+    let saved = crate::SavedScene {
+        name: "a".into(),
+        ..Default::default()
+    };
+    let scenes = backend.get_saved_scenes();
+    backend.set_saved_scenes(ModelRc::new(VecModel::from(vec![saved])));
+    for opener in [
+        "mock:keyboard/color",
+        "mock:keyboard/mode",
+        "mock:keyboard/reset",
+        "mock:keyboard/macros/step/0/key",
+        "mock:keyboard/macros/save",
+        "mock:keyboard/animation/upload",
+        "Upload the picture to Picture 1",
+        "scenes/saved/0/delete",
+        "About RGB GUI",
+    ] {
+        if opener.ends_with("/save") {
+            // emptied, so saving it asks
+            while backend.get_macro_edit().steps.row_count() > 0 {
+                by_label(ui, "Delete Macro 1 step 1").invoke_accessible_default_action();
+            }
+        }
+        if opener.starts_with("scenes") {
+            press(ui, "scenes");
+        }
+        let button = || {
+            find(ui, opener).or_else(|| ElementHandle::find_by_accessible_label(ui, opener).next())
+        };
+        until(opener, || button().is_some()).await;
+        // the opener low in the window, unless it's near the page's top
+        resize(1100, 6000);
+        settled(ui).await;
+        let y = button().unwrap().absolute_position().y;
+        resize(1100, 700);
+        settled(ui).await;
+        backend.set_page_y((520.0 - y).min(0.0));
+        settled(ui).await;
+        let left = slint::platform::PointerEventButton::Left;
+        button().unwrap().single_click(left).await;
+        until(opener, open).await;
+        resize(1100, 700);
+        sleep(Duration::from_millis(100)).await;
+        assert!(open(), "{opener}: the same size closed it");
+        // lower with the opener still in sight, narrower, and so low that it wouldn't be
+        let end = || {
+            let button = button().expect("the opener is out of sight");
+            button.absolute_position().y + button.size().height
+        };
+        for (width, height) in [(1100, 640), (1000, 640), (1000, 440)] {
+            let (page, before, low) = (backend.get_page_y(), end(), height as f32);
+            resize(width, height);
+            assert!(!open(), "{opener}: open at {width}x{height}");
+            settled(ui).await;
+            assert!(end() <= low, "{opener} ends at {} of {low}", end());
+            if before <= low {
+                assert_eq!(backend.get_page_y(), page, "{opener}: the page moved");
+            }
+            key(ui, "\n");
+            assert!(
+                open(),
+                "{opener}: the focus isn't on it at {width}x{height}"
+            );
+        }
+        // from the tray, a maximized window first gets its usual, lower size
+        resize(1100, 700);
+        backend.set_page_y((520.0 - y).min(0.0));
+        settled(ui).await;
+        key(ui, "\n");
+        assert!(open(), "{opener}: not open before the tray");
+        crate::glue::SIZE.set(Some(slint::LogicalSize::new(1100.0, 440.0)));
+        ui.window().set_maximized(true);
+        crate::glue::bring_forward(ui).unwrap();
+        assert!(!open(), "{opener}: open in the usual size");
+        ui.window().set_maximized(false);
+        crate::glue::SIZE.set(None);
+        crate::glue::PLACE.take(); // no redraw uses it up here
+        resize(1100, 700);
+        key(ui, "\n");
+        assert!(open(), "{opener}: the focus isn't on it after the tray");
+        key(ui, "\u{1b}");
+        until("no pop-up", || !open()).await;
+        ui.window().set_size(tall);
+        sleep(PAUSE).await;
+    }
+    backend.set_picture(none);
+    backend.set_saved_scenes(scenes);
+    select(ui, "mock:keyboard").await;
+    by_label(ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
+}
+
 /// The arrow keys keep the selected device in sight in a list longer than the window (#632).
 async fn device_list_follows(ui: &AppWindow) {
     let size = ui.window().size();
@@ -4635,7 +4757,7 @@ async fn large_font(ui: &AppWindow) {
     assert_eq!(at.width, first().size().width);
     // About fits the smallest window: what it can't show at once scrolls, Close stays in view
     resize(960.0, 440.0);
-    sleep(PAUSE).await; // a new size closes it, a turn later
+    sleep(PAUSE).await; // the room for pop-ups follows the window a turn later
     by_label(ui, "About RGB GUI").invoke_accessible_default_action();
     let end = |label: &str| {
         let e = by_label(ui, label);

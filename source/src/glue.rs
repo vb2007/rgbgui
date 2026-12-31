@@ -224,6 +224,10 @@ fn present(ui: &AppWindow) -> Result<(), slint::PlatformError> {
         .filter(|_| window.is_maximized() || window.is_fullscreen());
     let size = usual.unwrap_or_else(|| window.size().to_logical(window.scale_factor()));
     let maximize = usual.is_some() && window.is_maximized();
+    let hidden = window.with_winit_window(|_| ()).is_none() && size.width > 0.0;
+    if hidden && usual.is_some() {
+        close_popups(ui); // before the size changes, see `before_resize`
+    }
     // a place still waiting is the right one: Slint has moved the page since
     let mut was = PLACE.take().map(|(p, _)| p).or_else(|| place(ui));
     if let Some(p) = was.as_mut().filter(|_| maximize) {
@@ -231,7 +235,7 @@ fn present(ui: &AppWindow) -> Result<(), slint::PlatformError> {
     }
     // two redraws: on X11 the resize comes only inside the first
     PLACE.set(was.map(|p| (p, 2)));
-    if window.with_winit_window(|_| ()).is_none() && size.width > 0.0 {
+    if hidden {
         window.set_size(size);
         MAXIMIZE.set(maximize);
     }
@@ -329,6 +333,17 @@ pub fn place(ui: &AppWindow) -> Option<Place> {
         window: [size.width, size.height],
         control: [control.x, control.y],
     })
+}
+
+/// Before Slint takes a new size (in physical pixels): closes every open pop-up and says where the
+/// page is. Slint 1.19 leaves most pop-ups where they are, so one could be out of sight and still
+/// have the keyboard (#1039). Later than here, one whose opener is then out of sight would give
+/// the focus to the device list.
+pub fn before_resize(ui: &AppWindow, width: u32, height: u32) -> Option<Place> {
+    if ui.window().size() != slint::PhysicalSize::new(width, height) {
+        close_popups(ui);
+    }
+    place(ui)
 }
 
 /// Slint 1.19 scrolls to the focused control at every resize, also when a window is shown again
@@ -1542,10 +1557,18 @@ fn record_callbacks(ui: &AppWindow, state: &Arc<Mutex<MacroState>>) {
             }
             // this comes before Slint sees it; the first of several has the place. A new scale comes
             // first: at the resize after it Slint has the new scale, but the old size in pixels.
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
-                if PLACE.get().is_none() =>
-            {
-                PLACE.set(weak.upgrade().and_then(|ui| place(&ui)).map(|p| (p, 1)));
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(ui) = weak.upgrade() {
+                    let place = match event {
+                        WindowEvent::Resized(size) => before_resize(&ui, size.width, size.height),
+                        _ => {
+                            // a maximized window gets smaller by that without a new size in pixels
+                            close_popups(&ui);
+                            place(&ui)
+                        }
+                    };
+                    PLACE.set(PLACE.get().or(place.map(|p| (p, 1))));
+                }
             }
             WindowEvent::RedrawRequested => {
                 if let Some(ui) = weak.upgrade() {
