@@ -10,7 +10,8 @@ use crate::record;
 use crate::{
     AppWindow, Backend, Control, ControlKind, Device, DeviceState, Key, SavedScene, SceneRow, Tray,
 };
-use i_slint_core::item_tree::{ItemRc, ParentItemTraversalMode};
+use i_slint_core::item_tree::{ItemRc, ItemTreeRc, ParentItemTraversalMode};
+use i_slint_core::items::TextInput;
 use i_slint_core::lengths::{LogicalRect, LogicalSize};
 use rgbgui::config;
 use rgbgui::model::Fit;
@@ -407,11 +408,13 @@ fn out_of_sight(ui: &AppWindow) -> Option<([f32; 2], LogicalRect, LogicalRect)> 
         LogicalRect::new(i.map_to_window(geometry.origin), geometry.size)
     };
     let window = slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window());
-    let item = window.focus_item.borrow().upgrade()?;
+    let opener = opener_of_field(ui);
+    let popup = opener.is_some();
+    let item = opener.or_else(|| window.focus_item.borrow().upgrade())?;
     // Slint 1.19 has the focus on an item in the control's top left corner: without a width in a
     // button, without any size in a slider
     let at = item.geometry().size;
-    let mut own = if at.is_empty() {
+    let mut own = if at.is_empty() && !popup {
         let ring = if at.height > 0.0 { 0.0 } else { RING };
         in_window(&item.parent_item(STOP)?).inflate(ring, ring)
     } else {
@@ -453,12 +456,27 @@ fn out_of_sight(ui: &AppWindow) -> Option<([f32; 2], LogicalRect, LogicalRect)> 
     Some(([x, y], own, pane))
 }
 
+/// The item that an open pop-up belongs to, while a text field in the pop-up has the focus.
+fn opener_of_field(ui: &AppWindow) -> Option<ItemRc> {
+    let window = slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window());
+    let field = window.focus_item.borrow().upgrade()?;
+    field.downcast::<TextInput>()?;
+    let popups = window.active_popups();
+    let popup = popups.last()?;
+    ItemTreeRc::ptr_eq(&popup.component, field.item_tree())
+        .then(|| popup.parent_item.upgrade())
+        .flatten()
+}
+
 /// Before Slint takes a new size (in physical pixels): closes every open pop-up and says where the
 /// page is. Slint 1.19 leaves most pop-ups where they are, so one could be out of sight and still
 /// have the keyboard (#1039). Later than here, one whose opener is then out of sight would give
 /// the focus to the device list.
+/// One with a text field stays if only the height changes: a touch screen's keyboard comes up for
+/// that field and makes the window lower (#1047). Such a pop-up has to follow its opener.
 pub fn before_resize(ui: &AppWindow, width: u32, height: u32) -> Option<Place> {
-    if ui.window().size() != slint::PhysicalSize::new(width, height) {
+    let was = ui.window().size();
+    if was.width != width || was.height != height && opener_of_field(ui).is_none() {
         close_popups(ui);
     }
     place(ui)
@@ -1421,9 +1439,10 @@ pub fn connect(ui: &AppWindow) -> Connection {
                 .led(&d, &c, index(i), rgb(v), shown_leds(&control));
         }
     });
-    let (f, l) = (found.clone(), link.clone());
+    let (f, l, weak) = (found.clone(), link.clone(), ui.as_weak());
     backend.on_fill_leds(move |d, c, v| {
-        if let Some(control) = f(&d, &c) {
+        if let (Some(control), Some(ui)) = (f(&d, &c), weak.upgrade()) {
+            ui.global::<Backend>().set_applied("".into()); // see on_set_selected_keys
             l.lock().unwrap().fill(&d, &control, rgb(v));
         }
     });
@@ -2091,11 +2110,17 @@ impl Link {
         let n = self.sent + 1 - first;
         let noun = if control.of_buttons { "button" } else { "key" };
         let plural = if n == 1 { "" } else { "s" };
+        let text = format!("{}: applied to {n} {noun}{plural}", control.spoken);
+        self.batch_says(device, text);
+    }
+
+    /// What is said once the batch just started on `device` has run (see `Batch::applied`).
+    fn batch_says(&mut self, device: &str, text: String) {
         let said = &mut self.batches.get_mut(device).unwrap().applied;
         if !said.is_empty() {
             said.push_str(". "); // the batch before, still running
         }
-        *said += &format!("{}: applied to {n} {noun}{plural}", control.spoken);
+        *said += &text;
     }
 
     /// Writes every LED of a strip or of the keys, as one batch: one LED's error stays on the
@@ -2106,6 +2131,20 @@ impl Link {
             self.led(device, &control.id, led, rgb, shown_leds(control));
         }
         self.batch(device, first);
+        let n = self.sent + 1 - first;
+        if n == 0 {
+            return; // no LED left once the count on its way has run
+        }
+        let noun = if shown_leds(control).is_some() {
+            "LED"
+        } else {
+            "key"
+        };
+        let plural = if n == 1 { "" } else { "s" };
+        self.batch_says(
+            device,
+            format!("{}: filled {n} {noun}{plural}", control.spoken),
+        );
     }
 
     fn action_pending(&self, device: &str, control: &str, key: usize) -> bool {
@@ -2358,8 +2397,37 @@ fn publish_picture(ui: &AppWindow, state: &PictureState) {
     if both.is_some_and(|(a, b)| a.size() == b.size() && a.as_bytes() == b.as_bytes()) {
         view.preview = shown;
     }
+    let said = picture_news(&backend.get_picture(), &view, |slot| {
+        find(&backend.get_devices(), &view.device, &view.control)
+            .and_then(|c| c.options.row_data(slot))
+            .unwrap_or_default()
+    });
     backend.set_picture(view);
     backend.set_picture_generation(state.generation);
+    if !said.is_empty() {
+        backend.invoke_say(said.into());
+    }
+}
+
+/// What a screen reader hears as the picture picker goes from `old` to `new`: a line on the page
+/// would be silent out of sight, and speak each time it's scrolled to (#1106).
+fn picture_news(
+    old: &crate::PictureEdit,
+    new: &crate::PictureEdit,
+    slot: impl Fn(usize) -> SharedString,
+) -> String {
+    let loaded = old.loading && !new.loading;
+    if !new.error.is_empty() && (loaded || new.error != old.error) {
+        new.error.to_string()
+    } else if loaded {
+        "Picture loaded".into()
+    } else if new.uploading && !old.uploading {
+        format!("Uploading to {}…", slot(index(new.slot)))
+    } else if old.uploading && !new.uploading && new.done {
+        format!("Sent to {}.", slot(index(new.slot)))
+    } else {
+        String::new()
+    }
 }
 
 /// The picture picker's callbacks: loading scales to the control's size; an upload is one
@@ -2455,7 +2523,17 @@ fn animation_callbacks(
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 let mut s = s.lock().unwrap();
                 s.loaded(load, result, frame_time);
-                ui.global::<Backend>().set_animation(s.view());
+                let view = s.view();
+                let said = match view.error.as_str() {
+                    "" => format!("Animation loaded. {}", view.facts),
+                    error => error.into(),
+                };
+                let backend = ui.global::<Backend>();
+                let ended = backend.get_animation().loading && !view.loading;
+                backend.set_animation(view);
+                if ended {
+                    backend.invoke_say(said.into());
+                }
             });
         });
     });
@@ -2747,11 +2825,13 @@ fn merged(old: Control, mut c: Control) -> Control {
 /// see `Link::refused`; any control for "") gets a new one, as its widget shows the refused value,
 /// and the others keep what the user is doing in them (#964). Not one that stages what it writes,
 /// for the keys selected in it: it shows no refused value, and the selection and what was picked
-/// serve the next try (#941).
+/// serve the next try (#941). Nor a strip or a key picture: they paint into the model, which gets
+/// the device's colours back, and a refused "Fill all" is one refusal for each LED (#1106).
 fn stays(a: &Control, b: &Control, refused: Option<&str>) -> bool {
-    let stages = matches!(a.kind, ControlKind::KeyMap | ControlKind::PerKeyValue);
+    use ControlKind::{KeyMap, PerKey, PerKeyValue, Strip};
+    let keeps = matches!(a.kind, KeyMap | PerKeyValue | Strip | PerKey);
     let stale = refused.is_some_and(|c| c.is_empty() || a.id == c);
-    compatible(a, b) && (!stale || stages)
+    compatible(a, b) && (!stale || keeps)
 }
 
 /// Turns `controls` into `fresh` in place (#272): a control that stays keeps its row, updated
@@ -5340,9 +5420,45 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_says_each_result_once() {
+        use crate::PictureEdit;
+        let idle = PictureEdit::default();
+        let loading = PictureEdit {
+            loading: true,
+            ..idle.clone()
+        };
+        let failed = PictureEdit {
+            error: "Couldn't open x".into(),
+            ..idle.clone()
+        };
+        let uploading = PictureEdit {
+            uploading: true,
+            slot: 1,
+            ..idle.clone()
+        };
+        let done = PictureEdit {
+            done: true,
+            slot: 1,
+            ..idle.clone()
+        };
+        let says = |old, new| picture_news(old, new, |i| format!("Picture {}", i + 1).into());
+        assert_eq!(says(&idle, &loading), "");
+        assert_eq!(says(&loading, &idle), "Picture loaded");
+        assert_eq!(says(&loading, &failed), "Couldn't open x");
+        assert_eq!(says(&uploading, &failed), "Couldn't open x", "broken off");
+        assert_eq!(says(&idle, &uploading), "Uploading to Picture 2…");
+        assert_eq!(says(&uploading, &done), "Sent to Picture 2.");
+        assert_eq!(says(&uploading, &idle), "", "refused: the banner says it");
+        for same in [&idle, &loading, &failed, &uploading, &done] {
+            assert_eq!(says(same, same), "", "at every reply");
+        }
+    }
+
+    #[test]
     fn a_fill_is_one_batch() {
         let strip = Control {
             id: "dled1".into(),
+            spoken: "D_LED1".into(),
             kind: ControlKind::Strip,
             value: 3.0,
             ..Default::default()
@@ -5355,6 +5471,7 @@ mod tests {
         link.fill("board", &strip, rgb(Color::from_rgb_u8(0, 0, 255)));
         let batch = &link.batches["board"];
         assert_eq!((batch.first, batch.last, batch.writes.len()), (1, 3, 3));
+        assert_eq!(batch.applied, "D_LED1: filled 3 LEDs");
     }
 
     /// From rgbgui-92: a refusal in the middle of an "Apply to selected keys" stays on the
@@ -5804,18 +5921,18 @@ mod tests {
 
     /// The rest get new rows, and `hand_over_focus` asks for the focus only for those (#954).
     #[test]
-    fn after_a_refusal_only_unchanged_key_maps_and_values_stay() {
+    fn after_a_refusal_only_controls_without_a_value_of_their_own_stay() {
         let c = |kind, option: &str| Control {
             id: "c".into(),
             kind,
             options: model([option.into()]),
             ..Default::default()
         };
-        use ControlKind::{Choice, KeyMap, PerKey, PerKeyValue};
-        for kind in [KeyMap, PerKeyValue, Choice, PerKey] {
-            let stages = matches!(kind, KeyMap | PerKeyValue);
+        use ControlKind::{Choice, KeyMap, PerKey, PerKeyValue, Slider, Strip};
+        for kind in [KeyMap, PerKeyValue, Strip, PerKey, Choice, Slider] {
+            let keeps = !matches!(kind, Choice | Slider);
             for refused in ["c", ""] {
-                assert_eq!(stays(&c(kind, "a"), &c(kind, "a"), Some(refused)), stages);
+                assert_eq!(stays(&c(kind, "a"), &c(kind, "a"), Some(refused)), keeps);
             }
             // a key map's actions may get other names (#1059), but not another number
             let renamed = stays(&c(kind, "a"), &c(kind, "b"), Some("other"));

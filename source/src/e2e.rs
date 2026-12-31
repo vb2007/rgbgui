@@ -1346,6 +1346,8 @@ async fn recording_and_refusals_steps() {
         colors.row_count() == 40 && colors.iter().all(|c| c == rgb(255, 0, 0))
     })
     .await;
+    let heard = || ui.global::<Backend>().get_applied();
+    assert_eq!(heard(), "D_LED1: filled 40 LEDs");
     // each strip keeps its own brush, also over a page change (#740); this page has only one
     // strip, so a second one is shown until the device's next update
     let all = devices(&ui);
@@ -1361,6 +1363,8 @@ async fn recording_and_refusals_steps() {
         brush(strip).invoke_accessible_default_action();
         by_label(&ui, preset).invoke_accessible_default_action();
         crate::glue::close_popups(&ui);
+        let name = preset.trim_start_matches("Preset ");
+        until("the preset said", || heard() == format!("{name} picked")).await;
     }
     let shown = |strip: &str| brush(strip).accessible_value().unwrap();
     assert_eq!([shown("D_LED1"), shown("D_LED2")], ["#0000ff", "#00ff00"]);
@@ -1553,7 +1557,9 @@ async fn popups_mouse_and_closing_steps() {
         count: 2,
         ..none.clone()
     });
+    a_list_stays_with_a_screen_keyboard(&ui).await;
     a_resize_closes_popups(&ui).await;
+    a_list_gives_the_focus_back(&ui).await;
     let send = connection.sender();
     for (opener, inside) in popups {
         if opener.ends_with("/save") {
@@ -1771,12 +1777,19 @@ async fn uploads_and_large_font_steps() {
     let slot = || element(&ui, "mock:keyboard/screen").absolute_position().y;
     let place = slot();
     let missing = format!("/no/such/folder{}.png", "/and/another".repeat(4));
-    backend.invoke_picture_load("mock:keyboard".into(), "screen".into(), missing.into());
+    backend.invoke_picture_load(
+        "mock:keyboard".into(),
+        "screen".into(),
+        missing.as_str().into(),
+    );
     until("picture error", || !backend.get_picture().error.is_empty()).await;
     assert_eq!(slot(), place, "the error moved the row above it");
+    let heard = || backend.get_applied();
+    until("the error said", || heard() == backend.get_picture().error).await;
     let png = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/screenshots/about.png");
     backend.invoke_picture_load("mock:keyboard".into(), "screen".into(), png.into());
     until("picture loaded", || backend.get_picture().loaded).await;
+    until("the load said", || heard() == "Picture loaded").await;
     // Another control's reply leaves the image alone: a new one lays the whole page out anew,
     // which took seconds at "Fill all" with a screen reader on (#1017).
     let loaded = backend.get_picture().preview;
@@ -1796,6 +1809,11 @@ async fn uploads_and_large_font_steps() {
     let file = by_label(&ui, "Screen picture file path");
     file.set_accessible_value("/another.png");
     assert_eq!(can_upload(), Some(false), "it would send {png}");
+    // Enter in an empty field loads nothing, as the greyed Load button (#1106)
+    file.set_accessible_value("");
+    file.single_click(PointerEventButton::Left).await;
+    key(&ui, "\n");
+    assert!(backend.get_picture().loaded, "it dropped the picture");
     file.set_accessible_value(png);
     assert_eq!(can_upload(), Some(true));
     // "Upload…" only asks; Return there presses Cancel, which has the focus, and Escape
@@ -1864,6 +1882,9 @@ async fn uploads_and_large_font_steps() {
     // Cooling down, the screen's control is disabled: neither a load nor an upload goes
     // through, from assistive tech either.
     assert!(control(&ui, "mock:keyboard", "screen").disabled);
+    // the button still has the focus, and Slint passes it the key all the same (#1106)
+    key(&ui, "\n");
+    assert!(!shown("Upload and replace Picture 3"), "it asked");
     backend.invoke_picture_upload("mock:keyboard".into(), "screen".into());
     backend.invoke_picture_load("mock:keyboard".into(), "screen".into(), png.into());
     let p = backend.get_picture();
@@ -1871,6 +1892,10 @@ async fn uploads_and_large_font_steps() {
         !p.uploading && !p.loading && p.done,
         "a disabled screen took a write"
     );
+    until("the picture upload said", || {
+        heard() == "Sent to Picture 3."
+    })
+    .await;
     // and it comes back on its own once the cooldown (1 s) is over: the refresh is stopped
     // here, so only the cooldown's own poll can bring it back
     until("screen usable again", || {
@@ -2671,7 +2696,7 @@ async fn closing(ui: AppWindow, connection: crate::glue::Connection) {
     })
     .await;
     assert!(!asked(), "asked about saved changes");
-    // the same with a refused write in between, which rebuilds the colours' row
+    // the same with a refused write in between
     crate::glue::bring_forward(&ui).unwrap();
     select(&ui, "mock:keyboard").await;
     let red = slint::Color::from_rgb_u8(255, 0, 0);
@@ -3305,7 +3330,8 @@ async fn refusal_keeps_cursor(ui: &AppWindow) {
     };
     for fill in [false, true] {
         select(ui, "mock:motherboard").await;
-        let brush = backend.invoke_strip_brush("mock:motherboard/dled1".into());
+        let swatch = || by_label(ui, "D_LED1 brush colour");
+        let brush = swatch().accessible_value().unwrap();
         set(ui, "mock:motherboard/dled1/count", &count.to_string());
         until("no refusal", || !board()).await;
         frame(ui);
@@ -3315,7 +3341,7 @@ async fn refusal_keeps_cursor(ui: &AppWindow) {
             press_key(Key::Backtab);
         }
         turn().await;
-        backend.invoke_keep_strip_brush("mock:motherboard/dled1".into(), red);
+        swatch().set_accessible_value("#c90203");
         replace(ui, "mock:motherboard", far.clone());
         set(ui, "mock:motherboard/dled1/count", "300");
         until("refused", board).await;
@@ -3332,7 +3358,7 @@ async fn refusal_keeps_cursor(ui: &AppWindow) {
             false => assert_eq!(painted(), [3], "the strip lost its cursor"),
             true => until("Fill all", || painted().len() == count as usize).await,
         }
-        backend.invoke_keep_strip_brush("mock:motherboard/dled1".into(), brush);
+        swatch().set_accessible_value(brush);
     }
     // the count itself, typed (#964)
     set(ui, "mock:motherboard/dled1/count", &count.to_string());
@@ -3614,7 +3640,63 @@ async fn page_starts_at_top(ui: &AppWindow, refresh: impl Fn()) {
         .await;
     }
     select(ui, "mock:mouse").await;
+    // the label and the value leave a slider some room there (#1115)
+    let width = element(ui, "mock:mouse/dpi").size().width;
+    assert!(width > 40.0, "the slider is {width} px wide");
     ui.window().set_size(size);
+}
+
+/// #1076: a row above an open list goes, and its box with it out of sight: it still has the focus
+/// once the list closes.
+async fn a_list_gives_the_focus_back(ui: &AppWindow) {
+    let backend = ui.global::<Backend>();
+    let size = ui.window().size();
+    select(ui, "mock:keyboard").await;
+    barrier(ui).await; // no reply of the worker's comes later
+    ui.window().set_size(slint::LogicalSize::new(1100.0, 600.0));
+    sleep(PAUSE).await;
+    let rows = devices(ui).into_iter().find(|d| d.id == "mock:keyboard");
+    let rows = rows.unwrap().controls;
+    let rows = rows.as_any().downcast_ref::<VecModel<Control>>().unwrap();
+    let above = rows.iter().position(|c| c.id == "keys").unwrap();
+    let keys = rows.row_data(above).unwrap();
+    let id = "mock:keyboard/mode@2";
+    let list = Control {
+        id: "mode@2".into(),
+        ..control(ui, "mock:keyboard", "mode")
+    };
+    rows.insert(above + 1, list);
+    frame(ui);
+    for outside in [false, true] {
+        let top = element(ui, id).absolute_position().y;
+        backend.set_page_y(backend.get_page_y() + 150.0 - top);
+        sleep(PAUSE).await;
+        single_click(ui, id).await;
+        let open = || {
+            let mut options = ElementHandle::find_by_accessible_label(ui, "Static");
+            options.next().is_some()
+        };
+        assert!(open(), "the list didn't open");
+        rows.remove(above); // the box went out of sight then, and wasn't focused again
+        frame(ui);
+        sleep(PAUSE).await;
+        if outside {
+            let at = slint::LogicalPosition::new(1090.0, 5.0);
+            mouse(ui, at, true);
+            mouse(ui, at, false);
+        } else {
+            crate::glue::close_popups(ui);
+        }
+        assert!(!open());
+        sleep(Duration::from_millis(50)).await; // `changed has-focus` runs on the next turn
+        assert_eq!(backend.get_focused(), id, "outside: {outside}");
+        rows.insert(above, keys.clone());
+        frame(ui);
+    }
+    rows.remove(above + 1);
+    backend.set_page_y(0.0);
+    ui.window().set_size(size);
+    sleep(PAUSE).await;
 }
 
 /// The page never stands beyond its end when the window grows or rows go, but rows that are
@@ -4179,7 +4261,10 @@ async fn a_resize_closes_popups(ui: &AppWindow) {
         for (width, height) in [(1100, 640), (1000, 640), (1000, 440)] {
             let (page, before, low) = (backend.get_page_y(), end(), height as f32);
             resize(width, height);
-            assert!(!open(), "{opener}: open at {width}x{height}");
+            // only lower, the list with a search field stays (#1047)
+            let stays = opener.ends_with("/key") && (width, height) != (1000, 640);
+            assert_eq!(open(), stays, "{opener}: at {width}x{height}");
+            crate::glue::close_popups(ui);
             settled(ui).await;
             assert!(end() <= low, "{opener} ends at {} of {low}", end());
             if before <= low {
@@ -4268,6 +4353,74 @@ async fn a_resize_closes_popups(ui: &AppWindow) {
     replace(ui, "mock:keyboard", was);
     select(ui, "mock:keyboard").await;
     by_label(ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
+}
+
+/// A touch screen's keyboard comes up for a search field and makes the window lower: the list of
+/// keys stays open, whole and at its button, with what was typed, and the button stays in sight.
+/// The same as the keyboard goes again (#1047). With the macro editor open.
+async fn a_list_stays_with_a_screen_keyboard(ui: &AppWindow) {
+    let backend = ui.global::<Backend>();
+    let tall = ui.window().size();
+    let window = i_slint_core::window::WindowInner::from_pub(ui.window());
+    let opener = || find(ui, "mock:keyboard/macros/step/0/key");
+    // the list's top and lower end in the window; its own elements measure from it
+    let list = || {
+        let popups = window.active_popups();
+        let i_slint_core::window::PopupWindowLocation::ChildWindow(at) = popups.last()?.location
+        else {
+            panic!("a window of its own");
+        };
+        let component = i_slint_core::item_tree::ItemTreeRc::borrow_pin(&popups.last()?.component);
+        Some((at.y, at.y + component.as_ref().item_geometry(0).size.height))
+    };
+    let search = || by_label(ui, "Search Macro 1 step 1 keys").accessible_value();
+    resize(ui, 1100, 6000);
+    settled(ui).await;
+    let y = opener().unwrap().absolute_position().y;
+    // the button at the window's middle, at its lower edge and near its top
+    for at in [350.0, 640.0, 130.0] {
+        resize(ui, 1100, 700);
+        settled(ui).await;
+        backend.set_page_y(at - y);
+        settled(ui).await;
+        let page = backend.get_page_y();
+        let left = slint::platform::PointerEventButton::Left;
+        opener().unwrap().single_click(left).await;
+        until("the list of keys", || list().is_some()).await;
+        key(ui, "e");
+        for height in [600, 440, 700] {
+            // as in the app: the page goes to its place only at the next redraw
+            let was = crate::glue::before_resize(ui, 1100, height).unwrap();
+            (ui.window()).set_size(slint::PhysicalSize::new(1100, height));
+            settled(ui).await;
+            crate::glue::keep_place(ui, was);
+            settled(ui).await;
+            let low = height as f32;
+            let (top, end) = list().unwrap_or_else(|| panic!("{at}: closed at {height}"));
+            assert!(top >= 0.0 && end <= low, "{at}: {top} to {end} of {low}");
+            assert_eq!(search().as_deref(), Some("e"), "{at}: at {height}");
+            let button = opener().expect("the button is out of sight");
+            let from = button.absolute_position().y;
+            let to = from + button.size().height;
+            assert!(to <= low, "{at}: the button ends at {to} of {low}");
+            assert!(
+                (top - to - 4.0).abs() < 1.5 || (end - from + 4.0).abs() < 1.5 || height == 440,
+                "{at}: the list, {top} to {end}, isn't at its button, {from} to {to}"
+            );
+        }
+        if at < 400.0 {
+            assert_eq!(backend.get_page_y(), page, "{at}: the page moved");
+        }
+        key(ui, "\u{1b}");
+        until("no list", || list().is_none()).await;
+        key(ui, " ");
+        assert!(list().is_some(), "{at}: the focus isn't on the button");
+        // another width closes it, as every pop-up
+        resize(ui, 1000, 700);
+        assert!(list().is_none(), "{at}: open in a narrower window");
+    }
+    ui.window().set_size(tall);
+    settled(ui).await;
 }
 
 /// The arrow keys keep the selected device in sight in a list longer than the window (#632).
@@ -5950,6 +6103,10 @@ async fn animation(ui: &AppWindow) {
         (&*edit.facts, &*edit.time),
         ("All 3 frames are used.", "about 3 seconds")
     );
+    until("the load said", || {
+        backend.get_applied() == "Animation loaded. All 3 frames are used."
+    })
+    .await;
     // The preview plays (200 ms a frame): a new frame only repaints. If it touches the page's
     // layout, every frame costs a new one. A refresh does that rightly, hence three tries.
     let below = element(ui, &format!("{ID}/upload"));
@@ -6000,6 +6157,10 @@ async fn animation(ui: &AppWindow) {
     until("an upload", || now().on).await;
     until("the upload to finish", || !now().on).await;
     assert_eq!(now().text, "Sent 3 frames in the last upload.");
+    until("the animation upload said", || {
+        backend.get_applied() == now().text
+    })
+    .await;
 
     // the rest needs an upload that still runs on a slow machine (#770); which frame is shown
     // depends on how old the first progress is
