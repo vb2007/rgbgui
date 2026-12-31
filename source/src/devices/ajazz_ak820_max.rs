@@ -1480,7 +1480,7 @@ pub fn controls_for(revision: &str, state: &State, host: &Host) -> Vec<Control> 
         let text = if custom {
             "As last set here"
         } else {
-            "Apply in the Custom preset only"
+            "Pick the Custom preset to use them"
         };
         // its help in every preset, so the rows below stay where they are
         let note =
@@ -1771,27 +1771,35 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
             "Actuation point",
             per_key_value(hall, |k| f32::from(k.actuation + 1) / 10.0, TRAVEL, &[]),
         )
-        .group("Switches"),
+        .group("Switches")
+        .help("How far down a key has to go to count as pressed. Default: 1.9 mm."),
         Control::new(
             "hall_release",
             "Release point",
             per_key_value(hall, |k| f32::from(k.release + 1) / 10.0, TRAVEL, &[]),
         )
-        .group("Switches"),
+        .group("Switches")
+        .help("Where a key on its way back up counts as released. Default: 2.9 mm."),
         Control::new(
             "hall_rt_press",
             "Rapid trigger, press",
             per_key_value(hall, |k| f32::from(k.rt_press) / 10.0, RT_STEP, &[]),
         )
         .group("Switches")
-        .help("Used by keys in the Rapid trigger key mode."),
+        .help(
+            "Used by keys in the Rapid trigger key mode: a released key that goes down this far \
+             counts as pressed again. Default: 0.2 mm.",
+        ),
         Control::new(
             "hall_rt_release",
             "Rapid trigger, release",
             per_key_value(hall, |k| f32::from(k.rt_release) / 10.0, RT_STEP, &[]),
         )
         .group("Switches")
-        .help("Used by keys in the Rapid trigger key mode."),
+        .help(
+            "Used by keys in the Rapid trigger key mode: a pressed key that goes up this far \
+             counts as released. Default: 0.2 mm.",
+        ),
         Control::new(
             "debounce",
             "Debounce",
@@ -3246,7 +3254,11 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
         let help = match layer {
             Layer::Tap1 => "Used by mod-tap and DKS keys only. Disabled means no extra action.",
             Layer::Dks3 | Layer::Dks4 => "Used by DKS keys only. Disabled means no extra action.",
-            Layer::Base1 | Layer::Base2 | Layer::Fn => "",
+            Layer::Base1 => "\"The key's own function\" puts a key back, here and on Layer 2.",
+            Layer::Base2 => "",
+            Layer::Fn => {
+                "What a key does while you hold Fn. \"Base layer\" lets it do the same as without Fn."
+            }
         };
         controls.push(
             Control::new(
@@ -3314,7 +3326,10 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
         )
         .group("Macros")
         .help(
-            "Mouse buttons: 1 is left, 2 right, 3 middle, 4 back and 5 forward. A key or button \
+            "To use a saved macro, put it on a key under Keymap: \"repeat\" plays it as often as \
+             \"Repeat\" says, \"toggle\" starts and stops it with a press each, \"while held\" plays it \
+             as long as you hold the key.\n\
+             Mouse buttons: 1 is left, 2 right, 3 middle, 4 back and 5 forward. A key or button \
              that is pressed needs a release after it. A pause of 1 to 127 ms takes less room \
              than no pause.",
         ),
@@ -11397,6 +11412,21 @@ mod tests {
         let custom = helps(CUSTOM_PRESET, 0);
         assert_eq!(custom, helps(0, 0));
         assert_eq!(custom, helps(CUSTOM_PRESET, 4));
+        // the defaults they name are the ones a key's other values are set to
+        let k = HALL_DEFAULT;
+        for (label, mm) in [
+            ("Actuation point", k.actuation + 1),
+            ("Release point", k.release + 1),
+            ("Rapid trigger, press", k.rt_press),
+            ("Rapid trigger, release", k.rt_release),
+        ] {
+            let (_, help) = custom.iter().find(|(l, _)| l == label).unwrap();
+            let default = format!("Default: {:.1} mm.", f32::from(mm) / 10.0);
+            assert!(
+                help.as_ref().unwrap().ends_with(&default),
+                "{label}: {help:?}"
+            );
+        }
     }
 
     #[test]

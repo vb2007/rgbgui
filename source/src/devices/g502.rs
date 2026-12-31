@@ -3070,7 +3070,9 @@ impl<T: Read + Write> Session<T> {
         }
         let macros = Control::new("macros", "Macros", macros).group("Macros");
         v.push(macros.help(
-            "Mouse buttons: 1 is left, 2 right, 3 middle, 4 back and 5 forward. A key or \
+            "A saved macro is on the mouse at once. To use it, put it on a button under Buttons, \
+             then press Save to mouse. \
+             Mouse buttons: 1 is left, 2 right, 3 middle, 4 back and 5 forward. A key or \
              button that is pressed needs a release after it.",
         ));
         if let Some(dir) = &self.shown_backup {
