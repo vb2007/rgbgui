@@ -2425,7 +2425,7 @@ fn picture_news(
 
 /// The picture picker's callbacks: loading scales to the control's size; an upload is one
 /// `Value::Picture`, refused by the model if the slot or size is wrong. A disabled control
-/// (a screen cooling down after an upload) takes neither.
+/// (a screen cooling down after an upload) takes no upload; a load stays on this PC (#1120).
 fn picture_callbacks(
     ui: &AppWindow,
     link: &Arc<Mutex<Link>>,
@@ -2435,9 +2435,7 @@ fn picture_callbacks(
     let backend = ui.global::<Backend>();
     let (weak, s, f) = (ui.as_weak(), state.clone(), found.clone());
     backend.on_picture_load(move |d, c, path| {
-        let Some(control) = f(&d, &c).filter(|c| !c.disabled) else {
-            return;
-        };
+        let Some(control) = f(&d, &c) else { return };
         let Some(load) = s.lock().unwrap().begin_load(&d, &c, &path) else {
             return;
         };
@@ -2494,8 +2492,8 @@ fn animation_callbacks(
     found: impl Fn(&str, &str) -> Option<Control> + Clone + 'static,
 ) {
     let backend = ui.global::<Backend>();
-    let usable = move |d: &str, c: &str| found(d, c).filter(|c| !c.disabled && !c.on);
-    let (weak, s, f) = (ui.as_weak(), state.clone(), usable.clone());
+    let idle = move |d: &str, c: &str| found(d, c).filter(|c| !c.on);
+    let (weak, s, f) = (ui.as_weak(), state.clone(), idle.clone());
     backend.on_animation_load(move |d, c, path| {
         let Some(control) = f(&d, &c) else { return };
         let Some(load) = s.lock().unwrap().begin_load(&d, &c, &path) else {
@@ -2532,7 +2530,7 @@ fn animation_callbacks(
     });
     let (weak, s, l) = (ui.as_weak(), state.clone(), link.clone());
     backend.on_animation_upload(move |d, c| {
-        if usable(&d, &c).is_none() {
+        if idle(&d, &c).is_none_or(|c| c.disabled) {
             return;
         }
         let mut s = s.lock().unwrap();

@@ -14,7 +14,7 @@ export component AnimationPicker inherits VerticalLayout {
     in property <int> pic-width;
     in property <int> pic-height;
     in property <int> max-frames;
-    in property <bool> enabled: true;
+    in property <bool> enabled: true; // see picture-picker.slint
     in property <string> aid;
     // the device's: an upload runs, how much of it is sent (0 to 1), and how it goes or ended
     in property <bool> running;
@@ -27,7 +27,7 @@ export component AnimationPicker inherits VerticalLayout {
     private property <bool> loading: mine && Backend.animation.loading;
     // sent, and not answered by the device yet
     private property <bool> starting: mine && Backend.animation.starting;
-    private property <bool> free: root.enabled && !root.running && !root.starting;
+    private property <bool> free: !root.running && !root.starting;
     private property <length> side: max(root.pic-width, root.pic-height) * 1px;
     spacing: Theme.gap;
     max-width: 640px;
@@ -88,6 +88,7 @@ export component AnimationPicker inherits VerticalLayout {
     if root.mine && Backend.animation.error != "": Text {
         text: Backend.animation.error;
         wrap: word-wrap;
+        min-width: 0px; // a long word breaks, and doesn't widen the page
         color: Theme.danger;
     }
 
@@ -233,7 +234,11 @@ export component AnimationPicker inherits VerticalLayout {
                 Button {
                     text: "Upload";
                     accessible-label: "Upload and replace the animation";
+                    enabled: root.enabled && root.free; // the wait after an earlier upload can begin meanwhile
                     clicked => {
+                        if !self.enabled {
+                            return; // see `upload`
+                        }
                         Backend.animation-upload(root.device, root.control);
                         confirm.close();
                         upload.focus();

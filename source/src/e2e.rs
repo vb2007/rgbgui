@@ -1786,6 +1786,25 @@ async fn uploads_and_large_font_steps() {
     assert_eq!(slot(), place, "the error moved the row above it");
     let heard = || backend.get_applied();
     until("the error said", || heard() == backend.get_picture().error).await;
+    // a name without a place to break doesn't widen the page (#1120)
+    let long = format!("/no/{}.gif", "holiday_photo".repeat(15));
+    let end = |label: &str| {
+        let e = by_label(&ui, label);
+        e.absolute_position().x + e.size().width
+    };
+    let loads = [
+        "Load the file for Screen picture",
+        "Load the file for Animation",
+    ];
+    let ends = loads.map(end);
+    backend.invoke_picture_load("mock:keyboard".into(), "screen".into(), (&*long).into());
+    backend.invoke_animation_load("mock:keyboard".into(), "animation".into(), (&*long).into());
+    until("both errors", || {
+        let (picture, animation) = (backend.get_picture().error, backend.get_animation().error);
+        picture.contains(&long) && animation.contains(&long)
+    })
+    .await;
+    assert_eq!(loads.map(end), ends, "the error moved the buttons");
     let png = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/screenshots/about.png");
     backend.invoke_picture_load("mock:keyboard".into(), "screen".into(), png.into());
     until("picture loaded", || backend.get_picture().loaded).await;
@@ -1871,7 +1890,21 @@ async fn uploads_and_large_font_steps() {
         "the slot choice was lost"
     );
     by_label(&ui, "Upload the picture to Picture 3").invoke_accessible_default_action();
-    by_label(&ui, "Upload and replace Picture 3").invoke_accessible_default_action();
+    // The wait after an earlier upload begins while the question is open: its button is off
+    // until the wait is over, and the question stays (#1120).
+    let confirm = || by_label(&ui, "Upload and replace Picture 3");
+    backend.invoke_picture_upload("mock:keyboard".into(), "screen".into());
+    until("the question's button off", || {
+        confirm().accessible_enabled() == Some(false)
+    })
+    .await;
+    confirm().invoke_accessible_default_action();
+    assert!(!backend.get_picture().uploading, "sent in the wait");
+    until("the question's button on", || {
+        confirm().accessible_enabled() == Some(true)
+    })
+    .await;
+    confirm().invoke_accessible_default_action();
     until("picture sent", || {
         let p = backend.get_picture();
         p.done && !p.uploading
@@ -1879,23 +1912,39 @@ async fn uploads_and_large_font_steps() {
     .await;
     let sent = |slot| backend.invoke_picture_sent("mock:keyboard".into(), "screen".into(), slot, 0);
     assert_eq!((sent(2).size().width, sent(0).size().width), (128, 0));
-    // Cooling down, the screen's control is disabled: neither a load nor an upload goes
-    // through, from assistive tech either.
+    // Cooling down, the screen's control is disabled: no upload goes through, from assistive
+    // tech either.
     assert!(control(&ui, "mock:keyboard", "screen").disabled);
     // the button still has the focus, and Slint passes it the key all the same (#1106)
     key(&ui, "\n");
     assert!(!shown("Upload and replace Picture 3"), "it asked");
     backend.invoke_picture_upload("mock:keyboard".into(), "screen".into());
-    backend.invoke_picture_load("mock:keyboard".into(), "screen".into(), png.into());
     let p = backend.get_picture();
-    assert!(
-        !p.uploading && !p.loading && p.done,
-        "a disabled screen took a write"
-    );
+    assert!(!p.uploading && p.done, "a disabled screen took a write");
+    let upload = by_label(&ui, "Upload the picture to Picture 3");
+    assert_eq!(upload.accessible_enabled(), Some(false));
+    // what stays on this PC works meanwhile: a path being typed kept only its end (#1120)
+    assert!(control(&ui, "mock:keyboard", "animation").disabled);
+    for e in [
+        by_label(&ui, "Screen picture file path"),
+        by_label(&ui, "Load the file for Screen picture"),
+        by_label(&ui, "Screen picture slot"),
+        element(&ui, "mock:keyboard/animation/path"),
+    ] {
+        assert_eq!(
+            e.accessible_enabled(),
+            Some(true),
+            "{:?}",
+            e.accessible_label()
+        );
+    }
     until("the picture upload said", || {
         heard() == "Sent to Picture 3."
     })
     .await;
+    backend.invoke_picture_load("mock:keyboard".into(), "screen".into(), png.into());
+    assert!(backend.get_picture().loading, "a load has to wait");
+    until("loaded in the wait", || backend.get_picture().loaded).await;
     // and it comes back on its own once the cooldown (1 s) is over: the refresh is stopped
     // here, so only the cooldown's own poll can bring it back
     until("screen usable again", || {
