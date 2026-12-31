@@ -2471,11 +2471,13 @@ fn sync_one(devices: &VecModel<Device>, new: Device, refused: Option<&str>) {
 /// Whether `a` can become `b` in place, as one row: the same control, and nothing a widget
 /// would need a fresh instance for. A choice whose option list changed counts as a new control:
 /// a ComboBox keeps its index across a model change, so only a fresh one shows the device's
-/// selection. A key grid's shape is kept in place, so a change makes a new control too.
+/// selection. A key grid's shape is kept in place, so a change makes a new control too. A key map's
+/// actions may change their names, not their number: a macro is empty or not (#1059).
 fn compatible(a: &Control, b: &Control) -> bool {
     a.id == b.id
         && a.kind == b.kind
-        && a.options.iter().eq(b.options.iter())
+        && (a.options.iter().eq(b.options.iter())
+            || a.kind == ControlKind::KeyMap && a.options.row_count() == b.options.row_count())
         && a.grid_rows.iter().eq(b.grid_rows.iter())
         && a.grid_cols.iter().eq(b.grid_cols.iter())
         && a.grid_allowed
@@ -2490,7 +2492,7 @@ fn compatible(a: &Control, b: &Control) -> bool {
 /// and its cells and keys are kept (the last two updated in place); step kinds and
 /// slot names are kept only while unchanged, and a change gets a new model (#245, #276).
 fn merged(old: Control, mut c: Control) -> Control {
-    c.options = old.options;
+    c.options = update_rows(&old.options, c.options, |_, _| {});
     c.running = old.running; // until mark_pending
     // A macro's step kinds feed every step row's kind drop-down: a new list made a ComboBox
     // reassign its index, which broke the row's binding, so after a move it showed the old
@@ -2695,8 +2697,9 @@ fn rows(list: Vec<worker::DeviceState>, first: bool) -> Vec<Device> {
     list.into_iter().map(row).collect()
 }
 
-fn device(d: worker::DeviceState) -> Device {
+fn device(mut d: worker::DeviceState) -> Device {
     let (state, message) = status(&d.status, d.kind);
+    mark_empty_macros(&mut d.controls);
     let mut controls: Vec<Control> = d.controls.into_iter().map(control).collect();
     note_unavailable(&mut controls);
     name_repeats(&mut controls);
@@ -2711,6 +2714,30 @@ fn device(d: worker::DeviceState) -> Device {
         partial: false,
         controls: model(controls),
         reading: false,
+    }
+}
+
+/// Says in the lists of actions which macros are empty, as the macros' own slots do (#1059). A
+/// macro is there under its name, alone or with how it plays: "Macro 4 (repeat)".
+fn mark_empty_macros(controls: &mut [model::Control]) {
+    let empty: Vec<String> = controls
+        .iter()
+        .filter_map(|c| match &c.kind {
+            Kind::Macros { macros, .. } => Some(macros),
+            _ => None,
+        })
+        .flatten()
+        .filter(|m| m.steps.as_ref().is_some_and(Vec::is_empty))
+        .map(|m| m.name.clone())
+        .collect();
+    for c in controls {
+        if let Kind::KeyMap { options, .. } = &mut c.kind {
+            for o in options {
+                if empty.iter().any(|m| m == o.split(" (").next().unwrap()) {
+                    o.push_str(" — empty");
+                }
+            }
+        }
     }
 }
 
@@ -3772,6 +3799,78 @@ mod tests {
         let after = devices.row_data(0).unwrap().controls.row_data(0).unwrap();
         assert!(before == after.options, "options model was replaced");
         assert_eq!(after.index, 1);
+    }
+
+    /// The key maps' lists say which macros are empty, and a macro that gets its first step
+    /// changes its name there without a new row: the selected keys stay (#1059).
+    #[test]
+    fn empty_macros_are_marked_in_the_action_lists_in_place() {
+        let dev = |steps: Option<Vec<model::Step>>| {
+            let slot = |n: u8, steps| model::Macro {
+                name: format!("Macro {n}"),
+                repeat: None,
+                steps,
+                bound: false,
+            };
+            let names = ["Off", "Macro 1 (repeat)", "Macro 10 (repeat)", "Macro 2"];
+            let map = Kind::KeyMap {
+                keys: vec![model::Key {
+                    label: "A".into(),
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1.0,
+                    h: 1.0,
+                    led_index: 0,
+                }],
+                actions: vec![Some(model::Action::Named(1))],
+                options: names.map(String::from).to_vec(),
+                max_keys: 3,
+            };
+            let macros = Kind::Macros {
+                macros: vec![slot(1, steps), slot(2, None)],
+                steps: vec![],
+                buttons: 0,
+                max_bytes: 9,
+                max_total: 9,
+                size: model::MacroSize(|_| 0),
+                keeps_bound: false,
+                keeps_unread: false,
+            };
+            device(worker::DeviceState {
+                controls: vec![
+                    model::Control::new("keys", "Keys", map),
+                    model::Control::new("macros", "Macros", macros),
+                ],
+                id: "d".into(),
+                name: "D".into(),
+                kind: model::DeviceKind::Keyboard,
+                status: worker::Status::Ok,
+                unsaved: None,
+                seq: 1,
+                version: 0,
+            })
+        };
+        let devices = VecModel::from(vec![dev(Some(vec![]))]);
+        let map = || {
+            let controls = devices.row_data(0).unwrap().controls;
+            controls.row_data(0).unwrap()
+        };
+        let names = || map().options.iter().map(String::from).collect::<Vec<_>>();
+        let marked = "Macro 1 (repeat) — empty";
+        assert_eq!(names(), ["Off", marked, "Macro 10 (repeat)", "Macro 2"]);
+        let before = map();
+        let mut key = before.keys.row_data(0).unwrap();
+        assert_eq!(key.text, marked);
+        key.selected = true;
+        before.keys.set_row_data(0, key);
+        sync_devices(&devices, vec![dev(Some(vec![model::Step::Delay(5)]))]);
+        assert_eq!(names()[1], "Macro 1 (repeat)");
+        assert!(before.options == map().options, "a new row");
+        let key = map().keys.row_data(0).unwrap();
+        assert_eq!(
+            (key.text.as_str(), key.selected),
+            ("Macro 1 (repeat)", true)
+        );
     }
 
     /// Slot names keep their model while unchanged, and get a new one when a save changes them,
@@ -5439,7 +5538,14 @@ mod tests {
             for refused in ["c", ""] {
                 assert_eq!(stays(&c(kind, "a"), &c(kind, "a"), Some(refused)), stages);
             }
-            assert!(!stays(&c(kind, "a"), &c(kind, "b"), Some("other")));
+            // a key map's actions may get other names (#1059), but not another number
+            let renamed = stays(&c(kind, "a"), &c(kind, "b"), Some("other"));
+            assert_eq!(renamed, kind == KeyMap);
+            let more = Control {
+                options: model(["a".into(), "b".into()]),
+                ..c(kind, "a")
+            };
+            assert!(!stays(&c(kind, "a"), &more, Some("other")));
             assert!(stays(&c(kind, "a"), &c(kind, "a"), Some("other")));
             assert!(stays(&c(kind, "a"), &c(kind, "a"), None));
         }

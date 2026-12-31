@@ -2640,11 +2640,14 @@ type Source = (Layer, u8);
 impl Actions {
     /// The options as `layer`'s map lists them: the same ones in the same order everywhere, but a
     /// key's name only where its function can go back. In the other maps a search for that key
-    /// would find it, not say where keys are (#781).
+    /// would find it, not say where keys are (#781). What `encode` always refuses in `layer` has no
+    /// name there, so the list leaves it out (#1059).
     pub fn options(&self, layer: Layer) -> Vec<String> {
         let mut options: Vec<String> = NAMED.iter().map(|(n, _)| n.to_string()).collect();
-        if matches!(layer, Layer::Base1 | Layer::Base2) {
-            options[BASE_LAYER] = OWN_FUNCTION.into();
+        match layer {
+            Layer::Base1 | Layer::Base2 => options[BASE_LAYER] = OWN_FUNCTION.into(),
+            Layer::Fn => options[DISABLED].clear(),
+            Layer::Tap1 | Layer::Dks3 | Layer::Dks4 => options[BASE_LAYER].clear(),
         }
         for slot in 0..MACRO_SLOTS {
             for mode in MACRO_MODES {
@@ -12679,6 +12682,25 @@ mod tests {
         }
         assert_eq!(a.options(Layer::Fn)[BASE_LAYER], "Base layer");
         assert_eq!(a.encode(&own, Layer::Fn, 8).unwrap(), [0; 4]);
+    }
+
+    /// #1059: an action without a name isn't listed. Those are the ones a layer never takes.
+    #[test]
+    fn only_what_a_layer_always_refuses_has_no_name() {
+        let a = Actions::default();
+        for layer in [
+            Layer::Base1,
+            Layer::Base2,
+            Layer::Fn,
+            Layer::Tap1,
+            Layer::Dks3,
+            Layer::Dks4,
+        ] {
+            for (i, name) in a.options(layer).iter().enumerate() {
+                let refused = a.encode(&Action::Named(i), layer, 8).is_err();
+                assert_eq!(name.is_empty(), refused, "{layer:?} {i} {name}");
+            }
+        }
     }
 
     /// "Select all" with one key changed: only that one is written, Esc and Fn stop nothing.
