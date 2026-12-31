@@ -793,7 +793,13 @@ fn show_scene(
                     Ok(Err((i, _))) => *i,
                     Err(_) => 0,
                 };
-                accepted = plan.changes[..applied].to_vec();
+                // a choice that was to be made again is a step on the way (the RAM's Off before its
+                // LED colours), not the look to restore (#823)
+                let (landed, rest) = plan.changes.split_at(applied);
+                let step = |(id, v): &&(String, Value)| {
+                    matches!(v, Value::Index(_)) && rest.iter().any(|(later, _)| later == id)
+                };
+                accepted = landed.iter().filter(|c| !step(c)).cloned().collect();
                 let outcome = match ran {
                     Ok(Ok(())) => (Ok(()), None),
                     // the state gets the device's own error, so it reads right (Disconnected)
