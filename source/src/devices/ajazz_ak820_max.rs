@@ -4089,6 +4089,53 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         }
     }
 
+    /// Why the values of a key known only by its mark can't be changed yet; `None` for every
+    /// other key.
+    fn known_by_mark(&self, slot: usize) -> Option<io::Error> {
+        let mark = self.marks.and_then(|m| m.get(slot).copied());
+        let Mark { mode, landed } = mark.filter(|m| m.mode != 0)?;
+        if self.host.hall_key(slot).is_some() {
+            return None;
+        }
+        let last = self.values.get(slot).copied().flatten();
+        let name = MODE_BYTES
+            .iter()
+            .position(|m| *m == mode)
+            .map_or("an advanced mode", |n| HALL_MODES[n]);
+        let key = key_name(slot);
+        let was = if landed {
+            format!("was set to {name} before")
+        } else {
+            format!("may be in {name}")
+        };
+        let last = last.unwrap_or(HALL_DEFAULT);
+        let (lost, then) = match mode {
+            MOD_TAP => (
+                "its hold time isn't",
+                format!(
+                    " (the hold time then starts from {} ms)",
+                    u32::from(last.mod_tap) * 10
+                ),
+            ),
+            DKS if last.dks_maps == [0; 4] => (
+                "its grid isn't",
+                " (the grid then starts from the starting grid)".into(),
+            ),
+            DKS => (
+                "its grid isn't",
+                " (the grid then starts from the one last set here)".into(),
+            ),
+            _ => ("its settings aren't", String::new()),
+        };
+        Some(refusal(
+            io::ErrorKind::Unsupported,
+            format!(
+                "{key} {was}, and {lost} known any more: pick its Key mode again \
+                 first{then}"
+            ),
+        ))
+    }
+
     /// Updates `hall_last`: the last landed records whose mode the marks confirm. Where they
     /// don't, a change failed halfway or another version changed the mode.
     fn recall_hall(&mut self) {
@@ -5362,7 +5409,16 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 let state = self.fresh_switches()?;
                 layer_guard(&state, "switch settings")?;
                 let dks = self.host.hall_key(slot.into()).filter(|k| k.mode == DKS);
-                let (true, Some(key)) = (state.hall_preset == CUSTOM_PRESET, dks) else {
+                let custom = state.hall_preset == CUSTOM_PRESET;
+                let (true, Some(key)) = (custom, dks) else {
+                    // the page may show DKS for it already (#1168)
+                    let marked = self.marks.is_some_and(|m| m[usize::from(slot)].mode == DKS);
+                    if custom
+                        && marked
+                        && let Some(why) = self.known_by_mark(slot.into())
+                    {
+                        return Err(why);
+                    }
                     return Err(refusal(
                         io::ErrorKind::Unsupported,
                         "set the key's mode to DKS (in the Custom preset) first",
@@ -5413,51 +5469,15 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
             (c, Value::KeyValue(slot, v)) if c.starts_with("hall_") => {
                 // a key known only by its mark keeps that mode only through Key mode: a record
                 // built here would send defaults for its hold time or grid, unknown since then
-                let marked = self.marks.and_then(|m| m.get(*slot).copied());
                 let last = self.values.get(*slot).copied().flatten();
                 let unknown = self.host.hall_key(*slot).is_none();
                 if c != "hall_mode" && unknown && self.marks.is_none() {
                     return Err(unreadable_marks(&self.modes_key));
                 }
-                if let Some(Mark { mode, landed }) = marked.filter(|m| m.mode != 0 && unknown)
-                    && c != "hall_mode"
+                if c != "hall_mode"
+                    && let Some(why) = self.known_by_mark(*slot)
                 {
-                    let name = MODE_BYTES
-                        .iter()
-                        .position(|m| *m == mode)
-                        .map_or("an advanced mode", |n| HALL_MODES[n]);
-                    let key = key_name(*slot);
-                    let was = if landed {
-                        format!("was set to {name} before")
-                    } else {
-                        format!("may be in {name}")
-                    };
-                    let last = last.unwrap_or(HALL_DEFAULT);
-                    let (lost, then) = match mode {
-                        MOD_TAP => (
-                            "its hold time isn't",
-                            format!(
-                                " (the hold time then starts from {} ms)",
-                                u32::from(last.mod_tap) * 10
-                            ),
-                        ),
-                        DKS if last.dks_maps == [0; 4] => (
-                            "its grid isn't",
-                            " (the grid then starts from the starting grid)".into(),
-                        ),
-                        DKS => (
-                            "its grid isn't",
-                            " (the grid then starts from the one last set here)".into(),
-                        ),
-                        _ => ("its settings aren't", String::new()),
-                    };
-                    return Err(refusal(
-                        io::ErrorKind::Unsupported,
-                        format!(
-                            "{key} {was}, and {lost} known any more: pick its Key mode again \
-                             first{then}"
-                        ),
-                    ));
+                    return Err(why);
                 }
                 let state = self.fresh_switches_on(0)?;
                 // built on what the key had last. A mode the marks don't confirm isn't sent
@@ -8586,7 +8606,7 @@ mod tests {
     fn a_mode_known_only_by_its_mark_is_shown() {
         let key = format!("marks-{}", std::process::id());
         let mut old = restarted(&key, &[]);
-        for (slot, mode, landed) in [(8, MOD_TAP, true), (9, DKS, true), (10, DKS, false)] {
+        for (slot, mode, landed) in [(8, MOD_TAP, true), (9, DKS, true), (15, DKS, false)] {
             old.mark(slot, Mark { mode, landed }).unwrap();
         }
         let mut dev = restarted(&key, &[]);
@@ -8597,13 +8617,32 @@ mod tests {
             let Kind::PerKeyValue { values, .. } = kind else {
                 unreachable!()
             };
-            [8, 9, 10, 11].map(|slot| Some(values[slot]).filter(|v| !v.is_nan()))
+            [8, 9, 15, 16].map(|slot| Some(values[slot]).filter(|v| !v.is_nan()))
         };
         let modes = [Some(4.0), Some(5.0), None, None];
         assert_eq!(shown(&mut dev, &state, "hall_mode"), modes);
         assert_eq!(shown(&mut dev, &state, "hall_actuation"), [None; 4]);
         let e = dev.set("hall_actuation", &Value::KeyValue(8, 1.5));
         assert!(e.unwrap_err().to_string().contains("was set to Mod-tap"));
+        // the DKS grid gives the same reason, but only for a key marked DKS (#1168)
+        let set_dks = "set the key's mode to DKS (in the Custom preset) first";
+        let again = "and its grid isn't known any more: pick its Key mode again first (the grid \
+                     then starts from the starting grid)";
+        let was = format!("The \"A\" key was set to DKS before, {again}");
+        let may = format!("The \"S\" key may be in DKS, {again}");
+        for (slot, preset, why) in [
+            (9, "9d03", &*was),
+            (15, "9d03", &*may),
+            (8, "9d03", set_dks),
+            (16, "9d03", set_dks),
+            (9, "9d00", set_dks),
+        ] {
+            let mut dev = restarted(&key, &["8500", preset]);
+            let i = KEYS.iter().position(|k| k.led_index == slot).unwrap();
+            let grid = Value::KeyGrid(i, dks_cells([0x2F, 0x01, 0, 0]));
+            assert_eq!(dev.set("hall_dks", &grid).unwrap_err().to_string(), why);
+            assert!(sim_sets(&dev).is_empty());
+        }
         let mut two = state.clone();
         two.profile = 4;
         assert_eq!(shown(&mut dev, &two, "hall2_mode"), [None; 4], "layer 2");
