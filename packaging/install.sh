@@ -199,7 +199,8 @@ else
 fi
 if [ -n "$unit_on" ]; then
     others="rgbgui-apply.service restores your saved device settings at login. To turn it off, run this as
-yourself: systemctl --user disable rgbgui-apply.service"
+yourself: systemctl --user disable rgbgui-apply.service
+Xfce doesn't start that unit: there, only the autostart entry restores them."
 elif [ -n "$read_here" ]; then
     others="On desktops that don't run XDG autostart, such as Hyprland without uwsm, run this as yourself:
 systemctl --user enable rgbgui-apply.service"
@@ -208,7 +209,7 @@ else
 config run this (the README has the lines for Hyprland): $prefix/bin/rgbgui --apply"
 fi
 at_login="$at_login Desktops that
-follow XDG autostart (GNOME, KDE, Xfce, and Hyprland when started with uwsm) run it.
+follow XDG autostart (GNOME, KDE, Xfce, Cinnamon, and Hyprland when started with uwsm) run it.
 $others"
 off="No login autostart: run $again to restore saved settings at login."
 if [ "$user" = root ]; then
@@ -217,7 +218,8 @@ $again"
 fi
 off="$off
 $others"
-if [ -n "$unit_on" ]; then off=$others; fi
+if [ -n "$unit_on" ]; then off="$others To set that up, run:
+$again"; fi
 # The program of another copy in the entry, also inside another command; nothing if it names this one
 # too, as the other path can be a folder or a log then. Read as the user, and only its start, as in
 # uninstall.sh's starts_ours.

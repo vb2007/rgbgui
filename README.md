@@ -66,7 +66,7 @@ sha256sum -c SHA256SUMS-arch
 sudo pacman -U ./rgbgui-*-x86_64.pkg.tar.zst
 ```
 
-pacman doesn't take it straight from a link, because it isn't signed. The package doesn't know your user, so the [fan helper](#fan-helper) also needs `sudo usermod -aG rgbgui <your user name>`, and [restoring settings at login](#restoring-settings-at-login) needs `systemctl --user enable rgbgui-apply.service`. Then log out and back in, or reboot. To update, quit the app and do the same in an empty folder: pacman stops if the old package lies beside the new one. `sudo pacman -R rgbgui` removes the package and keeps your settings and fan curves. It names what else is left.
+pacman doesn't take it straight from a link, because it isn't signed. The package doesn't know your user, so the [fan helper](#fan-helper) also needs `sudo usermod -aG rgbgui <your user name>`, and [restoring settings at login](#restoring-settings-at-login) needs `systemctl --user enable rgbgui-apply.service` (on Xfce, an entry in its own autostart settings instead). Then log out and back in, or reboot. To update, quit the app and do the same in an empty folder: pacman stops if the old package lies beside the new one. `sudo pacman -R rgbgui` removes the package and keeps your settings and fan curves. It names what else is left.
 
 ### Fan helper
 
