@@ -265,7 +265,8 @@ impl Editor {
             slot: self.slot as i32,
             name: m.name.as_str().into(),
             asks_empty: m.bound && !keeps_bound,
-            unread: m.steps.is_none(),
+            // not over steps that stay while the slot loads again: see `observe`
+            unread: m.steps.is_none() && (self.dirty || !self.stays(kind)),
             kept: match m.steps.is_none() && *keeps_unread {
                 false => "",
                 true if macros.iter().all(|m| m.steps.is_none()) => {
@@ -293,6 +294,20 @@ impl Editor {
             recording: false,
             record_note: SharedString::default(),
         }
+    }
+
+    /// Whether the slot was read and no longer is, on a device that reads it again soon.
+    fn stays(&self, kind: &Kind) -> bool {
+        let Kind::Macros {
+            macros,
+            keeps_unread,
+            ..
+        } = kind
+        else {
+            return false;
+        };
+        let unread = macros.get(self.slot).is_some_and(|m| m.steps.is_none());
+        unread && !keeps_unread && self.base.0.is_some()
     }
 
     /// Whether `steps` fit in this slot, as the model checks it.
@@ -419,7 +434,12 @@ impl MacroState {
         }
         // With nothing staged, the editor follows the device: an unread slot ("not read") that has
         // loaded since, or a saved one, shows what the device holds, so a later Save never
-        // overwrites steps the user never saw.
+        // overwrites steps the user never saw. Steps that were read stay while the slots load
+        // again, as after a replug, and the page with them (#1124).
+        let key = (e.device.clone(), e.control.clone());
+        if self.kinds.get(&key).is_some_and(|k| e.stays(k)) {
+            return;
+        }
         let updated = states.iter().any(|d| d.id == e.device);
         if updated && !e.dirty && e.saving.is_none() {
             let (device, control, slot) = (e.device.clone(), e.control.clone(), e.slot);
@@ -841,6 +861,28 @@ mod tests {
         s.observe(&reply(8, Status::Ok, after));
         let e = s.editor.as_ref().unwrap();
         assert!(!e.dirty && e.saving.is_none() && e.steps.len() == 3);
+    }
+
+    #[test]
+    fn an_open_macro_stays_while_its_slots_load_again() {
+        let steps = |s: &MacroState| s.editor.as_ref().unwrap().steps.len();
+        let with = |to: Option<Vec<Step>>| {
+            let mut k = kind();
+            if let Kind::Macros { macros, .. } = &mut k {
+                macros[0].steps = to;
+            }
+            reply(1, Status::Ok, k)
+        };
+        let mut s = state_with(kind());
+        s.open("d", "macros", 0);
+        s.observe(&with(None));
+        assert!(steps(&s) == 2 && !s.view().unread && !s.view().dirty);
+        s.observe(&with(Some(vec![Step::Delay(1)]))); // changed meanwhile
+        assert_eq!(steps(&s), 1);
+        // changed while it loads: that it isn't read is said, and it stays an edit
+        s.observe(&with(None));
+        s.edit(|e| e.insert(0, Step::Delay(5)));
+        assert!(s.view().unread && s.view().dirty);
     }
 
     #[test]
