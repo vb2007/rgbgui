@@ -13,6 +13,7 @@ use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
 use slint::platform::PointerEventButton;
 use slint::{Color, ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
@@ -4751,6 +4752,10 @@ async fn large_font(ui: &AppWindow) {
     fits(ui, "mock:keyboard, built anew");
     barrier(ui).await;
     fits(ui, "mock:keyboard, after a reply");
+    macro_steps_apart(ui).await;
+    desktop_font(Some(29.33));
+    resize(960.0, 40000.0);
+    sleep(PAUSE).await; // the page takes no click right after it moved
     // every key of a picture wider than its box can be reached: the arrow keys, a sideways
     // wheel and a drag on its bar scroll it, and the wheel over it still scrolls the page
     let first = || {
@@ -4882,6 +4887,109 @@ async fn large_font(ui: &AppWindow) {
 }
 
 /// Turns the mock's key layer off as the AK820 does with one that isn't loaded yet, or on again.
+/// The parts of a macro step never lie on each other or outside the step (#1053): every kind with
+/// its longest contents, also in a tile narrower than the page. With Macro 1 open.
+async fn macro_steps_apart(ui: &AppWindow) {
+    let backend = ui.global::<Backend>();
+    let was = backend.get_macro_edit();
+    let longest = |names: ModelRc<slint::SharedString>, codes: ModelRc<i32>| {
+        let all = names.iter().zip(codes.iter());
+        all.max_by_key(|(name, _)| name.chars().count()).unwrap().1
+    };
+    let key = longest(backend.get_keyboard_names(), backend.get_keyboard_codes());
+    let media = longest(backend.get_consumer_names(), backend.get_consumer_codes());
+    let step = |kind: i32, usage: i32| crate::MacroStep {
+        kind,
+        usage,
+        button: 5,
+        ms: 65535,
+        dx: -32768,
+        dy: -32768,
+        ..Default::default()
+    };
+    let steps: Vec<_> = [(0, 4), (0, key), (1, media), (2, 0), (3, 0), (4, 0), (5, 0)]
+        .map(|(kind, usage)| step(kind, usage))
+        .into();
+    let count = steps.len();
+    backend.set_macro_edit(crate::MacroEdit {
+        steps: ModelRc::new(VecModel::from(steps)),
+        ..was.clone()
+    });
+    // left, top, right, bottom
+    let place = |e: &ElementHandle| {
+        let (at, size) = (e.absolute_position(), e.size());
+        [at.x, at.y, at.x + size.width, at.y + size.height]
+    };
+    // each step's place, and its controls' by their names
+    let rows = || {
+        let mut rows = BTreeMap::new();
+        let found = ElementQuery::from_root(ui)
+            .match_descendants()
+            .match_inherits("StepRow")
+            .find_all();
+        for row in found {
+            // the search finds a row more than once
+            rows.entry(place(&row)[1] as i32).or_insert(row);
+        }
+        rows.into_values().map(|row| {
+            let mut parts = BTreeMap::new();
+            for e in row.query_descendants().match_descendants().find_all() {
+                let name = e.accessible_label().filter(|name| name.contains(" step "));
+                if let Some(name) = name {
+                    parts.entry(name.to_string()).or_insert_with(|| place(&e));
+                }
+            }
+            (place(&row), parts)
+        })
+    };
+    for (font, widths) in [
+        (30.0, &[600.0, 700.0, 800.0, 900.0, 960.0][..]),
+        (14.67, &[600.0, 960.0]),
+    ] {
+        desktop_font(Some(font));
+        for &width in widths {
+            ui.window()
+                .set_size(slint::LogicalSize::new(width, 40000.0));
+            backend.set_page_x(0.0);
+            settled(ui).await;
+            let right = rows().next().unwrap().0[2];
+            let mut seen = BTreeSet::new();
+            // what is past the page's edge isn't found: the page's left end, then its right one
+            for end in [0.0, (width - 24.0 - right).min(0.0)] {
+                backend.set_page_x(end);
+                settled(ui).await;
+                let at = format!("{font} px, {width} wide, page at {end}");
+                let mut above = 0.0;
+                let rows: Vec<_> = rows().collect();
+                assert_eq!(rows.len(), count, "{at}");
+                for (row, parts) in rows {
+                    assert!(row[1] >= above, "{at}: a step on the one above");
+                    above = row[3];
+                    for (i, (a, p)) in parts.iter().enumerate() {
+                        assert!(
+                            p[1] >= row[1] && p[3] <= row[3],
+                            "{at}: {a} not in its step"
+                        );
+                        for (b, q) in parts.iter().skip(i + 1) {
+                            let apart =
+                                p[2] <= q[0] || q[2] <= p[0] || p[3] <= q[1] || q[3] <= p[1];
+                            assert!(apart, "{at}: {a} {p:?} on {b} {q:?}");
+                        }
+                    }
+                    seen.extend(parts.into_keys());
+                }
+            }
+            // kind, ↑ ↓ ✕ of each; the fields of two keys, a media key, a button, a delay, a move
+            // and a wheel step
+            let all = 4 * count + 3 * 2 + 2 + 1 + 2 * 2;
+            assert_eq!(seen.len(), all, "{font} px, {width} wide: {seen:?}");
+        }
+    }
+    desktop_font(None);
+    backend.set_page_x(0.0);
+    backend.set_macro_edit(was);
+}
+
 fn layer_off(ui: &AppWindow, off: bool) {
     let rows = devices(ui).into_iter().find(|d| d.id == "mock:keyboard");
     let rows = rows.unwrap().controls;
