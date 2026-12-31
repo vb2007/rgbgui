@@ -355,13 +355,15 @@ impl Light {
     }
 }
 
-/// An open connection plus what is read once, the first time the headset is on.
+/// An open connection plus what is read only until two readings in a row agree, as one can hold
+/// another program's answer (see hidpp's `SW_ID_FIRST`, #1092).
 struct Session<T: Read + Write> {
     hidpp: Hidpp<T>,
     info: Option<Info>,
+    sure: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Info {
     firmware: String,
     /// Band frequencies in Hz.
@@ -451,6 +453,7 @@ impl<T: Read + Write> G733<T> {
             self.session = Some(Session {
                 hidpp: Hidpp::new(io, hidpp::DEVICE_INDEX_WIRED),
                 info: None,
+                sure: false,
             });
         }
         let result = f(self);
@@ -663,7 +666,11 @@ impl<T: Read + Write> G733<T> {
 
     fn write(&mut self, control: &str, value: &Value) -> hidpp::Result<()> {
         let s = self.session.as_mut().expect("open session");
-        let info = s.info()?;
+        // the page's next reading looks again, so a change doesn't wait for it
+        let info = match &s.info {
+            Some(info) => info.clone(),
+            None => s.info()?,
+        };
         if let Some((zone, field)) = control
             .split_once('.')
             .and_then(|(z, f)| ZONES.iter().position(|&(_, id, _)| id == z).map(|i| (i, f)))
@@ -753,7 +760,7 @@ impl<T: Read + Write> Session<T> {
     /// What doesn't change while the node stays open: firmware, EQ bands, effect table.
     /// Read on first use, since a headset that is off answers these with an error.
     fn info(&mut self) -> hidpp::Result<Info> {
-        if let Some(info) = &self.info {
+        if let Some(info) = self.info.as_ref().filter(|_| self.sure) {
             return Ok(info.clone());
         }
         let hidpp = &mut self.hidpp;
@@ -788,6 +795,7 @@ impl<T: Read + Write> Session<T> {
             lighting: table.is_some(),
             read_effect: table.unwrap_or(false),
         };
+        self.sure = self.info.as_ref() == Some(&info);
         self.info = Some(info.clone());
         Ok(info)
     }
@@ -1363,6 +1371,8 @@ mod driver_tests {
         ignore_effect_writes: bool,
         /// Requests after this many are never answered, so the HID++ core times out.
         mute_after: Option<usize>,
+        /// The next answer to this feature's function is another program's.
+        foreign: Option<(u16, u8, Vec<u8>)>,
         /// Every request received: (feature index, function, params).
         log: Vec<(u8, u8, Vec<u8>)>,
     }
@@ -1376,6 +1386,9 @@ mod driver_tests {
         fn answer(&mut self, idx: u8, func: u8, p: &[u8]) -> Result<Vec<u8>, u8> {
             self.log.push((idx, func, p.to_vec()));
             let feature = TABLE[idx as usize];
+            if let Some((.., p)) = self.foreign.take_if(|f| (f.0, f.1) == (feature, func)) {
+                return Ok(p);
+            }
             Ok(match (feature, func) {
                 (0x0000, 0) => {
                     let id = u16::from_be_bytes([p[0], p[1]]);
@@ -1564,6 +1577,39 @@ mod driver_tests {
             ext_caps: 0x0003,
             ..Sim::default()
         }
+    }
+
+    /// Another program's answer in the first reading doesn't stay on the page (#1092).
+    #[test]
+    fn the_first_reading_is_confirmed() {
+        // as text, since an unknown value (NaN) isn't equal to itself
+        let page = |d: &mut G733<_>| format!("{:?}", d.controls().unwrap());
+        let (mut d, _) = g733(baseline());
+        let right = page(&mut d);
+        for (feature, function, answer) in [
+            (0x8070, 0, vec![1]),                         // one zone: no lights
+            (0x8070, 2, vec![1, 0, 0, 0]),                // the other zone's effect: no lights
+            (0x8310, 0, vec![5, 3]),                      // half the bands, a smaller range
+            (0x0003, 1, vec![0, b'B', b'L', b' ', 1, 2]), // another firmware
+        ] {
+            let (mut d, sim) = g733(baseline());
+            sim.lock().unwrap().foreign = Some((feature, function, answer));
+            assert!(page(&mut d) != right, "{feature:04X}: not taken");
+            assert!(page(&mut d) == right, "{feature:04X} stays");
+        }
+        // two readings that agree are enough
+        let (mut d, sim) = g733(baseline());
+        let mut asked = || {
+            sim.lock().unwrap().log.clear();
+            d.controls().unwrap();
+            sim.lock().unwrap().log.len()
+        };
+        let [first, second, third, fourth] = [asked(), asked(), asked(), asked()];
+        assert!(
+            first >= second && second > third,
+            "{first} {second} {third}"
+        );
+        assert_eq!(third, fourth);
     }
 
     #[test]
