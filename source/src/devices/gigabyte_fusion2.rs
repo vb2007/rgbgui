@@ -1219,9 +1219,9 @@ impl Fusion2 {
                 Control::new("reset", "Reset lighting", Kind::Action)
                     .group("Controller")
                     .help(
-                        "Makes every zone dark, Per LED too. It doesn't bring back the board's own \
-                         lighting: after a full power-off, D_LED2 was white and the chipset accent \
-                         orange.",
+                        "Makes every zone dark, Per LED too. The board's own lighting comes back \
+                         only after a full power-off: white on D_LED2, orange on the chipset \
+                         accent.",
                     ),
             );
         }
