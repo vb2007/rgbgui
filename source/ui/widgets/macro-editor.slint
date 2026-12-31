@@ -668,6 +668,49 @@ export component MacroEditor inherits VerticalLayout {
                 }
             }
 
+            // Emptying a macro a key is bound to asks first. The question opens over Save, so that a
+            // double click's second press lands on it, not outside, which would close it (PressGuard).
+            confirm := PopupWindow {
+                width: min(DropDowns.room-x, max(26rem, confirm-body.min-width));
+                height: confirm-body.preferred-height;
+                close-policy: close-on-click-outside;
+                forward-focus: keep;
+
+                confirm-body := ConfirmBody {
+                    consequence := Text {
+                        text: Backend.macro-edit.name + " is bound to a key or button. Saving it empty leaves that key doing nothing.";
+                        wrap: word-wrap;
+                        color: Theme.text;
+                    }
+
+                    // wraps at a large font rather than run past the popup's edge
+                    FlexboxLayout {
+                        spacing: Theme.gap;
+                        alignment: end;
+
+                        // the consequence again, so a screen reader says it with the focus
+                        keep := Button {
+                            text: "Keep the macro";
+                            accessible-id: root.aid + "/keep";
+                            accessible-description: consequence.text;
+                            clicked => {
+                                DropDowns.clicked = true;
+                                confirm.close();
+                            }
+                        }
+
+                        Button {
+                            text: "Save it empty";
+                            clicked => {
+                                DropDowns.clicked = true;
+                                confirm.close();
+                                Backend.macro-save();
+                            }
+                        }
+                    }
+                }
+            }
+
             Button {
                 text: "Discard changes";
                 accessible-label: "Discard the changes to " + Backend.macro-edit.name;
@@ -677,48 +720,6 @@ export component MacroEditor inherits VerticalLayout {
                 clicked => {
                     Backend.macro-discard();
                     Backend.say("Changes discarded");
-                }
-            }
-        }
-
-        // Emptying a macro a key is bound to asks first.
-        confirm := PopupWindow {
-            width: min(DropDowns.room-x, max(26rem, confirm-body.min-width));
-            height: confirm-body.preferred-height;
-            close-policy: close-on-click-outside;
-            forward-focus: keep;
-
-            confirm-body := ConfirmBody {
-                consequence := Text {
-                    text: Backend.macro-edit.name + " is bound to a key or button. Saving it empty leaves that key doing nothing.";
-                    wrap: word-wrap;
-                    color: Theme.text;
-                }
-
-                // wraps at a large font rather than run past the popup's edge
-                FlexboxLayout {
-                    spacing: Theme.gap;
-                    alignment: end;
-
-                    // the consequence again, so a screen reader says it with the focus
-                    keep := Button {
-                        text: "Keep the macro";
-                        accessible-id: root.aid + "/keep";
-                        accessible-description: consequence.text;
-                        clicked => {
-                            DropDowns.clicked = true;
-                            confirm.close();
-                        }
-                    }
-
-                    Button {
-                        text: "Save it empty";
-                        clicked => {
-                            DropDowns.clicked = true;
-                            confirm.close();
-                            Backend.macro-save();
-                        }
-                    }
                 }
             }
         }
