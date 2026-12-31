@@ -1934,6 +1934,13 @@ async fn uploads_and_large_font_steps() {
         confirm().accessible_enabled() == Some(true)
     })
     .await;
+    for leave in ["\u{1b}", "\n"] {
+        let (button, send) = (
+            "Upload the picture to Picture 3",
+            "Upload and replace Picture 3",
+        );
+        left_in_the_wait(&ui, button, send, leave).await;
+    }
     confirm().invoke_accessible_default_action();
     until("picture sent", || {
         let p = backend.get_picture();
@@ -6459,6 +6466,25 @@ async fn load_gif(ui: &AppWindow, frames: i32) {
     std::fs::remove_file(&gif).unwrap();
 }
 
+/// Leaves the open question of an upload's `button` while the screen's wait begins, which turns the
+/// button off: it keeps the focus all the same, so Enter does nothing until the wait is over, and
+/// then asks again (#1177).
+async fn left_in_the_wait(ui: &AppWindow, button: &str, question: &str, leave: &str) {
+    let shown = |label| ElementHandle::find_by_accessible_label(ui, label).count() > 0;
+    let on = |label| by_label(ui, label).accessible_enabled() == Some(true);
+    let backend = ui.global::<Backend>();
+    backend.invoke_picture_upload("mock:keyboard".into(), "screen".into());
+    until("the question's button off", || !on(question)).await;
+    key(ui, leave);
+    assert!(!shown(question), "{leave:?} left it open");
+    assert!(!on(button), "the wait is over already");
+    key(ui, "\n");
+    assert!(!shown(question), "{button}: it asked in the wait");
+    until("the wait to end", || on(button)).await;
+    key(ui, "\n");
+    until("the question again", || shown(question)).await;
+}
+
 /// The animation picker (#319): nothing is sent unasked, an upload shows its progress and can be
 /// cancelled, and other devices take changes meanwhile.
 async fn animation(ui: &AppWindow) {
@@ -6528,6 +6554,12 @@ async fn animation(ui: &AppWindow) {
         !backend.get_animation().starting && !now().on,
         "sent unasked"
     );
+    ask();
+    let (button, question) = ("Upload the animation", "Upload and replace the animation");
+    left_in_the_wait(ui, button, question, "\u{1b}").await;
+    key(ui, "\n");
+    let asked = ElementHandle::find_by_accessible_label(ui, question).count();
+    assert_eq!(asked, 0, "Return on Cancel left it open");
 
     let send =
         || by_label(ui, "Upload and replace the animation").invoke_accessible_default_action();

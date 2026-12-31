@@ -176,8 +176,8 @@ export component AnimationPicker inherits VerticalLayout {
             text: root.running ? "Cancel upload" : "Upload…";
             accessible-label: root.running ? "Cancel the animation upload" : "Upload the animation";
             accessible-id: root.aid + "/upload";
-            // not while the box names another file than the one loaded
-            enabled: root.running || (root.enabled && root.count > 0 && path.text == Backend.animation.path);
+            // not while the box names another file than the one loaded; see picture-picker.slint
+            enabled: root.running || confirm.is-open || (root.enabled && root.count > 0 && path.text == Backend.animation.path);
             clicked => {
                 if root.running {
                     Backend.trigger(root.device, root.control);

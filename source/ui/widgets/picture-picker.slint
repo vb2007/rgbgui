@@ -179,8 +179,9 @@ export component PicturePicker inherits VerticalLayout {
         upload := Button {
             text: root.uploading ? "Uploading…" : "Upload…";
             accessible-label: root.uploading ? "Uploading to " + root.slots[Backend.picture.slot] : "Upload the picture to " + root.slot-name;
-            // not while the box names another file than the one loaded
-            enabled: root.enabled && root.loaded && path.text == Backend.picture.path;
+            // not while the box names another file than the one loaded; but behind its question, or
+            // the focus would go to the next control when that closes
+            enabled: confirm.is-open || (root.enabled && root.loaded && path.text == Backend.picture.path);
             clicked => {
                 // Slint 1.19 passes Enter on to a greyed button that has the focus still
                 if self.enabled && !root.uploading {
