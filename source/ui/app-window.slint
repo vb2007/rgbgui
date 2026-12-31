@@ -567,7 +567,7 @@ export component AppWindow inherits Window {
                 about-button := Button {
                     text: "About RGB GUI";
                     clicked => {
-                        about-button.focus(); // see fit-combobox.slint, show-list
+                        about-button.focus(); // see fit-combobox.slint, show-list, and #470
                         about.show();
                     }
                 }
@@ -715,6 +715,35 @@ export component AppWindow inherits Window {
             close => {
                 about.close();
             }
+        }
+    }
+
+    // A click in a list or a question has closed it (#1118): a double click's second one would
+    // press what lay underneath. So the mouse does nothing until it has moved away, or for half a
+    // second. Keys, assistive tech and the wheel work at once.
+    if DropDowns.clicked: TouchArea {
+        property <bool> seen;
+        property <length> from-x;
+        property <length> from-y;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                root.ignored-presses += 1;
+            } else if !seen {
+                seen = true;
+                from-x = self.mouse-x;
+                from-y = self.mouse-y;
+            } else if abs(self.mouse-x - from-x) > 8px || abs(self.mouse-y - from-y) > 8px {
+                DropDowns.clicked = false;
+            }
+        }
+    }
+
+    // not in the guard, which starts to exist only with the next frame or event
+    Timer {
+        interval: 500ms;
+        running: DropDowns.clicked;
+        triggered => {
+            DropDowns.clicked = false;
         }
     }
 
