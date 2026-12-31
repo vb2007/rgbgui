@@ -156,11 +156,19 @@ printf '#!/bin/sh\nif [ "$*" = "-c %%d /usr/local" ]; then echo 99999; else exec
 chmod +x /tmp/stat; mv /tmp/stat /tmp/stub/stat
 ./install.sh >/tmp/out 2>&1; boot "another device number" "0 1"
 way() { is "$1" "$(tail -n 2 /tmp/out | tr '\n' ';')" "$2"; }
-way "root" "SUDO_USER=<your user name> ./uninstall.sh;SUDO_USER=<your user name> ./install.sh --prefix /usr;"
-SUDO_USER=tester SUDO_COMMAND=./install.sh ./install.sh --autostart >/tmp/out 2>&1; way "sudo, --autostart" "sudo ./uninstall.sh;sudo ./install.sh --prefix /usr --autostart;"
-SUDO_USER=tester SUDO_COMMAND=./install.sh ./install.sh >/tmp/out 2>&1; way "sudo, the autostart is on" "sudo ./uninstall.sh;sudo ./install.sh --prefix /usr --autostart;"
-SUDO_USER=tester SUDO_COMMAND=./install.sh ./install.sh --no-autostart >/tmp/out 2>&1; way "sudo, --no-autostart" "sudo ./uninstall.sh;sudo ./install.sh --prefix /usr;"
-SUDO_USER=tester ./uninstall.sh >/dev/null 2>&1; ./install.sh --prefix /usr >/tmp/out 2>&1; boot "in /usr" "1 0"; ./uninstall.sh --prefix /usr >/dev/null 2>&1
+way "root" "SUDO_USER=<your user name> ./install.sh --prefix /usr;SUDO_USER=<your user name> ./uninstall.sh;"
+is "still sends into a reboot" "$(grep -c "a reboot is surest" /tmp/out || true)" 0
+SUDO_USER=tester SUDO_COMMAND=./install.sh ./install.sh >/tmp/out 2>&1; way "sudo" "sudo ./install.sh --prefix /usr;sudo ./uninstall.sh;"
+echo "-- the printed commands, typed: what restores the settings at login stays (#1046)"
+wants=/home/tester/.config/systemd/user/graphical-session.target.wants
+runuser -u tester -- mkdir -p $wants; runuser -u tester -- ln -s /usr/local/lib/systemd/user/rgbgui-apply.service $wants/
+SUDO_USER=tester ./install.sh --autostart >/tmp/out 2>&1; tail -n 2 /tmp/out >/tmp/typed; cat /tmp/typed; sh -e /tmp/typed >/tmp/out 2>&1 || bad "THEY FAILED"
+is "told of the copy in /usr/local" "$(grep -c "it's the one that starts" /tmp/out || true)" 1
+is "programs" "$(ls /usr/bin/rgbgui /usr/local/bin/rgbgui 2>/dev/null)" /usr/bin/rgbgui
+is "entry" "$(grep ^Exec= /home/tester/.config/autostart/rgbgui-apply.desktop)" "Exec=/usr/bin/rgbgui --apply"
+if test -L $wants/rgbgui-apply.service; then echo "the unit is still on"; else bad "THE UNIT IS OFF"; fi
+./install.sh --prefix /usr >/tmp/out 2>&1; boot "in /usr" "1 0"; is "alone there, told of another copy" "$(grep -c "it's the one that starts" /tmp/out || true)" 0
+SUDO_USER=tester ./uninstall.sh --prefix /usr >/dev/null 2>&1; is "links left" "$(find /home/tester/.config/systemd -name 'rgbgui*' 2>/dev/null)" ""
 mv /usr/local /var/usrlocal; ln -s /var/usrlocal /usr/local; ./install.sh >/tmp/out 2>&1; boot "a link into /var" "1 0"
 ./uninstall.sh >/dev/null 2>&1; rm /usr/local /tmp/stub/stat; mv /var/usrlocal /usr/local
 echo "== an app that is still running is the old version (#538)"
