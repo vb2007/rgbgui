@@ -235,8 +235,7 @@ fn present(ui: &AppWindow) -> Result<(), slint::PlatformError> {
     if hidden && usual.is_some() {
         close_popups(ui); // before the size changes, see `before_resize`
     }
-    // a place still waiting is the right one: Slint has moved the page since
-    let mut was = PLACE.take().map(|(p, _)| p).or_else(|| place(ui));
+    let mut was = waiting(ui).map(|(p, _)| p).or_else(|| place(ui));
     if let Some(p) = was.as_mut().filter(|_| maximize) {
         p.whole = [false; 2]; // only a step: what's out of sight in it stays there
     }
@@ -378,19 +377,31 @@ fn withdraw(ui: &AppWindow) -> Result<(), Box<dyn std::error::Error>> {
 /// Where the page stands.
 #[derive(Clone, Copy)]
 pub struct Place {
-    page: [f32; 2],
+    /// `None`: where it is by then.
+    page: Option<[f32; 2]>,
     /// Whether a resize may move the page for the focused control, sideways and down: it was
     /// wholly in sight, or for down only cut off at a side (#1082).
     whole: [bool; 2],
+}
+
+fn page(ui: &AppWindow) -> [f32; 2] {
+    let backend = ui.global::<Backend>();
+    [backend.get_page_x(), backend.get_page_y()]
+}
+
+/// A place still waiting for its redraw, before Slint moves the page: it's the right one.
+fn waiting(ui: &AppWindow) -> Option<(Place, u8)> {
+    let (mut place, times) = PLACE.take()?;
+    place.page = place.page.or(Some(page(ui)));
+    Some((place, times))
 }
 
 /// `None` without a control that has the focus.
 pub fn place(ui: &AppWindow) -> Option<Place> {
     let window = slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window());
     window.focus_item.borrow().upgrade()?;
-    let backend = ui.global::<Backend>();
     Some(Place {
-        page: [backend.get_page_x(), backend.get_page_y()],
+        page: Some(page(ui)),
         whole: out_of_sight(ui).map_or([false; 2], |(way, own, pane)| {
             [way == [0.0; 2], way[1] == 0.0 && own.intersects(&pane)]
         }),
@@ -492,7 +503,8 @@ pub fn keep_place(ui: &AppWindow, was: Place) {
         ui.global::<Backend>().set_page_x(page[0]);
         ui.global::<Backend>().set_page_y(page[1]);
     };
-    to(was.page);
+    let page = was.page.unwrap_or_else(|| page(ui));
+    to(page);
     let Some((way, at, _)) = out_of_sight(ui) else {
         return;
     };
@@ -500,10 +512,18 @@ pub fn keep_place(ui: &AppWindow, was: Place) {
     if [x, y] == [0.0; 2] {
         return;
     }
-    to([was.page[0] + x, was.page[1] + y]);
+    to([page[0] + x, page[1] + y]);
     if out_of_sight(ui).is_some_and(|(_, now, _)| now == at) {
-        to(was.page); // it isn't on the page
+        to(page); // it isn't on the page
     }
+}
+
+/// What stands above the open page's controls and changes its height with a reply.
+fn above(ui: &AppWindow) -> Option<(SharedString, DeviceState, SharedString, bool)> {
+    let backend = ui.global::<Backend>();
+    let shown = usize::try_from(backend.get_selected()).ok()?;
+    let d = backend.get_devices().row_data(shown)?;
+    (!backend.get_scenes_page()).then_some((d.id, d.state, d.message, d.reading))
 }
 
 fn focus(ui: &AppWindow) -> Option<()> {
@@ -1169,6 +1189,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
         };
         let banner = message_shown(&ui);
         let running: Vec<SharedString> = devices.iter().filter(uploading).map(|d| d.id).collect();
+        let (was_above, at) = (above(&ui), place(&ui));
         match update {
             Update::Devices(list) => {
                 // any list, an empty one too, ends "Looking for devices…"
@@ -1215,6 +1236,17 @@ pub fn connect(ui: &AppWindow) -> Connection {
         let mut link = l.lock().unwrap();
         mark_pending(&model, &link);
         hold_batch_errors(devices, &link);
+        // a message that comes would push the focused control out of sight (#1126)
+        if let (Some(was), Some(now), Some(at)) = (was_above, above(&ui), at)
+            && was != now
+            && was.0 == now.0
+        {
+            // two redraws: a refused control has its new row only after the first
+            let new = Place { page: None, ..at };
+            let (place, times) = PLACE.get().unwrap_or((new, 0));
+            PLACE.set(Some((place, times.max(2))));
+            ui.window().request_redraw();
+        }
         let batch = Some(std::mem::take(&mut link.applied)).filter(|s| !s.is_empty());
         // one sentence for each reply: what the user did last says more than the lines it changed
         let said = batch.map(SharedString::from).or(ended).or(saved);
@@ -1807,7 +1839,7 @@ fn record_callbacks(ui: &AppWindow, state: &Arc<Mutex<MacroState>>) {
                             place(&ui)
                         }
                     };
-                    PLACE.set(PLACE.get().or(place.map(|p| (p, 1))));
+                    PLACE.set(waiting(&ui).or(place.map(|p| (p, 1))));
                 }
             }
             WindowEvent::RedrawRequested => {
