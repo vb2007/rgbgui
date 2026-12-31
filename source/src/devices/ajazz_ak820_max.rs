@@ -4472,10 +4472,18 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 // the last
                 let (link, _) = self.link()?;
                 let stored = read_picture(link)?;
+                // read again before it's replaced: the answers name no picture (#1083)
+                let sure = stored[..] == colors[..] || same_keys(&stored, &read_picture(link)?);
                 if !self.picture_selected(number)? {
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
                         "the keyboard shows another picture",
+                    ));
+                }
+                if !sure {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "the picture read differently the second time",
                     ));
                 }
                 if stored[..] == colors[..] {
@@ -4768,7 +4776,18 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         let why = match &self.shown_macros[usize::from(slot)] {
             _ if same_macro(new, &now) => return Ok(None),
             Some(shown) if same_macro(shown, &now) => return Ok(Some(now)),
-            Some(_) => "has changed on the keyboard",
+            Some(shown) => {
+                // an empty answer may be another program's, and the next save replaces the slot
+                // unseen: what the page showed is saved now, or stays loaded (#1083)
+                if macro_is_empty(&now) {
+                    let shown = shown.clone();
+                    self.backup_again(&format!("macro-{:02}", slot + 1), &shown)
+                        .inspect_err(|_| {
+                            self.stored.macros[usize::from(slot)] = Some(shown.clone())
+                        })?;
+                }
+                "has changed on the keyboard"
+            }
             None => "wasn't loaded yet",
         };
         Err(refusal(
@@ -5208,8 +5227,29 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 // the keys the user didn't set keep the colour they have now
                 let (link, _) = self.link()?;
                 let stored = read_picture(link).inspect_err(|_| self.drop_link())?;
+                // read again if it isn't what the page shows: the answers name no picture, so they
+                // can be another program's (#1083)
+                let known = self.host.picture_stored.as_ref();
+                let mut sure = known.is_some_and(|k| same_keys(k, &stored));
+                if !sure {
+                    let (link, _) = self.link()?;
+                    let again = read_picture(link).inspect_err(|_| self.drop_link())?;
+                    sure = same_keys(&stored, &again);
+                }
                 if !self.picture_selected(picture)? {
                     return Err(no(picture_changed(picture)));
+                }
+                if !sure {
+                    self.picture_read = false;
+                    return Err(no(refusal(
+                        io::ErrorKind::Other,
+                        format!(
+                            "{} read differently the second time, so your key colours weren't \
+                             uploaded: close other programs that use the keyboard, then apply them \
+                             again",
+                            picture_name(picture)
+                        ),
+                    )));
                 }
                 let shown = self.host.picture_stored.take();
                 self.show_picture(stored.clone());
@@ -7123,6 +7163,10 @@ mod tests {
         answers(dev, &[PICTURE_1]);
         let replies = &mut dev.link.as_mut().unwrap().0.transport.replies;
         replies.extend(stored_picture(stored));
+        let known = &dev.host.picture_stored;
+        if !known.as_ref().is_some_and(|k| same_keys(k, &[stored; 128])) {
+            replies.extend(stored_picture(stored)); // read again
+        }
         replies.extend([hex(PICTURE_1), hex(after)]);
     }
 
@@ -7174,7 +7218,7 @@ mod tests {
         // changed after picture mode was selected
         let mut dev = sim_picture();
         let mut replies = vec![WAVE];
-        replies.extend(["80010d", "0102", "0102"].repeat(6));
+        replies.extend(["80010d", "0102", "0102"].repeat(12));
         replies.push(PICTURE_2);
         answers(&mut dev, &replies);
         let e = dev.set("keys_apply", &Value::Trigger).unwrap_err();
@@ -7184,7 +7228,7 @@ mod tests {
         let mut dev = sim_picture();
         dev.host.picture[7] = None;
         let mut replies = vec![PICTURE_1];
-        replies.extend(["80010d", "0102", "0102"].repeat(6));
+        replies.extend(["80010d", "0102", "0102"].repeat(12));
         replies.push(PICTURE_2);
         answers(&mut dev, &replies);
         let e = dev.set("keys_apply", &Value::Trigger).unwrap_err();
@@ -9361,6 +9405,13 @@ mod tests {
         assert_eq!(saved, None);
         assert_eq!(sim_sets(&dev), [op::SET_LEDPARAM], "the same picture stays");
         assert_eq!(dev.restore_note, "Changes restored: 1");
+        // one that differs is read twice, and stays if the two readings differ (#1083)
+        let unsure = [&other[..], &pages([0; 3])].concat();
+        let (r, dev, saved) = run(&unsure, &[PICTURE_1; 2]);
+        r.unwrap();
+        assert_eq!((sim_sets(&dev), saved), (vec![op::SET_LEDPARAM], None));
+        assert_eq!(dev.restore_note, "Changes restored: 1, refused: 1");
+        let other = [&other[..], &other].concat();
         let (r, dev, saved) = run(&other, &[PICTURE_1; 2]);
         r.unwrap();
         let replaced = ("picture-1.bin".to_string(), [7; USERPIC_BYTES].to_vec());

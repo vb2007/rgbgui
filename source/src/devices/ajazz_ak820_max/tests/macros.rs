@@ -211,7 +211,7 @@ fn an_equal_slot_needs_no_second_save() {
 }
 
 /// #1063: a macro that reads empty all at once may be another program's answer, so it's no
-/// "nothing to lose" until the page shows it so. Then it's written with no backup.
+/// "nothing to lose": what the page showed is saved before the next save can replace it (#1083).
 #[test]
 fn a_macro_that_reads_empty_all_at_once_is_not_replaced_unseen() {
     let new = steps(5, 1);
@@ -226,7 +226,25 @@ fn a_macro_that_reads_empty_all_at_once_is_not_replaced_unseen() {
     assert_eq!(page(&mut dev), Some(vec![]), "the page shows it");
     save(&mut dev, &new).unwrap();
     assert!(wrote(&dev));
-    assert!(backups(dev.backup_dir.clone().unwrap()).is_empty());
+    let saved = backups(dev.backup_dir.clone().unwrap());
+    assert_eq!(saved, [("macro-04.bin".into(), blob(&steps(4, 1)))]);
+}
+
+/// #1083: with no backup of it, the macro shown stays loaded, so the next save is refused too.
+#[test]
+fn a_macro_shown_is_not_forgotten_without_a_backup() {
+    let [old, new] = [4, 5].map(|k| steps(k, 1));
+    let mut dev = showing(&old, vec![read(&blob(&[])).repeat(2)]);
+    let dir = dev.backup_dir.clone().unwrap();
+    std::fs::write(dir.join("file"), b"").unwrap();
+    dev.backup_dir = Some(dir.join("file/inside"));
+    for _ in 0..2 {
+        let e = save(&mut dev, &new).unwrap_err().to_string();
+        assert!(e.contains("file/inside"), "{e}");
+        assert!(!wrote(&dev));
+        assert_eq!(page(&mut dev).as_ref(), Some(&old), "still shown");
+    }
+    backups(dir);
 }
 
 /// #1063: the same in a restore, which goes on: what was loaded is saved before it's replaced.
