@@ -97,7 +97,7 @@ Good to know:
 
 ## Scenes
 
-The **Scenes** page, at the top of the device list, shows one lighting look on every device at once: off, one colour, a rainbow or two colours. Each device shows it the closest way it can, and the page lists what each one did. On the G502 a scene is an [unsaved change](#mouse-logitech-g502-lightspeed). The Steam Controller doesn't take part: its light has only a brightness, no colour. Up to 20 scenes can be saved under a name; saved scenes also show in the tray menu and work from the command line.
+The **Scenes** page, at the top of the device list, shows one lighting look on every device at once: off, one colour, a rainbow or two colours. Each device shows it the closest way it can, and the page lists what each one did. On the G502 a scene is an [unsaved change](#mouse-logitech-g502-lightspeed). The Steam Controller doesn't take part: its light has only a brightness, no colour. Up to 20 scenes can be saved under a name; saved scenes also show in the tray menu (the first 10) and work from the command line.
 
 ## Scenes from the command line
 
@@ -326,7 +326,7 @@ Valve's Steam Controller from 2026, through its wireless puck (USB `28de:1304`).
 
 ### Fans and temperatures
 
-- Temperatures of the CPU, motherboard, NVMe drives and network adapter, fan speeds, and PWM channels with their mode, wherever the kernel has a driver for them
+- Temperatures of the CPU, motherboard, NVMe drives and network adapter, fan speeds, and fan outputs with their mode, wherever the kernel has a driver for them
 - The temperature and fan speeds of an NVIDIA graphics card, through NVIDIA's driver
 - A curve for each NVIDIA GPU fan: Automatic, Quiet, Balanced, Performance, Full speed or Custom. Custom starts from the curve that was on before (from Automatic: Balanced), and has a slider for the speed at 40, 50, 60, 70 and 80 °C; from 85 °C on it's always full speed. Picking another curve replaces your own speeds. It needs the optional [fan helper](#fan-helper).
 
